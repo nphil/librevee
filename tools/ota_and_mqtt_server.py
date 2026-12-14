@@ -34,6 +34,7 @@ class SharedState:
         self,
         fw_path: Path,
         bind_ip: str,
+        http_port: int = 80,
         version_soft: str = "1.00.30",
         require_soft: str = "1.00.29",
     ) -> None:
@@ -44,6 +45,9 @@ class SharedState:
         self.fw_md5_16 = self.fw_md5_full[8:24]
         self.fw_name = fw_path.name
         self.bind_ip = bind_ip
+        self.http_port = http_port
+        netloc = bind_ip if http_port == 80 else f"{bind_ip}:{http_port}"
+        self.download_url = f"http://{netloc}/{fw_path.name}"
         self.version_soft = version_soft
         self.require_soft = require_soft
         self.serve_ota = True
@@ -117,11 +121,9 @@ def make_ota_handler(state: SharedState):
                     or "1.02.00"
                 )
                 sku = req_json.get("sku") or ""
-                allowed_peer = peer in ("192.168.1.73", "192.168.1.75", "127.0.0.1")
 
                 if (
                     state.serve_ota
-                    and allowed_peer
                     and sku == "H7131"
                     and cur_soft == state.require_soft
                 ):
@@ -131,7 +133,7 @@ def make_ota_handler(state: SharedState):
                             "versionHard": cur_hard,
                             "versionSoft": state.version_soft,
                             "needUpdate": True,
-                            "downloadUrl": f"http://{state.bind_ip}/{state.fw_name}",
+                            "downloadUrl": state.download_url,
                             "channelType": 0,
                             "md5": state.fw_md5_16,
                             "size": state.fw_size,
@@ -142,7 +144,7 @@ def make_ota_handler(state: SharedState):
                     }
                     state.log(
                         f"OTA OFFER -> {peer}: sku={sku} {cur_soft!r} -> {state.version_soft!r} "
-                        f"url=http://{state.bind_ip}/{state.fw_name} size={state.fw_size} md5={state.fw_md5_16}"
+                        f"url={state.download_url} size={state.fw_size} md5={state.fw_md5_16}"
                     )
                     self._send_json(200, resp)
                     return
@@ -191,9 +193,11 @@ def make_ota_handler(state: SharedState):
                     s_str, e_str = m.group(1), m.group(2)
                     if s_str:
                         start = int(s_str)
-                    if e_str:
-                        end = min(int(e_str), state.fw_size - 1)
-                    if start >= state.fw_size:
+                        if e_str:
+                            end = min(int(e_str), state.fw_size - 1)
+                    elif e_str:  # suffix range: last N bytes
+                        start = max(0, state.fw_size - int(e_str))
+                    if start >= state.fw_size or start > end:
                         self.send_response(416)
                         self.send_header("Content-Range", f"bytes */{state.fw_size}")
                         self.send_header("Content-Length", "0")
@@ -637,6 +641,7 @@ def main() -> None:
     state = SharedState(
         args.fw,
         args.bind_ip,
+        http_port=args.http_port,
         version_soft=args.version_soft,
         require_soft=args.require_soft,
     )

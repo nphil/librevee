@@ -23,6 +23,9 @@ from .const import (
 
 _TOPIC_HASH_RE = re.compile(r"(?:^|/)(?:GD|GA)/([0-9a-fA-F]{16,64})(?:$|;)")
 
+# Largest MQTT packet the broker accepts; heater traffic is a few hundred bytes.
+MAX_PACKET_LENGTH = 1 << 20
+
 FRAME_LENGTH = 20
 
 # MQTT packet types
@@ -154,9 +157,14 @@ def cmd_night_light_rgb(r: int, g: int, b: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+_last_transaction_ms = 0
+
+
 def make_transaction_id() -> str:
-    """Return a monotonically increasing string transaction identifier."""
-    return f"u_{int(time.time() * 1000)}"
+    """Return a strictly increasing string transaction identifier."""
+    global _last_transaction_ms
+    _last_transaction_ms = max(int(time.time() * 1000), _last_transaction_ms + 1)
+    return f"u_{_last_transaction_ms}"
 
 
 def build_command_envelope(
@@ -234,7 +242,9 @@ class HeaterState:
     target_temp_f: float | None = None
     display_f: bool = True
     mode: str | None = None
-    auto_stop: bool = False
+    # Only reported while the heater is in Auto mode. Until then assume it is on, so a
+    # switch to Auto never silently disables "stop heating at the target".
+    auto_stop: bool = True
     oscillation: bool = False
     child_lock: bool = False
     night_light_on: bool = False
@@ -493,6 +503,9 @@ async def read_mqtt_packet(
         mult *= 128
     else:
         raise ValueError("Malformed MQTT remaining length (>4 bytes)")
+
+    if rem_len > MAX_PACKET_LENGTH:
+        raise ValueError(f"MQTT packet too large ({rem_len} bytes)")
 
     payload = await reader.readexactly(rem_len) if rem_len > 0 else b""
     return ptype, flags, payload

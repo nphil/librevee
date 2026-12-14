@@ -18,6 +18,7 @@ from aiohttp import web
 from homeassistant.components.climate import HVACAction, HVACMode, SWING_OFF, SWING_ON
 from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_RGB_COLOR
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity import EntityCategory
 
 from custom_components.librevee import _async_add_resource
@@ -26,6 +27,8 @@ from custom_components.librevee.climate import LibreveeHeaterClimate
 from custom_components.librevee.const import (
     CARD_URL,
     DOMAIN,
+    MODE_AUTO,
+    MODE_FAN_ONLY,
     SIGNAL_DEVICE_NEW,
     SIGNAL_DEVICE_UPDATE,
 )
@@ -451,6 +454,52 @@ class TestLibreveeHubEndToEnd(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(json.loads(resp3.text)["checkVersion"]["needUpdate"])
         finally:
             await hub.async_stop()
+
+    async def test_power_off_is_not_repeated_when_heater_already_off(self) -> None:
+        hub = LibreveeHub(_FakeHass(), enable_mqtt_hub=False)  # type: ignore[arg-type]
+        dev = hub.seed_device("dev1")
+        dev.ga_topic = "GA/0123456789abcdef0123456789abcdef"
+        dev.state.has_status = True
+        dev.state.power = False
+        hub._publish_to_device = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+        await hub.async_set_power("dev1", False)
+        hub._publish_to_device.assert_not_awaited()
+
+        # ON then OFF before the heater reports back: the OFF must still go out.
+        await hub.async_set_power("dev1", True)
+        await hub.async_set_power("dev1", False)
+        self.assertEqual(hub._publish_to_device.await_count, 2)
+
+        dev.power_on_sent = float("-inf")
+        dev.state.power = True
+        await hub.async_set_power("dev1", False)
+        self.assertEqual(hub._publish_to_device.await_count, 3)
+
+    async def test_heat_never_starts_by_surprise(self) -> None:
+        hub = LibreveeHub(_FakeHass(), enable_mqtt_hub=False)  # type: ignore[arg-type]
+        dev = hub.seed_device("dev1")
+        dev.ga_topic = "GA/0123456789abcdef0123456789abcdef"
+        dev.state.has_status = True
+        hub.async_send_ptreal = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+        # Auto Stop is only reported in Auto mode. Until then it must be sent as "on",
+        # or switching to Auto would stop the heater from stopping at its target.
+        await hub.async_set_mode("dev1", MODE_AUTO, power_on=True)
+        frame = base64.b64decode(hub.async_send_ptreal.await_args.args[1][0])
+        self.assertEqual(frame[:4], bytes((0x3A, 0x05, 0x03, 0x01)))
+
+        # Running fan-only: a new target or an Auto Stop change would switch to heating.
+        dev.state.power = True
+        dev.state.mode = MODE_FAN_ONLY
+        hub.async_send_ptreal.reset_mock()
+        with self.assertRaises(ServiceValidationError):
+            await LibreveeHeaterClimate(hub, "dev1").async_set_temperature(
+                **{ATTR_TEMPERATURE: 72}
+            )
+        with self.assertRaises(ServiceValidationError):
+            await LibreveeAutoStopSwitch(hub, "dev1").async_turn_off()
+        hub.async_send_ptreal.assert_not_awaited()
 
     async def test_lovelace_resource_registration_updates_in_place(self) -> None:
         resources = _FakeResources()

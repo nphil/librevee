@@ -39,8 +39,25 @@ static constexpr uint8_t FRAME_TX_HEAD = 0x55;
 static constexpr uint8_t FRAME_RX_HEAD = 0xAA;
 static constexpr uint8_t FRAME_TAG = 0x10;
 static constexpr uint8_t MAX_PAYLOAD_LEN = 20;
-static constexpr uint8_t TX_QUEUE_CAPACITY = 10;
+// One slot per command id (14) plus spare: frames are de-duplicated per command, so the
+// queue can never overflow. Power OFF and "stop heating" do not use the queue at all.
+static constexpr uint8_t TX_QUEUE_CAPACITY = 16;
 static constexpr uint32_t RX_PARTIAL_TIMEOUT_MS = 10000;
+
+// Power OFF is confirmed against the MCU's reports and repeated until it is
+static constexpr uint32_t POWER_ON_CONFIRM_MS = 3000;  // an ON sent this recently may not show as running yet
+static constexpr uint32_t OFF_VERIFY_MS = 1500;        // wait for a fresh status before trusting "already off"
+static constexpr uint32_t OFF_CONFIRM_MS = 400;        // a "not running" report older than this cannot confirm an OFF
+static constexpr uint32_t OFF_RETRY_MS = 1000;         // repeat interval for the first OFF_FAST_TRIES attempts
+static constexpr uint32_t OFF_SLOW_RETRY_MS = 5000;    // repeat interval after that, up to OFF_MAX_TRIES
+static constexpr uint8_t OFF_FAST_TRIES = 3;
+static constexpr uint8_t OFF_MAX_TRIES = 6;
+// A requested mode must be shown by a status frame that arrived after the mode frame;
+// otherwise it is re-sent, this many times at most
+static constexpr uint32_t MODE_SETTLE_MS = 150;
+static constexpr uint32_t MODE_CONFIRM_MS = 800;
+static constexpr uint8_t MODE_RETRIES = 3;
+static constexpr uint32_t AUTO_REQUEST_WINDOW_MS = 5000;  // an Auto request this recent may have taken effect
 
 // UART command IDs
 static constexpr uint8_t CMD_POWER = 0x01;           // 1B: 0=off, 1=on
@@ -80,6 +97,8 @@ static constexpr uint8_t WARN_SAFETY_GUARD = 0x10;
 static constexpr uint8_t WARN_PANEL_INTERACTION = 0x80;  // Event, NOT a fault
 static constexpr uint8_t WARN_INHIBIT_MASK =
     WARN_OVERHEAT | WARN_TIP_OVER | WARN_SENSOR_FAULT | WARN_SAFETY_GUARD;  // 0x1D
+// Faults that also switch the heater off; it stays off until someone turns it on again.
+static constexpr uint8_t WARN_SHUTDOWN_MASK = WARN_OVERHEAT | WARN_TIP_OVER;
 
 // Valid temperature bounds (centi-°F)
 static constexpr uint16_t TEMP_VALID_MIN_F100 = 1400;    // 14.00°F (-10°C)
@@ -89,6 +108,12 @@ static constexpr uint16_t TARGET_MAX_F100 = 8600;        // 86.00°F (30°C)
 static constexpr float TARGET_MIN_C = 5.0f;
 static constexpr float TARGET_MAX_C = 30.0f;
 static constexpr float DEFAULT_TARGET_C = 21.0f;
+// Auto never heats while the heater's own sensor reads this far above the target,
+// whatever an external room sensor says (wrong or misplaced sensor).
+static constexpr float AUTO_ONBOARD_OVERSHOOT_C = 8.0f;
+// An external room sensor that has not reported once during this much continuous
+// Auto heating is frozen and is ignored until it reports again.
+static constexpr uint32_t EXT_SENSOR_FROZEN_MS = 30 * 60 * 1000;
 
 // Wi-Fi LED states for CMD_WIFI_LED (0xF3)
 static constexpr uint8_t WIFI_LED_OFF = 0x00;
@@ -124,6 +149,9 @@ class LibreveeH7131Climate : public climate::Climate, public Component {
   float get_effective_temperature_c() const;
   float get_restored_target_c() const { return this->target_temperature; }
   void sync_from_hub();
+#ifdef USE_SENSOR
+  void check_external_sensor(uint32_t now, uint32_t auto_heating_ms);
+#endif
 
  protected:
   climate::ClimateTraits traits() override;
@@ -132,6 +160,8 @@ class LibreveeH7131Climate : public climate::Climate, public Component {
   LibreveeH7131 *parent_{nullptr};
 #ifdef USE_SENSOR
   sensor::Sensor *ext_temp_sensor_{nullptr};
+  uint32_t ext_temp_rx_ms_{0};
+  mutable bool ext_frozen_{false};  // ignored until it publishes a new value
 #endif
   uint8_t last_manual_heat_mode_{MCU_MODE_MEDIUM};
 };
@@ -184,6 +214,8 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
+
+  void on_shutdown() override;
 
   // Configuration setters
   void set_status_interval_ms(uint32_t ms) { this->status_interval_ms_ = ms; }
@@ -255,7 +287,6 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   bool set_shutdown_timer(uint16_t minutes);
   bool set_child_lock(bool on);
   bool set_display_sleep(bool on);
-  bool set_auto_output(uint8_t output);
   bool set_target_temp_c(float temp_c, bool send_to_mcu = true);
   void set_restored_target_temp_c(float temp_c);
 
@@ -264,6 +295,8 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   bool is_running() const { return this->appliance_running_; }
   uint8_t get_mode() const { return this->mcu_mode_; }
   uint8_t get_auto_output() const { return this->auto_output_; }
+  // True when turning on needs a power frame (off, or an OFF is still being delivered).
+  bool needs_power_on() const { return !this->appliance_running_ || this->off_pending_; }
   bool is_oscillating() const { return this->oscillation_; }
   bool is_child_locked() const { return this->child_lock_; }
   bool is_display_sleep() const { return this->display_sleep_; }
@@ -272,6 +305,8 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   uint16_t get_cutoff_remaining() const { return this->cutoff_remaining_min_; }
   uint8_t get_warnings_raw() const { return this->warnings_raw_; }
   bool is_control_inhibited() const { return this->control_inhibited_; }
+  // Heat may only be commanded on a fresh status frame that shows no safety fault.
+  bool is_heating_allowed() const { return this->has_status_ && !this->control_inhibited_; }
   float get_onboard_temp_c() const { return this->onboard_temp_c_; }
   float get_target_temp_c() const { return this->target_temp_c_; }
 
@@ -293,10 +328,23 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
 
   void enqueue_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len, bool dedupe = true);
   void flush_tx_queue_(uint32_t now);
+  void write_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len);
+  void drop_queued_(uint8_t cmd);
+  uint32_t mcu_timeout_ms_() const;
   void poll_rx_(uint32_t now);
   void reset_rx_();
   void dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_t len, uint32_t now);
-  void parse_status_14_(const uint8_t *p);
+  void parse_status_14_(const uint8_t *p, uint32_t now);
+  void service_off_(uint32_t now);
+  void on_power_report_(bool running, bool echo, uint32_t now);
+  void service_mode_(uint32_t now);
+  void cancel_mode_retries_();
+  void send_off_now_(uint32_t now);
+  void send_idle_now_(uint32_t now);
+  bool power_on_recent_(uint32_t now);
+  bool auto_heat_permitted_() const;
+  float auto_room_temp_c_() const;
+  uint8_t auto_stage_for_(float delta) const;
   void update_wifi_led_(uint32_t now);
   void update_auto_controller_(uint32_t now);
   void publish_all_entities_();
@@ -328,6 +376,27 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   uint8_t tx_count_{0};
   uint32_t last_tx_ms_{0};
 
+  // Safety intents (confirmed against MCU reports, never fire-and-forget)
+  bool off_pending_{false};        // a power OFF was requested and is not confirmed yet
+  bool off_tx_due_{false};         // send 01 00 in the next TX slot, ahead of the queue
+  bool off_poll_sent_{false};      // the verification poll for the request / last OFF was queued
+  bool off_poll_txd_{false};       // ... and went out on the wire (older unread frames were discarded)
+  bool off_seems_done_{false};     // "not running" was reported, but an ON sent moments ago may still take effect
+  uint8_t off_tx_count_{0};        // OFF frames sent for the pending request
+  uint32_t off_ref_ms_{0};         // time of the request, then of the last OFF frame
+  bool power_on_unconfirmed_{false};
+  uint32_t power_on_sent_ms_{0};
+  bool idle_tx_due_{false};        // send 09 00 in the next TX slot, ahead of the queue
+  bool poll_tx_due_{false};        // send a verification status poll right after those
+  uint8_t gear_cmd_{0};            // Auto heat gear the controller wants (auto_output_ = MCU-reported)
+  uint8_t gear_last_tx_{0};        // last Auto gear that went out on the wire
+  uint8_t mode_want_{MCU_MODE_MEDIUM};
+  uint8_t mode_tries_{0};
+  bool mode_tx_queued_{false};
+  bool mode_retry_queued_{false};  // the queued mode frame is a repeat, not the request itself
+  bool mode_status_seen_{false};   // a status arrived after the last mode frame went out
+  uint32_t mode_sent_ms_{0};
+
   // Timers & protocol state
   uint32_t last_heartbeat_ms_{0};
   uint32_t last_status_poll_ms_{0};
@@ -339,7 +408,11 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   bool heartbeat_sent_first_{false};
   bool mcu_connected_{false};
   bool mcu_version_received_{false};
-  bool has_status_{false};
+  bool has_status_{false};  // a status frame (F1/F2) arrived within the MCU timeout
+  uint32_t last_status_rx_ms_{0};
+  uint32_t last_blind_idle_ms_{0};
+  uint32_t onboard_temp_rx_ms_{0};
+  uint32_t auto_heat_since_ms_{0};
   uint8_t last_wifi_led_state_{0xFF};
 
   // Decoded MCU state

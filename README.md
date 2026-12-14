@@ -25,7 +25,7 @@ Both options run **100% locally on your LAN**, work with the **same Librevee Hea
 | --- | --- | --- |
 | **Cloud dependency** | None (talks only to Home Assistant over local MQTT `:18883`) | None (native ESPHome encrypted API) |
 | **Time to set up** | ~5 minutes (pre-built binary included) | ~10 minutes (compile in ESPHome Device Builder + 1 wireless flash) |
-| **Controls** | Power, Low/Med/High/Auto/Fan, Target Temp, Auto Stop, Oscillation, Child Lock, RGB Night Light | Everything in Option A **plus** Display Sleep, Shutdown Timer (0–1440 min), 24h Cutoff Remaining, external HA room temperature sensor for Auto mode, physical Light button & Panel Interaction events, live fault diagnostics |
+| **Controls** | Power, Low/Med/High/Auto/Fan, Target Temp, Auto Stop, Oscillation, Child Lock, RGB Night Light | Everything in Option A **plus** Display Sleep, Shutdown Timer (0–1440 min), 24h Cutoff Remaining, external HA room temperature sensor for Auto mode, night-light effects (Pulse, Random, Ember Glow, Candle, Rainbow, Ocean, Sunset), physical Light button & Panel Interaction events, live fault diagnostics |
 | **Future updates** | Local `/ota` endpoint in Librevee | Automatic Wi-Fi updates in **ESPHome Device Builder** |
 | **Rollback to stock `1.00.29`** | Supported wirelessly | Supported (keep stock slot or re-flash) |
 
@@ -92,7 +92,7 @@ Leave **zero** temporary changes behind once the heater connects to Home Assista
 
 Once your heater is ready (either from stock `1.00.29` or from patched stock `1.00.30`), you can flash full open-source ESPHome wirelessly — **zero wires, zero case opening**:
 
-1. Open **ESPHome Device Builder** in Home Assistant and create a new device using [`esphome/librevee-h7131.yaml`](esphome/librevee-h7131.yaml).
+1. Open **ESPHome Device Builder** in Home Assistant and create a new device using [`esphome/librevee-h7131.yaml`](esphome/librevee-h7131.yaml). Your ESPHome `secrets.yaml` needs `wifi_ssid`, `wifi_password` and `api_encryption_key`; the key protects both control and firmware updates of the heater.
 2. Click **Install -> Manual download** to compile and download `firmware.ota1.bin`.
 3. Package the compiled binary with [`tools/prepare_esphome_ota.py`](tools/prepare_esphome_ota.py) (bumps `ImageHeader.serial` to `10040`, signs all AmebaZ2 HMAC-SHA256 digests, and appends Govee's trailing `sum32` checksum):
    ```bash
@@ -107,6 +107,8 @@ Once your heater is ready (either from stock `1.00.29` or from patched stock `1.
 
 Because [`esphome/librevee-h7131.yaml`](esphome/librevee-h7131.yaml) pulls `librevee_h7131` via `external_components` from `https://github.com/nphil/librevee@main`, every future ESPHome or Librevee update is a single click (**Update -> Wirelessly**) inside **ESPHome Device Builder**. You never need `prepare_esphome_ota.py` or temporary DNS again.
 
+The ESPHome firmware is built to fail toward less heat: power OFF is confirmed and repeated, heat is refused without a fresh status from the heater's controller, and Auto mode stops heating when its temperature reading cannot be trusted. See [Safety behavior](docs/esphome.md#safety-behavior).
+
 ---
 
 ## Step 3: Add the Librevee Heater Card
@@ -116,6 +118,7 @@ The Librevee integration automatically registers `/librevee/librevee-heater-card
 1. Open any dashboard -> **Edit -> Add card -> Search "Librevee Heater Card"**.
 2. Pick your heater's **Climate** entity (works identically for **Option A Patched Stock** and **Option B ESPHome**!).
 3. The card auto-discovers all sibling entities (temperature, oscillation, child lock, display sleep, RGB night light, shutdown timer, 24h cutoff, and safety fault alerts) and offers a visual editor for finish (`white` / `black`) and custom entity overrides.
+4. The picture is the real H7131: the panel shows the live temperature and mode, the grille glows with the heat level, and the LED ring at the foot mirrors the night light's colour, brightness and effect. The settings sheet has one-tap night-light presets and, on ESPHome, an effect picker.
 
 Or paste minimal YAML:
 

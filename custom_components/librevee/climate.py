@@ -16,6 +16,7 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
@@ -156,6 +157,15 @@ class LibreveeHeaterClimate(LibreveeEntity, ClimateEntity):
             return
         st = self.device.state
         req_hvac = kwargs.get(ATTR_HVAC_MODE)
+        if req_hvac is not None and req_hvac != HVACMode.HEAT:
+            # The heater only accepts a target inside an Auto-mode command.
+            await self.async_set_hvac_mode(req_hvac)
+            return
+        if req_hvac is None and st.power and st.mode == MODE_FAN_ONLY:
+            raise ServiceValidationError(
+                "The heater is in fan-only mode. Changing the target temperature "
+                "would start heating, so pick a heat mode first."
+            )
         power_on = req_hvac == HVACMode.HEAT or bool(
             st.power and st.mode != MODE_AUTO
         )

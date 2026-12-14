@@ -7,6 +7,9 @@
 #ifdef USE_CAPTIVE_PORTAL
 #include "esphome/components/captive_portal/captive_portal.h"
 #endif
+#ifdef USE_API
+#include "esphome/components/api/api_server.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -56,6 +59,9 @@ void LibreveeH7131::setup() {
   this->last_ver_query_ms_ = now;
   this->last_auto_eval_ms_ = now;
   this->last_stage_change_ms_ = now;
+  this->onboard_temp_rx_ms_ = now;
+  this->last_blind_idle_ms_ = now;
+  this->last_tx_ms_ = now - this->tx_spacing_ms_;
 
 #ifdef USE_BINARY_SENSOR
   if (this->mcu_connected_bs_ != nullptr) {
@@ -88,7 +94,6 @@ void LibreveeH7131::dump_config() {
   }
   ESP_LOGCONFIG(TAG, "  Auto profile: %s (hysteresis=%.2f°C, stage_hold=%u ms)", prof,
                 this->auto_hysteresis_c_, this->auto_stage_hold_ms_);
-  this->check_uart_settings(9600, 1, uart::UART_CONFIG_PARITY_NONE, 8);
 }
 
 void LibreveeH7131::loop() {
@@ -125,8 +130,10 @@ void LibreveeH7131::loop() {
     this->enqueue_frame_(CMD_MCU_VERSION, &ver_sw, 1, true);
   }
 
-  // Check MCU connectivity timeout (3x status interval, minimum 15s)
-  const uint32_t timeout_ms = std::max<uint32_t>(this->status_interval_ms_ * 3, 15000);
+  // MCU link and status freshness (3x status interval, minimum 15s). The link counts any
+  // valid frame; the status must be an F1/F2 frame, because only those carry the power
+  // state and the safety flags.
+  const uint32_t timeout_ms = this->mcu_timeout_ms_();
   if (this->mcu_connected_ && (now - this->last_rx_valid_ms_ > timeout_ms)) {
     this->mcu_connected_ = false;
     ESP_LOGW(TAG, "MCU communication timed out");
@@ -135,6 +142,29 @@ void LibreveeH7131::loop() {
       this->mcu_connected_bs_->publish_state(false);
     }
 #endif
+  }
+  if (this->has_status_ && (now - this->last_status_rx_ms_ > timeout_ms)) {
+    // Everything decoded so far is stale: no heat may be commanded until a fresh status
+    // arrives. The MCU may still hear us, so tell it to stop heating in Auto.
+    ESP_LOGW(TAG, "MCU status is stale; heat commands are blocked");
+    this->has_status_ = false;
+    this->cancel_mode_retries_();
+    this->gear_cmd_ = 0;
+    this->idle_tx_due_ = true;
+    this->last_blind_idle_ms_ = now;
+  }
+
+  // Expire the onboard temperature once the MCU stops delivering valid readings, so the
+  // Auto controller never regulates on a stale value.
+  if (!std::isnan(this->onboard_temp_c_) && (now - this->onboard_temp_rx_ms_ > timeout_ms)) {
+    ESP_LOGW(TAG, "Onboard temperature is stale; treating it as unknown");
+    this->onboard_temp_c_ = NAN;
+#ifdef USE_SENSOR
+    if (this->temperature_sensor_ != nullptr) {
+      this->temperature_sensor_->publish_state(NAN);
+    }
+#endif
+    this->publish_climate_();
   }
 
   // Sync Wi-Fi status to top-panel Wi-Fi LED (0xF3)
@@ -148,6 +178,8 @@ void LibreveeH7131::loop() {
     this->update_auto_controller_(now);
   }
 
+  this->service_off_(now);
+  this->service_mode_(now);
   this->flush_tx_queue_(now);
 }
 
@@ -194,32 +226,281 @@ void LibreveeH7131::enqueue_frame_(uint8_t cmd, const uint8_t *payload, uint8_t 
 }
 
 void LibreveeH7131::flush_tx_queue_(uint32_t now) {
+  if (now - this->last_tx_ms_ < this->tx_spacing_ms_) {
+    return;
+  }
+
+  // Safety frames go ahead of the queue: power OFF first, then "stop heating".
+  if (this->off_tx_due_) {
+    this->send_off_now_(now);
+    return;
+  }
+  if (this->idle_tx_due_) {
+    this->send_idle_now_(now);
+    return;
+  }
+  if (this->poll_tx_due_) {
+    // A status poll that verifies a pending OFF or a mode change: it must not wait
+    // behind ordinary traffic, or the answer would come too late to prevent a repeat.
+    this->poll_tx_due_ = false;
+    if (this->off_pending_ && this->off_poll_sent_ && !this->off_poll_txd_) {
+      // Whatever is still unread was sent before this poll, so throw it away: only an
+      // answer that arrives from here on may confirm the OFF.
+      uint8_t stale;
+      while (this->available() > 0 && this->read_byte(&stale)) {
+      }
+      this->reset_rx_();
+      this->off_poll_txd_ = true;
+    }
+    this->write_frame_(CMD_STATUS_POLL, nullptr, 0);
+    this->last_tx_ms_ = now;
+    return;
+  }
+
   if (this->tx_count_ == 0) {
     return;
   }
-  if (this->last_tx_ms_ != 0 && (now - this->last_tx_ms_ < this->tx_spacing_ms_)) {
-    return;
-  }
-
-  const TxFrame frame = this->tx_queue_[this->tx_head_];
+  TxFrame frame = this->tx_queue_[this->tx_head_];
   this->tx_head_ = (this->tx_head_ + 1) % TX_QUEUE_CAPACITY;
   this->tx_count_--;
 
+  if (frame.cmd == CMD_MODE) {
+    this->mode_tx_queued_ = false;
+    this->mode_retry_queued_ = false;
+  }
+  if (frame.cmd == CMD_AUTO_OUTPUT) {
+    // Decided again at the moment of sending, from the readings as they are now: never
+    // more than the controller wants, never more than the demand, idle if not permitted.
+    frame.data[0] = 0x00;
+    if (this->auto_heat_permitted_()) {
+      frame.data[0] =
+          std::min(this->gear_cmd_, this->auto_stage_for_(this->target_temp_c_ - this->auto_room_temp_c_()));
+    }
+  }
+  const uint8_t arg = frame.len >= 1 ? frame.data[0] : 0x00;
+
+  // Wire-level interlock: a power-on or heat-mode frame queued before a safety fault
+  // appeared, before the status went stale or before an OFF was requested never goes out.
+  // (Only ON is ever queued for CMD_POWER; OFF takes the path above.)
+  const bool wants_heat = frame.cmd == CMD_POWER || (frame.cmd == CMD_MODE && arg != MCU_MODE_FAN);
+  if (wants_heat && (!this->is_heating_allowed() || this->off_pending_)) {
+    ESP_LOGW(TAG, "Dropping queued cmd=0x%02X arg=0x%02X: heating is not allowed right now", frame.cmd, arg);
+    if (frame.cmd == CMD_MODE) {
+      this->mode_tries_ = 0;
+    }
+    return;
+  }
+  if (frame.cmd == CMD_POWER) {
+    this->power_on_unconfirmed_ = true;
+    this->power_on_sent_ms_ = now;
+  } else if (frame.cmd == CMD_AUTO_OUTPUT) {
+    this->gear_last_tx_ = arg;
+  }
+
+  this->write_frame_(frame.cmd, frame.data, frame.len);
+  this->last_tx_ms_ = now;
+  if (frame.cmd == CMD_MODE) {
+    // Follow every mode frame with a status poll: only a status that arrives after the
+    // frame went out can confirm the mode (see service_mode_()).
+    this->mode_sent_ms_ = now;
+    this->mode_status_seen_ = false;
+    this->poll_tx_due_ = true;
+  }
+}
+
+void LibreveeH7131::send_off_now_(uint32_t now) {
+  this->off_tx_due_ = false;
+  if (this->off_tx_count_ < UINT8_MAX) {
+    this->off_tx_count_++;
+  }
+  this->off_ref_ms_ = now;
+  this->off_poll_sent_ = false;
+  this->off_poll_txd_ = false;
+  this->off_seems_done_ = false;
+  const uint8_t off = 0x00;
+  this->write_frame_(CMD_POWER, &off, 1);
+  this->last_tx_ms_ = now;
+}
+
+void LibreveeH7131::send_idle_now_(uint32_t now) {
+  this->idle_tx_due_ = false;
+  this->gear_last_tx_ = 0;
+  const uint8_t idle = 0x00;
+  this->write_frame_(CMD_AUTO_OUTPUT, &idle, 1);
+  this->last_tx_ms_ = now;
+}
+
+void LibreveeH7131::write_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len) {
   uint8_t wire[MAX_PAYLOAD_LEN + 6];
   wire[0] = FRAME_TX_HEAD;
   wire[1] = FRAME_TAG;
-  wire[2] = frame.cmd;
+  wire[2] = cmd;
   wire[3] = 0x00;
-  wire[4] = frame.len;
-  if (frame.len > 0) {
-    std::memcpy(&wire[5], frame.data, frame.len);
+  wire[4] = len;
+  if (len > 0) {
+    std::memcpy(&wire[5], payload, len);
   }
-  const size_t body_len = static_cast<size_t>(frame.len) + 5;
+  const size_t body_len = static_cast<size_t>(len) + 5;
   wire[body_len] = calc_checksum(wire, body_len);
 
   this->write_array(wire, body_len + 1);
-  this->last_tx_ms_ = now;
-  ESP_LOGV(TAG, "UART TX cmd=0x%02X len=%u chk=0x%02X", frame.cmd, frame.len, wire[body_len]);
+  ESP_LOGV(TAG, "UART TX cmd=0x%02X len=%u chk=0x%02X", cmd, len, wire[body_len]);
+}
+
+void LibreveeH7131::drop_queued_(uint8_t cmd) {
+  uint8_t kept = 0;
+  for (uint8_t i = 0; i < this->tx_count_; i++) {
+    const TxFrame frame = this->tx_queue_[(this->tx_head_ + i) % TX_QUEUE_CAPACITY];
+    if (frame.cmd != cmd) {
+      this->tx_queue_[(this->tx_head_ + kept) % TX_QUEUE_CAPACITY] = frame;
+      kept++;
+    }
+  }
+  this->tx_count_ = kept;
+  this->tx_tail_ = (this->tx_head_ + kept) % TX_QUEUE_CAPACITY;
+}
+
+uint32_t LibreveeH7131::mcu_timeout_ms_() const {
+  return std::max<uint32_t>(this->status_interval_ms_ * 3, 15000);
+}
+
+void LibreveeH7131::on_shutdown() {
+  // About to reboot, or a firmware transfer is about to block the loop (the YAML calls
+  // this from ota.on_begin). Nothing regulates the heater meanwhile, so deliver a power
+  // OFF that is not confirmed yet, and otherwise never leave an Auto heat gear latched in
+  // the MCU whenever it could be in Auto. Both go through the normal bookkeeping, so the
+  // state machine carries on correctly if the loop resumes (failed update): the OFF is
+  // still confirmed, and the controller sets the Auto gear again.
+  const uint32_t called = millis();
+  const bool auto_requested = this->mode_want_ == MCU_MODE_AUTO &&
+                              (this->mode_tries_ > 0 || this->mode_tx_queued_ ||
+                               called - this->mode_sent_ms_ < AUTO_REQUEST_WINDOW_MS);
+  const bool auto_possible = !this->has_status_ || this->power_on_recent_(called) || auto_requested ||
+                             this->mcu_mode_ == MCU_MODE_AUTO;
+  if (!this->off_pending_ && !auto_possible) {
+    return;
+  }
+  const uint32_t since_tx = called - this->last_tx_ms_;
+  if (since_tx < this->tx_spacing_ms_) {
+    delay(this->tx_spacing_ms_ - since_tx);
+  }
+  if (this->off_pending_) {
+    this->send_off_now_(millis());
+  } else {
+    this->send_idle_now_(millis());
+  }
+  this->flush();
+}
+
+// ---------------------------------------------------------------------------
+// Confirmed intents: power OFF and operating mode are checked against what the MCU
+// reports and sent again, on a timer, until they are confirmed
+// ---------------------------------------------------------------------------
+
+// True while an ON that went out moments ago may still be starting the heater. Only a
+// status frame that shows it running ends this early; the MCU's echo of the ON does not.
+bool LibreveeH7131::power_on_recent_(uint32_t now) {
+  if (this->power_on_unconfirmed_ && now - this->power_on_sent_ms_ >= POWER_ON_CONFIRM_MS) {
+    this->power_on_unconfirmed_ = false;
+  }
+  return this->power_on_unconfirmed_;
+}
+
+void LibreveeH7131::service_off_(uint32_t now) {
+  this->power_on_recent_(now);
+  if (!this->off_pending_ || this->off_tx_due_) {
+    return;
+  }
+  if (this->off_seems_done_ && !this->power_on_recent_(now)) {
+    // The start-up window is over: ask again, and repeat the OFF if "not running" is not
+    // confirmed afresh.
+    this->off_seems_done_ = false;
+    this->off_ref_ms_ = now;
+    this->off_poll_sent_ = false;
+    this->off_poll_txd_ = false;
+  }
+  const uint32_t waited = now - this->off_ref_ms_;
+  if (!this->off_poll_sent_ && waited >= OFF_CONFIRM_MS) {
+    // Give the MCU time to act, then ask for a status that cannot predate the request /
+    // the last OFF frame (flush_tx_queue_() discards everything older when it goes out).
+    this->off_poll_sent_ = true;
+    this->poll_tx_due_ = true;
+  }
+  if (this->off_tx_count_ == 0) {
+    // The heater looked off, so no OFF went out yet. No confirmation in time: send it.
+    if (waited >= OFF_VERIFY_MS) {
+      this->off_tx_due_ = true;
+    }
+    return;
+  }
+  // Sent but not confirmed: repeat on a timer, unless the MCU already reports "not
+  // running" and we are only waiting out a possible start-up. The attempts are capped (an
+  // MCU that ignores six OFFs will not obey a seventh); the request stays pending and
+  // keeps blocking all heat, and a new OFF request re-arms it.
+  if (this->off_seems_done_ || this->off_tx_count_ >= OFF_MAX_TRIES) {
+    return;
+  }
+  if (waited >= (this->off_tx_count_ < OFF_FAST_TRIES ? OFF_RETRY_MS : OFF_SLOW_RETRY_MS)) {
+    this->off_tx_due_ = true;
+  }
+}
+
+void LibreveeH7131::on_power_report_(bool running, bool echo, uint32_t now) {
+  this->appliance_running_ = running;
+  if (running && !echo) {
+    this->power_on_unconfirmed_ = false;
+  }
+  if (!this->off_pending_) {
+    return;
+  }
+  if (running) {
+    // Before any OFF went out, this answers "is it really off?": no, so send it now.
+    // Afterwards service_off_() repeats the OFF on its timer.
+    this->off_seems_done_ = false;
+    if (this->off_tx_count_ == 0) {
+      this->off_tx_due_ = true;
+    }
+    return;
+  }
+  // "Not running" counts when it is the MCU's echo of our OFF, or a status that arrived
+  // after the verification poll went out (never one that was already waiting to be read).
+  if (!(echo && this->off_tx_count_ > 0) && !this->off_poll_txd_) {
+    return;
+  }
+  if (this->power_on_recent_(now)) {
+    // An ON went out moments ago, so the heater may merely not have started yet: keep
+    // the OFF pending until that window has passed.
+    this->off_seems_done_ = true;
+    return;
+  }
+  this->off_pending_ = false;
+  this->off_tx_due_ = false;
+}
+
+void LibreveeH7131::cancel_mode_retries_() {
+  if (this->mode_retry_queued_) {
+    this->drop_queued_(CMD_MODE);
+    this->mode_retry_queued_ = false;
+    this->mode_tx_queued_ = false;
+  }
+  this->mode_tries_ = 0;
+}
+
+void LibreveeH7131::service_mode_(uint32_t now) {
+  // A lost mode frame must not leave the heater in another (hotter) mode than asked.
+  // Some time after the frame went out, a status that arrived after it must show the
+  // requested mode; otherwise the frame is sent again, a few times at most.
+  if (this->mode_tries_ == 0 || this->mode_tx_queued_ || now - this->mode_sent_ms_ < MODE_CONFIRM_MS) {
+    return;
+  }
+  if (this->mode_status_seen_ && this->mcu_mode_ == this->mode_want_) {
+    this->mode_tries_ = 0;
+    return;
+  }
+  this->mode_tries_--;
+  this->mode_tx_queued_ = true;
+  this->mode_retry_queued_ = true;
+  this->enqueue_frame_(CMD_MODE, &this->mode_want_, 1, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -351,14 +632,14 @@ void LibreveeH7131::dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_
       break;
 
     case CMD_STATUS_POLL:
-      if (len >= 14) {
-        this->parse_status_14_(payload);
+      if (len == 14) {
+        this->parse_status_14_(payload, now);
       }
       break;
 
     case CMD_STATUS_PUSH:
-      if (len >= 14) {
-        this->parse_status_14_(payload);
+      if (len == 14) {
+        this->parse_status_14_(payload, now);
       }
       // Acknowledge unsolicited F2 push with 0-byte F2 frame
       this->enqueue_frame_(CMD_STATUS_PUSH, nullptr, 0, true);
@@ -372,6 +653,7 @@ void LibreveeH7131::dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_
         } else {
           const float temp_c = centi_f_to_c(raw);
           this->onboard_temp_c_ = temp_c;
+          this->onboard_temp_rx_ms_ = now;
 #ifdef USE_SENSOR
           if (this->temperature_sensor_ != nullptr) {
             this->temperature_sensor_->publish_state(temp_c);
@@ -404,7 +686,7 @@ void LibreveeH7131::dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_
     case CMD_POWER:
       if (len >= 1) {
         // NEVER echo 01 00 back on OFF: repeating OFF restarts MCU fan cooldown!
-        this->appliance_running_ = (payload[0] != 0);
+        this->on_power_report_(payload[0] != 0, true, now);
 #ifdef USE_BINARY_SENSOR
         if (this->appliance_running_bs_ != nullptr) {
           this->appliance_running_bs_->publish_state(this->appliance_running_);
@@ -482,12 +764,16 @@ void LibreveeH7131::dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_
   }
 }
 
-void LibreveeH7131::parse_status_14_(const uint8_t *p) {
+void LibreveeH7131::parse_status_14_(const uint8_t *p, uint32_t now) {
   this->has_status_ = true;
+  this->last_status_rx_ms_ = now;
 
-  this->appliance_running_ = (p[0] != 0);
+  this->on_power_report_(p[0] != 0, false, now);
   if (p[1] >= MCU_MODE_LOW && p[1] <= MCU_MODE_AUTO) {
     this->mcu_mode_ = p[1];
+    if (this->mode_tries_ > 0 && !this->mode_tx_queued_ && now - this->mode_sent_ms_ >= MODE_SETTLE_MS) {
+      this->mode_status_seen_ = true;
+    }
   }
   if (p[2] <= 3) {
     this->auto_output_ = p[2];
@@ -530,8 +816,17 @@ void LibreveeH7131::parse_status_14_(const uint8_t *p) {
     ESP_LOGI(TAG, "Safety faults cleared (F2[13]=0x%02X)", warn_byte);
   }
 
+  // Overheat / tip-over while running: switch the heater off as well, so it cannot
+  // resume heating on its own once the fault clears. It stays off until someone turns
+  // it on again.
+  if ((warn_byte & WARN_SHUTDOWN_MASK) != 0 && this->appliance_running_ && !this->off_pending_) {
+    ESP_LOGW(TAG, "Overheat or tip-over reported (F2[13]=0x%02X): switching the heater off", warn_byte);
+    this->set_power(false);
+  }
+
   // Bit 7 (0x80) = front-panel key interaction event (NOT a fault!)
   if ((warn_byte & WARN_PANEL_INTERACTION) != 0) {
+    this->cancel_mode_retries_();  // someone is using the panel: never replay our mode over theirs
     ESP_LOGD(TAG, "Front-panel interaction detected (F2[13] bit 7)");
 #ifdef USE_EVENT
     if (this->panel_interaction_event_ != nullptr) {
@@ -653,33 +948,32 @@ void LibreveeH7131::update_wifi_led_(uint32_t /*now*/) {
 // Staged Auto heat output controller (CMD_AUTO_OUTPUT = 0x09)
 // ---------------------------------------------------------------------------
 
-void LibreveeH7131::update_auto_controller_(uint32_t now) {
-  if (!this->mcu_connected_ || !this->has_status_) {
-    return;
-  }
-  if (!this->appliance_running_ || this->mcu_mode_ != MCU_MODE_AUTO) {
-    return;
-  }
-  if (this->control_inhibited_) {
-    if (this->auto_output_ != 0) {
-      ESP_LOGW(TAG, "Safety fault active in Auto mode: forcing output to 0");
-      this->set_auto_output(0);
-      this->last_stage_change_ms_ = now;
-    }
-    return;
-  }
-
-  float current_c = this->onboard_temp_c_;
+float LibreveeH7131::auto_room_temp_c_() const {
 #ifdef USE_CLIMATE
   if (this->climate_ != nullptr) {
-    current_c = this->climate_->get_effective_temperature_c();
+    return this->climate_->get_effective_temperature_c();
   }
 #endif
-  if (std::isnan(current_c) || std::isnan(this->target_temp_c_)) {
-    return;
-  }
+  return this->onboard_temp_c_;
+}
 
-  const float delta = this->target_temp_c_ - current_c;
+// Every condition for a non-zero Auto heat gear. Checked when the controller decides
+// and again at the moment a gear frame is sent.
+bool LibreveeH7131::auto_heat_permitted_() const {
+  if (!this->has_status_ || !this->appliance_running_ || this->mcu_mode_ != MCU_MODE_AUTO ||
+      this->control_inhibited_ || this->off_pending_) {
+    return false;
+  }
+  // The heater's own sensor must be fresh even when an external room sensor regulates,
+  // and it caps the heat if that room sensor is wrong.
+  if (std::isnan(this->onboard_temp_c_) || std::isnan(this->target_temp_c_) ||
+      this->onboard_temp_c_ >= this->target_temp_c_ + AUTO_ONBOARD_OVERSHOOT_C - 0.01f) {
+    return false;
+  }
+  return !std::isnan(this->auto_room_temp_c_());
+}
+
+uint8_t LibreveeH7131::auto_stage_for_(float delta) const {
   const float hyst = this->auto_hysteresis_c_;
 
   float thresh_med = 0.8f;
@@ -700,44 +994,88 @@ void LibreveeH7131::update_auto_controller_(uint32_t now) {
     thresh_high = thresh_med + 0.5f;
   }
 
-  uint8_t desired = this->auto_output_;
   const float step_margin = 0.25f;
 
-  if (this->auto_output_ == 0) {
+  if (this->gear_cmd_ == 0) {
     // Currently idle: require delta >= +hysteresis to start heating
     if (delta >= thresh_high) {
-      desired = 3;
-    } else if (delta >= thresh_med) {
-      desired = 2;
-    } else if (delta >= hyst) {
-      desired = 1;
-    } else {
-      desired = 0;
+      return 3;
+    }
+    if (delta >= thresh_med) {
+      return 2;
+    }
+    return delta >= hyst ? 1 : 0;
+  }
+  // Currently heating: hold until delta <= -hysteresis * 0.5 to stop, with step hysteresis
+  if (delta <= -(hyst * 0.5f)) {
+    return 0;
+  }
+  if (delta >= thresh_high || (this->gear_cmd_ == 3 && delta >= (thresh_high - step_margin))) {
+    return 3;
+  }
+  if (delta >= thresh_med || (this->gear_cmd_ >= 2 && delta >= (thresh_med - step_margin))) {
+    return 2;
+  }
+  return 1;
+}
+
+void LibreveeH7131::update_auto_controller_(uint32_t now) {
+  // Time Auto has been heating without a break, used to spot a frozen room sensor.
+  const bool auto_heating = this->has_status_ && this->appliance_running_ &&
+                            this->mcu_mode_ == MCU_MODE_AUTO && this->auto_output_ != 0;
+  if (!auto_heating) {
+    this->auto_heat_since_ms_ = now;
+  }
+#if defined(USE_CLIMATE) && defined(USE_SENSOR)
+  if (this->climate_ != nullptr) {
+    this->climate_->check_external_sensor(now, now - this->auto_heat_since_ms_);
+  }
+#endif
+
+  if (!this->has_status_) {
+    // Blind: the MCU may still hear us, so keep telling it to stop heating in Auto.
+    this->gear_cmd_ = 0;
+    if (now - this->last_blind_idle_ms_ >= this->mcu_timeout_ms_()) {
+      this->last_blind_idle_ms_ = now;
+      this->idle_tx_due_ = true;
+    }
+    return;
+  }
+  if (!this->appliance_running_ || this->mcu_mode_ != MCU_MODE_AUTO) {
+    this->gear_cmd_ = 0;
+    return;
+  }
+
+  if (!this->auto_heat_permitted_()) {
+    // Fail safe, effective at once (no stage hold): safety fault, pending power OFF, no
+    // fresh temperature, or the onboard sensor far above the target.
+    if (this->gear_cmd_ != 0) {
+      ESP_LOGW(TAG, "Auto mode: heating is not permitted right now; forcing output to 0");
+      this->gear_cmd_ = 0;
+      this->last_stage_change_ms_ = now;
     }
   } else {
-    // Currently heating: hold until delta <= -hysteresis * 0.5 to stop, with step hysteresis
-    if (delta <= -(hyst * 0.5f)) {
-      desired = 0;
-    } else if (delta >= thresh_high) {
-      desired = 3;
-    } else if (this->auto_output_ == 3 && delta >= (thresh_high - step_margin)) {
-      desired = 3;
-    } else if (delta >= thresh_med) {
-      desired = 2;
-    } else if (this->auto_output_ >= 2 && delta >= (thresh_med - step_margin)) {
-      desired = 2;
-    } else {
-      desired = 1;
+    const float current_c = this->auto_room_temp_c_();
+    const float delta = this->target_temp_c_ - current_c;
+    const uint8_t desired = this->auto_stage_for_(delta);
+    // Stopping is immediate; raising or changing a heat gear waits for the minimum stage
+    // hold, which prevents rapid PTC/relay chattering.
+    if (desired != this->gear_cmd_ &&
+        (desired == 0 || now - this->last_stage_change_ms_ >= this->auto_stage_hold_ms_)) {
+      ESP_LOGD(TAG, "Auto stage %u -> %u (cur=%.1f°C, target=%.1f°C, delta=%.2f°C)", this->gear_cmd_, desired,
+               current_c, this->target_temp_c_, delta);
+      this->gear_cmd_ = desired;
+      this->last_stage_change_ms_ = now;
     }
   }
 
-  if (desired != this->auto_output_) {
-    // Enforce 30 s minimum stage hold to prevent rapid PTC/relay chattering
-    if (now - this->last_stage_change_ms_ >= this->auto_stage_hold_ms_) {
-      ESP_LOGD(TAG, "Auto stage %u -> %u (cur=%.1f°C, target=%.1f°C, delta=%.2f°C)",
-               this->auto_output_, desired, current_c, this->target_temp_c_, delta);
-      this->set_auto_output(desired);
-      this->last_stage_change_ms_ = now;
+  // Reconcile, on every evaluation, with the gear the MCU reports and with the last gear
+  // that went out (its echo may have been lost): a lost frame is simply sent again.
+  if (this->auto_output_ != this->gear_cmd_ || this->gear_last_tx_ != this->gear_cmd_) {
+    if (this->gear_cmd_ == 0) {
+      this->idle_tx_due_ = true;
+    } else {
+      this->enqueue_frame_(CMD_AUTO_OUTPUT, &this->gear_cmd_, 1, true);
     }
   }
 }
@@ -747,17 +1085,47 @@ void LibreveeH7131::update_auto_controller_(uint32_t now) {
 // ---------------------------------------------------------------------------
 
 bool LibreveeH7131::set_power(bool on) {
-  if (on && this->control_inhibited_) {
-    ESP_LOGW(TAG, "Refusing power ON: safety interlock active (warnings=0x%02X)", this->warnings_raw_);
-    return false;
-  }
-  if (!on && this->has_status_ && !this->appliance_running_) {
-    // Never resend 01 00 when already OFF (would restart the MCU's fan cooldown cycle!)
-    ESP_LOGD(TAG, "Skipping redundant power OFF command (MCU already off)");
+  if (on) {
+    if (!this->is_heating_allowed()) {
+      ESP_LOGW(TAG, "Refusing power ON: %s (warnings=0x%02X)",
+               this->has_status_ ? "safety interlock active" : "no current MCU status", this->warnings_raw_);
+      return false;
+    }
+    // An explicit ON supersedes a pending OFF. A frame is only needed when the heater
+    // is off, or when an OFF already went out.
+    const bool off_was_sent = this->off_pending_ && this->off_tx_count_ > 0;
+    this->off_pending_ = false;
+    this->off_tx_due_ = false;
+    if (!this->appliance_running_ || off_was_sent) {
+      const uint8_t val = 0x01;
+      this->enqueue_frame_(CMD_POWER, &val, 1, true);
+    }
     return true;
   }
-  const uint8_t val = on ? 0x01 : 0x00;
-  this->enqueue_frame_(CMD_POWER, &val, 1, true);
+
+  // OFF wins over every heat-related frame still waiting to be sent, and it stays
+  // pending (blocking all heat) until the MCU confirms it; see service_off_().
+  this->drop_queued_(CMD_POWER);
+  this->drop_queued_(CMD_MODE);
+  this->drop_queued_(CMD_AUTO_OUTPUT);
+  this->mode_tries_ = 0;
+  this->mode_tx_queued_ = false;
+  this->mode_retry_queued_ = false;
+  this->gear_cmd_ = 0;
+  if (this->off_pending_ && this->off_tx_count_ < OFF_MAX_TRIES) {
+    return true;  // already being worked on
+  }
+  const uint32_t now = millis();
+  this->off_pending_ = true;
+  this->off_tx_count_ = 0;
+  this->off_ref_ms_ = now;
+  this->off_poll_sent_ = false;
+  this->off_poll_txd_ = false;
+  this->off_seems_done_ = false;
+  // If it looks off already (and no ON went out moments ago), a repeated 01 00 would only
+  // restart the fan cooldown: service_off_() first asks for a fresh status and sends the
+  // OFF after all if the heater turns out to be running or does not answer.
+  this->off_tx_due_ = !(this->has_status_ && !this->appliance_running_ && !this->power_on_recent_(now));
   return true;
 }
 
@@ -766,11 +1134,19 @@ bool LibreveeH7131::set_mode(uint8_t mode) {
     ESP_LOGW(TAG, "Invalid mode requested: %u", mode);
     return false;
   }
-  if (mode != MCU_MODE_FAN && this->control_inhibited_) {
-    ESP_LOGW(TAG, "Refusing heating mode %u: safety interlock active (warnings=0x%02X)", mode,
+  if (mode != MCU_MODE_FAN && (!this->is_heating_allowed() || this->off_pending_)) {
+    ESP_LOGW(TAG, "Refusing heating mode %u: %s (warnings=0x%02X)", mode,
+             this->has_status_ ? "safety interlock or pending power OFF" : "no current MCU status",
              this->warnings_raw_);
     return false;
   }
+  if (mode == MCU_MODE_AUTO) {
+    this->idle_tx_due_ = true;  // never enter Auto on a heat gear left over from earlier
+  }
+  this->mode_want_ = mode;
+  this->mode_retry_queued_ = false;
+  this->mode_tries_ = MODE_RETRIES;
+  this->mode_tx_queued_ = true;
   this->enqueue_frame_(CMD_MODE, &mode, 1, true);
   return true;
 }
@@ -804,19 +1180,6 @@ bool LibreveeH7131::set_display_sleep(bool on) {
   return true;
 }
 
-bool LibreveeH7131::set_auto_output(uint8_t output) {
-  if (output > 3) {
-    output = 3;
-  }
-  if (output > 0 && this->control_inhibited_) {
-    ESP_LOGW(TAG, "Refusing auto output %u: safety interlock active; forcing 0", output);
-    output = 0;
-  }
-  this->enqueue_frame_(CMD_AUTO_OUTPUT, &output, 1, true);
-  this->auto_output_ = output;
-  return true;
-}
-
 bool LibreveeH7131::set_target_temp_c(float temp_c, bool send_to_mcu) {
   if (std::isnan(temp_c)) {
     return false;
@@ -847,9 +1210,11 @@ void LibreveeH7131::set_restored_target_temp_c(float temp_c) {
 #ifdef USE_CLIMATE
 
 void LibreveeH7131Climate::setup() {
+  // Only the target temperature is restored. Mode and action always come from the MCU,
+  // so a reboot never shows (or acts on) a heating state the heater is not in.
   auto restore = this->restore_state_();
   if (restore.has_value()) {
-    restore->apply(this);
+    this->target_temperature = restore->target_temperature;
   }
   if (std::isnan(this->target_temperature) || this->target_temperature < TARGET_MIN_C ||
       this->target_temperature > TARGET_MAX_C) {
@@ -860,7 +1225,10 @@ void LibreveeH7131Climate::setup() {
   }
 #ifdef USE_SENSOR
   if (this->ext_temp_sensor_ != nullptr) {
+    this->ext_temp_rx_ms_ = millis();
     this->ext_temp_sensor_->add_on_state_callback([this](float /*val*/) {
+      this->ext_temp_rx_ms_ = millis();
+      this->ext_frozen_ = false;
       this->sync_from_hub();
     });
   }
@@ -876,12 +1244,53 @@ void LibreveeH7131Climate::dump_config() {
 #endif
 }
 
+#ifdef USE_SENSOR
+// The external room sensor is dropped, until it reports a new value, when:
+//  - Home Assistant is not connected (its sensors keep their last value forever), or
+//  - it has not reported once during 30 minutes of continuous Auto heating (frozen).
+// The onboard sensor regulates meanwhile.
+void LibreveeH7131Climate::check_external_sensor(uint32_t now, uint32_t auto_heating_ms) {
+  if (this->ext_temp_sensor_ == nullptr || this->ext_frozen_) {
+    return;
+  }
+#ifdef USE_API
+  if (api::global_api_server == nullptr || !api::global_api_server->is_connected(true)) {
+    ESP_LOGW(TAG, "Home Assistant is not connected; using the onboard sensor until the room sensor reports again");
+    this->ext_frozen_ = true;
+    return;
+  }
+#endif
+  if (auto_heating_ms > EXT_SENSOR_FROZEN_MS && (now - this->ext_temp_rx_ms_) > EXT_SENSOR_FROZEN_MS) {
+    ESP_LOGW(TAG, "External room sensor has not reported during 30 min of heating; using the onboard sensor");
+    this->ext_frozen_ = true;
+  }
+}
+#endif
+
+#ifdef USE_SENSOR
+// Checked on every read as well, so a heat gear about to be sent never relies on a room
+// value whose source just went away.
+static bool room_sensor_source_live() {
+#ifdef USE_API
+  return api::global_api_server != nullptr && api::global_api_server->is_connected(true);
+#else
+  return true;
+#endif
+}
+#endif
+
 float LibreveeH7131Climate::get_effective_temperature_c() const {
 #ifdef USE_SENSOR
-  if (this->ext_temp_sensor_ != nullptr && this->ext_temp_sensor_->has_state()) {
-    const float ext = this->ext_temp_sensor_->state;
-    if (!std::isnan(ext) && ext >= -20.0f && ext <= 60.0f) {
-      return ext;
+  if (this->ext_temp_sensor_ != nullptr && this->ext_temp_sensor_->has_state() && !this->ext_frozen_) {
+    if (!room_sensor_source_live()) {
+      // Latched at the moment the source is seen gone, however briefly: the old value
+      // is not used again until the sensor publishes a new one.
+      this->ext_frozen_ = true;
+    } else {
+      const float ext = this->ext_temp_sensor_->state;
+      if (!std::isnan(ext) && ext >= -20.0f && ext <= 60.0f) {
+        return ext;
+      }
     }
   }
 #endif
@@ -997,16 +1406,16 @@ void LibreveeH7131Climate::control(const climate::ClimateCall &call) {
   if (want_power_off) {
     this->parent_->set_power(false);
   } else if (want_power_on) {
-    if (desired_mcu_mode != MCU_MODE_FAN && this->parent_->is_control_inhibited()) {
-      ESP_LOGW(TAG, "Ignoring climate ON/HEAT request while safety interlock is active");
+    if (desired_mcu_mode != MCU_MODE_FAN && !this->parent_->is_heating_allowed()) {
+      ESP_LOGW(TAG, "Ignoring climate ON/HEAT request: safety interlock active or no current MCU status");
       this->sync_from_hub();
       return;
     }
-    if (!this->parent_->is_running()) {
-      if (!this->parent_->set_power(true)) {
-        this->sync_from_hub();
-        return;
-      }
+    // Already running with no OFF pending: only the mode changes (so fan-only can still
+    // take over from a heat mode while a safety fault blocks power-on).
+    if (this->parent_->needs_power_on() && !this->parent_->set_power(true)) {
+      this->sync_from_hub();
+      return;
     }
     if (mode_requested) {
       this->parent_->set_mode(desired_mcu_mode);

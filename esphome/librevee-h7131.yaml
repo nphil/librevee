@@ -33,16 +33,29 @@ logger:
   baud_rate: 0
   level: INFO
 
+# This device controls a heater: its control and update channels are never left open.
+# Add api_encryption_key to your ESPHome secrets.yaml; firmware updates are protected
+# by the same key as the API.
 api:
+  encryption:
+    key: !secret api_encryption_key
 
 ota:
   - platform: esphome
+    encryption:
+    # A firmware transfer pauses the heater logic for a minute or two: before it starts,
+    # deliver any pending power OFF and take Auto mode down to "no heat". Auto resumes
+    # by itself after the update.
+    on_begin:
+      - lambda: id(h7131_hub).on_shutdown();
 
 safe_mode:
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  # The fallback hotspot stays open on purpose: it is the emergency way back in when the
+  # heater cannot reach your Wi-Fi.
   ap:
     ssid: "${name} Fallback"
 
@@ -230,6 +243,55 @@ light:
             call.set_transition_length(120);
             call.set_rgb(1.0f, 0.28f * flicker, 0.02f);
             call.set_brightness(flicker);
+            call.set_publish(false);
+            call.set_save(false);
+            call.perform();
+      - flicker:
+          name: "Candle"
+          alpha: 94%
+          intensity: 2.5%
+      # The effects below only change the colour, so the brightness you set is kept.
+      - lambda:
+          name: "Rainbow"
+          update_interval: 100ms
+          lambda: |-
+            static int hue = 0;
+            hue = (hue + 1) % 360;
+            float r, g, b;
+            hsv_to_rgb(hue, 1.0f, 1.0f, r, g, b);
+            auto call = id(night_light).turn_on();
+            call.set_transition_length(100);
+            call.set_rgb(r, g, b);
+            call.set_publish(false);
+            call.set_save(false);
+            call.perform();
+      - lambda:
+          name: "Ocean"
+          update_interval: 150ms
+          lambda: |-
+            static float phase = 0.0f;
+            phase += 0.03f;
+            if (phase > 6.283185f) phase -= 6.283185f;
+            float r, g, b;
+            hsv_to_rgb(static_cast<int>(200.0f + 28.0f * sinf(phase)), 1.0f, 1.0f, r, g, b);
+            auto call = id(night_light).turn_on();
+            call.set_transition_length(150);
+            call.set_rgb(r, g, b);
+            call.set_publish(false);
+            call.set_save(false);
+            call.perform();
+      - lambda:
+          name: "Sunset"
+          update_interval: 150ms
+          lambda: |-
+            static float phase = 0.0f;
+            phase += 0.025f;
+            if (phase > 6.283185f) phase -= 6.283185f;
+            float r, g, b;
+            hsv_to_rgb(static_cast<int>(360.0f + 8.0f + 22.0f * sinf(phase)) % 360, 1.0f, 1.0f, r, g, b);
+            auto call = id(night_light).turn_on();
+            call.set_transition_length(150);
+            call.set_rgb(r, g, b);
             call.set_publish(false);
             call.set_save(false);
             call.perform();

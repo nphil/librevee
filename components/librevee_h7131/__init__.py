@@ -6,6 +6,7 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import uart
 from esphome.const import CONF_ID
+from esphome.core import TimePeriod
 
 CODEOWNERS = ["@nphil"]
 DEPENDENCIES = ["uart"]
@@ -43,10 +44,19 @@ CONFIG_SCHEMA = (
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(LibreveeH7131),
-            cv.Optional(CONF_STATUS_INTERVAL, default="5s"): cv.positive_time_period_milliseconds,
+            # Faults and the room temperature are only as fresh as this poll.
+            cv.Optional(CONF_STATUS_INTERVAL, default="5s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=TimePeriod(seconds=1), max=TimePeriod(seconds=30)),
+            ),
             cv.Optional(CONF_HEARTBEAT_INTERVAL, default="1s"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_WIFI_LED, default=True): cv.boolean,
-            cv.Optional(CONF_TX_SPACING, default="150ms"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_TX_SPACING, default="150ms"): cv.All(
+                cv.positive_time_period_milliseconds,
+                # Kept short so the confirmation polls for OFF and mode changes are answered
+                # before a repeat is due, and safety frames never starve the periodic polls.
+                cv.Range(min=TimePeriod(milliseconds=150), max=TimePeriod(milliseconds=300)),
+            ),
             cv.Optional(CONF_AUTO_RESPONSE_PROFILE, default="balanced"): cv.enum(
                 AUTO_RESPONSE_PROFILES, lower=True
             ),
@@ -56,6 +66,16 @@ CONFIG_SCHEMA = (
     )
     .extend(cv.COMPONENT_SCHEMA)
     .extend(uart.UART_DEVICE_SCHEMA)
+)
+
+FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
+    "librevee_h7131",
+    baud_rate=9600,
+    require_tx=True,
+    require_rx=True,
+    data_bits=8,
+    parity="NONE",
+    stop_bits=1,
 )
 
 

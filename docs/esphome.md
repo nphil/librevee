@@ -14,8 +14,8 @@ This guide walks through compiling [`esphome/librevee-h7131.yaml`](../esphome/li
      name: librevee-h7131
      friendly_name: "Space Heater"
    ```
-   Make sure `wifi_ssid` and `wifi_password` exist in your ESPHome `secrets.yaml`.
-4. *(Optional)* To drive Auto mode from a dedicated room temperature sensor in Home Assistant (instead of the heater's onboard thermistor right next to the heating element), uncomment the `homeassistant` sensor and `external_temperature_sensor:` line in the YAML. If that room sensor ever goes unavailable, `librevee_h7131` automatically falls back to the onboard thermistor.
+   Make sure `wifi_ssid`, `wifi_password` and `api_encryption_key` exist in your ESPHome `secrets.yaml` (generate a key with `openssl rand -base64 32`). The key encrypts both the Home Assistant API and wireless firmware updates, so nobody else on your network can switch the heater on or reflash it. The fallback hotspot is left open on purpose as the emergency way back in.
+4. *(Optional)* To drive Auto mode from a dedicated room temperature sensor in Home Assistant (instead of the heater's onboard thermistor), uncomment the `homeassistant` sensor and `external_temperature_sensor:` line in the YAML. The onboard thermistor takes over automatically whenever the room sensor cannot be trusted (see [Safety behavior](#safety-behavior)).
 5. Click **Install -> Manual download** and download **Application Image** (`image_firmware_is.0x00C000.bin`).
    - On LibreTiny `1.14.0` + ESPHome `2026.11.3`, `image_firmware_is.0x00C000.bin` is **already** a complete AmebaZ2 OTA image signed with the public default HMAC-SHA256 key, trailing `sum32` checksum, and a LibreTiny timestamp serial (`> 10030`). Run `tools/prepare_esphome_ota.py` on it to verify all hashes/size/checksum (and extract `md5[8:24]`).
 
@@ -114,9 +114,9 @@ Once ESPHome is running on the H7131, you **never** need `prepare_esphome_ota.py
 | Capability | Behavior |
 | --- | --- |
 | Modes | `off`, `heat` (manual Low/Med/High), `heat_cool` (Auto thermostat), `fan_only` |
-| Fan Modes | `low` (MCU mode 1), `medium` (mode 2), `high` (mode 3), `auto` (mode 5) |
+| Fan Modes | `low` (MCU mode 1), `medium` (mode 2), `high` (mode 3), `auto` (mode 5). Selecting a fan mode also powers the heater on. Changing only the target temperature or swing never does. |
 | Swing Modes | `off`, `horizontal` (oscillation) |
-| Target Temp | `5.0–30.0 °C` (`41–86 °F`), `0.5 °C` step, restored across reboots (ignores MCU boot-zero `0`) |
+| Target Temp | `5.0–30.0 °C` (`41–86 °F`), `0.5 °C` step, restored across reboots (ignores MCU boot-zero `0`). Mode and action are never restored: they always come from the MCU. |
 | Temperature Source | Optional external HA sensor with automatic fallback to onboard NTC thermistor |
 | Action Reporting | `off`, `fan`, `heating`, `idle` |
 
@@ -131,7 +131,28 @@ When running in `heat_cool` (Auto) mode, `librevee_h7131` modulates the MCU's 4-
 | `fast` | `>= +hysteresis` | `>= +0.4 °C` | `>= +1.0 °C` |
 
 - Default `auto_hysteresis`: `0.5 °C` (stops heating once `delta <= -hysteresis / 2`).
-- Default `auto_stage_hold`: `30s` minimum dwell between gear changes (prevents relay/PTC chatter; safety faults cut to `0` immediately).
+- Default `auto_stage_hold`: `30s` minimum dwell before a heat gear is raised or changed (prevents relay/PTC chatter). Stopping (gear `0`) is never delayed.
+- The controller compares the gear it wants with the gear the MCU reports every 2 s and re-sends until they match, so a lost frame cannot leave a heat gear running.
+
+### Safety behavior
+
+The control MCU keeps its own hardware protections (thermal cutoff, tip-over switch, 24 h shutdown). On top of that, `librevee_h7131` is built so that every failure ends with less heat, never more:
+
+| Situation | What the firmware does |
+| --- | --- |
+| Power OFF requested | OFF goes out ahead of everything else, cancels queued power-on / mode / gear frames, blocks all heat while pending, and is repeated on a timer (1 s apart, then 5 s, up to 6 times; a new OFF request starts over) until the MCU confirms "not running" with its echo of the OFF or a status frame that is newer than the OFF. It is skipped only when a fresh status confirms the heater is already off (a repeated OFF restarts the fan cooldown). Right after an ON was sent, "not running" is not trusted until the heater has had time to start. |
+| No status frame (`F1`/`F2`) for 3× `status_interval` (min 15 s), or none yet since boot | Power-on and heat modes are refused, "stop heating" (`09 00`) is sent blind, and an OFF request is still sent. Heartbeat or temperature replies alone do not count as status. |
+| Safety fault (`F2[13] & 0x1D`) | Power-on, heat modes and Auto heat gears are refused, also for frames that were already queued. |
+| Overheat or tip-over while running | The heater is also switched off and stays off until someone turns it on again. |
+| Auto: onboard temperature missing or older than the MCU timeout | Gear `0`, even when an external room sensor is configured. |
+| Auto: onboard sensor `>= target + 8 °C` | Gear `0`, whatever the external room sensor says (wrong or misplaced sensor). |
+| Auto: external room sensor with Home Assistant disconnected, or silent during 30 min of continuous heating | The room sensor is ignored until it reports a new value; the onboard sensor regulates meanwhile. |
+| Requested mode not shown by a status frame that arrived after the mode frame | The mode frame is re-sent up to 3 times within a few seconds; a repeat is dropped as soon as a key is pressed at the panel or the status goes stale. Fan-only can always be selected on a running heater, also during a fault. |
+| Reboot or firmware update (OTA, restart, safe mode) | Before a firmware transfer starts (`ota.on_begin` in the YAML) and again before the reboot, a power OFF that is not confirmed yet is delivered; otherwise an Auto heat gear is set to `0` and re-established afterwards. After an unexpected reset, a leftover Auto gear is cut until the controller is back in charge. |
+
+`status_interval` is limited to `1s–30s` and `tx_spacing` to `150ms–300ms`, because fault detection, temperature freshness and the delivery of safety frames depend on them.
+
+These rules are exercised by a host simulation of the real component source against a fake MCU (`tests/firmware/`, run by `pytest tests/test_firmware_sim.py`).
 
 ### All Entities Exposed by `librevee-h7131.yaml`
 
@@ -158,4 +179,4 @@ When running in `heat_cool` (Auto) mode, `librevee_h7131` modulates the MCU's 4-
 | `text_sensor` | `MCU Firmware Version` | Queried via `CMD 0xF7` (`0x01`) |
 | `event` | `Panel Interaction` | Fires `"pressed"` on `F2[13] bit 7` (`0x80`) |
 | `event` | `Light Button` | Fires `"pressed"` on `F2[4] != 0`; locally toggles `Night Light` |
-| `light` | `Night Light` | 25 kHz RGB PWM (`PA2`/`PA11`/`PA3`) with `Pulse`, `Random`, and `Ember Glow` effects |
+| `light` | `Night Light` | The RGB LED ring at the foot of the tower: 25 kHz RGB PWM (`PA2`/`PA11`/`PA3`) with `Pulse`, `Random`, `Ember Glow`, `Candle`, `Rainbow`, `Ocean` and `Sunset` effects (the last three only change the colour, so your brightness is kept) |

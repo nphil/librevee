@@ -13,6 +13,7 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import CoreState, Event, HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 from homeassistant.loader import async_get_integration
@@ -56,7 +57,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             cfg.get(CONF_ENABLE_OTA_ENDPOINT, DEFAULT_ENABLE_OTA_ENDPOINT)
         ),
     )
-    await hub.async_start()
+    try:
+        await hub.async_start()
+    except OSError as err:
+        await hub.async_stop()
+        raise ConfigEntryNotReady(
+            f"Cannot start Librevee hub on {hub.mqtt_host}:{hub.mqtt_port}: {err}"
+        ) from err
     try:
         entry.runtime_data = hub
 
@@ -85,9 +92,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Librevee config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    hub: LibreveeHub | None = getattr(entry, "runtime_data", None)
-    if hub is not None:
-        await hub.async_stop()
+    if unload_ok:
+        await entry.runtime_data.async_stop()
     return unload_ok
 
 

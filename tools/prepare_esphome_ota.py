@@ -458,7 +458,11 @@ def main() -> int:
     if args.out is None:
         info = inspect_image(raw)
         print_inspection(info, str(args.input))
-        return 0 if (info.fits_slot and info.all_hashes_ok) else 1
+        return 0 if (
+            info.fits_slot
+            and info.all_hashes_ok
+            and (not info.has_trailing_sum32 or info.trailing_sum32_ok)
+        ) else 1
 
     out_bytes, after = prepare_ota_image(
         raw,

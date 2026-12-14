@@ -18,7 +18,7 @@ Workspace checkout: `/data/home/librevee`
 | `tools/prepare_esphome_ota.py` | AmebaZ2 OTA image inspector & wireless packager for compiled ESPHome/LibreTiny `.ota.bin` images (serial bump, HMAC-SHA256 signing, trailing `sum32`, slot size check) |
 | `tools/ota_and_mqtt_server.py` | Standalone temporary HTTP/HTTPS OTA + MQTT 3.1.1 server used during initial wireless flashing |
 | `firmware/` | Reference H7131 OTA images (`H7131_SW1.00.29_OTA.bin` stock rollback image and `H7131_SW1.00.30_LOCAL.bin` patched local image) |
-| `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`) |
+| `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`) and the firmware safety simulation (`test_firmware_sim.py` builds the real `components/librevee_h7131` source against `tests/firmware/esphome_stub.h` and runs `tests/firmware/sim_h7131.cpp` against a simulated MCU) |
 | `assets/` | Source SVG branding (`icon.svg`, `logo.svg`, `logo-dark.svg`); raster PNGs live under `custom_components/librevee/brand/` |
 | `docs/` | Deep technical docs: [`architecture.md`](docs/architecture.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |
 | `hacs.json` | Home Assistant Community Store / Marketplace metadata |
@@ -30,7 +30,8 @@ Workspace checkout: `/data/home/librevee`
 ```bash
 cd /data/home/librevee
 
-# Integration & protocol tests
+# Integration, protocol and firmware-safety tests. Needs `homeassistant` and `pytest`
+# installed, plus a C++ compiler (g++, clang++ or `zig c++`) for the firmware simulation.
 pytest tests/
 
 # Verify ESPHome component Python files and tools compile cleanly
@@ -78,12 +79,18 @@ Custom LAN hostnames or ports work as long as `mqtt_host` and `ota_url` are `<= 
 
 - **Multi-device scalability:** Keep device-specific ESPHome code isolated under `components/librevee_<model>/` and `esphome/librevee-<model>.yaml`. Share common local MQTT / OTA / UI plumbing in `custom_components/librevee/`.
 - **H7131 MCU safety invariants (non-negotiable):**
-  1. Never echo `01 00` (OFF) back to the MCU when it is already off — a repeated OFF restarts the MCU's fan cooldown cycle.
-  2. Never let an MCU boot target of `0` overwrite ESPHome's restored target temperature.
-  3. Enforce `control_inhibited = (F2[13] & 0x1D) != 0` (Overheat `0x01` | Tip-Over `0x04` | NTC Fault `0x08` | Safety Guard `0x10`) and refuse heating commands while active.
+  1. Never send `01 00` (OFF) to an MCU that is certainly already off (it restarts the fan cooldown). OFF may only be skipped when a fresh status confirms "not running"; a wrongly skipped OFF is far worse than a redundant one.
+  2. Never let an MCU boot target of `0` overwrite ESPHome's restored target temperature. Only the target is restored at boot; mode and action always come from the MCU.
+  3. Enforce `control_inhibited = (F2[13] & 0x1D) != 0` (Overheat `0x01` | Tip-Over `0x04` | NTC Fault `0x08` | Safety Guard `0x10`) and refuse heating commands while active, when requested and again when a queued frame is about to be sent.
   4. Report `F2[13] & 0x02` (`auto_shutdown_24h`) separately — do NOT block an explicit user restart (matches stock firmware).
   5. Treat `F2[13] & 0x80` as a `panel_interaction` event, never as a fault.
   6. Always enforce `>= 150 ms` spacing between UART TX frames and a `10 s` partial-tail reset on RX.
+  7. Never fire-and-forget a safety command. Power OFF stays pending (blocking all heat) and is repeated until the MCU reports "not running"; the Auto heat gear is reconciled against the gear the MCU reports; a requested mode is re-sent until reported. OFF and "stop heating" (`09 00`) bypass the TX queue.
+  8. Heat needs a fresh status frame (`F1`/`F2` within the MCU timeout; other traffic does not count). Without one: refuse power-on and heat modes, send `09 00` blind, still send a requested OFF.
+  9. Auto must fail to gear `0`: no fresh onboard temperature (even with an external sensor), onboard `>= target + 8 °C`, safety fault, or pending OFF. An external room sensor is ignored until it reports again when Home Assistant is disconnected or it stayed silent during 30 min of continuous heating.
+  10. Overheat or tip-over while running also switches the heater off; nothing turns it back on by itself. `on_shutdown` (reboot, and `ota.on_begin` in the YAML before a firmware transfer blocks the loop) delivers a pending OFF and never leaves an Auto heat gear latched. Nothing at boot may change the heater's state except cutting a leftover Auto gear.
+  11. Every change to `components/librevee_h7131` must keep `pytest tests/test_firmware_sim.py` green, add a scenario for any new heat-related path, and compile with `esphome compile` before release.
+- **Patched-stock (MQTT) heat rules:** assume Auto Stop is on until the heater reports otherwise; never let a target-temperature or Auto Stop change start heating from fan-only mode; entities stay unavailable after a reconnect until the heater reports again.
 - **AmebaZ2 OTA invariants:**
   1. Never exceed `0xE0000` (917,504 bytes) for an H7131 OTA slot (`OTA1 = 0x00C000+0xE0000`, `OTA2 = 0x0EC000+0xE0000`).
   2. Always recompute `ota_signature` (`0x0000..0x0020`) **before** sub-image 0's HMAC (`0x0000..hash0`), because sub-image 0 hashes over the key block.

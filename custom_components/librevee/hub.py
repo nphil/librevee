@@ -77,6 +77,10 @@ _OTA_VIEW_KEY = f"{DOMAIN}_ota_view_registered"
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 
 
+# How long a just-sent power ON is assumed to be in effect before it is reported.
+POWER_ON_SETTLE_SECONDS = 10.0
+
+
 @dataclass
 class LibreveeDevice:
     """Live connection and decoded state for one Govee heater."""
@@ -84,6 +88,7 @@ class LibreveeDevice:
     device_id: str
     connected: bool = False
     last_seen: float = 0.0
+    power_on_sent: float = float("-inf")
     device_ip: str = ""
     client_id: str = ""
     topic_hash: str = ""
@@ -191,8 +196,11 @@ class LibreveeOtaFileView(HomeAssistantView):
                 s_str, e_str = match.group(1), match.group(2)
                 if s_str:
                     start = int(s_str)
-                if e_str:
-                    end = min(int(e_str), total - 1)
+                    if e_str:
+                        end = min(int(e_str), total - 1)
+                elif e_str:
+                    # Suffix range "bytes=-N": the last N bytes.
+                    start = max(0, total - int(e_str))
                 if start >= total or start > end:
                     return web.Response(
                         status=416,
@@ -288,9 +296,6 @@ class LibreveeHub:
 
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-            self.bound_port = None
 
         for writer in list(self._writers):
             try:
@@ -304,6 +309,13 @@ class LibreveeHub:
             await asyncio.gather(*self._client_tasks, return_exceptions=True)
         self._client_tasks.clear()
         self._writers.clear()
+
+        if self._server is not None:
+            # Python 3.12+ wait_closed() blocks until every client connection
+            # is gone, so it must run after the clients above were closed.
+            await self._server.wait_closed()
+            self._server = None
+            self.bound_port = None
 
         for dev in self.devices.values():
             was_connected = dev.connected
@@ -674,6 +686,10 @@ class LibreveeHub:
                 old_writer.close()
             except Exception:  # noqa: BLE001
                 pass
+        if old_writer is not writer:
+            # New session: the last decoded state may be out of date, so entities stay
+            # unavailable (and no OFF is skipped) until the heater reports again.
+            dev.state.has_status = False
         dev.writer = writer
         dev.connected = True
         dev.last_seen = time.monotonic()
@@ -849,6 +865,16 @@ class LibreveeHub:
         dev = self.devices.get(device_id)
         if dev is None or not dev.ga_topic:
             return False
+        if on:
+            dev.power_on_sent = time.monotonic()
+        elif (
+            dev.state.has_status
+            and not dev.state.power
+            and time.monotonic() - dev.power_on_sent > POWER_ON_SETTLE_SECONDS
+        ):
+            # A repeated OFF restarts the heater's fan cooldown cycle. An ON sent
+            # moments ago may not be reported yet, so that OFF still goes out.
+            return True
         return await self._publish_to_device(
             device_id,
             build_turn_command(dev.ga_topic, on),

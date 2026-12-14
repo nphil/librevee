@@ -1,0 +1,1266 @@
+// Runs the real librevee_h7131 firmware logic on a PC against a simulated H7131 control
+// MCU and checks the heater safety rules. Built and run by tests/test_firmware_sim.py.
+#include "librevee_h7131.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace esphome {
+uint32_t sim_now_ms = 1000;
+namespace api {
+static APIServer sim_api_server;
+APIServer *global_api_server = &sim_api_server;
+}  // namespace api
+}  // namespace esphome
+
+using namespace esphome;
+using namespace esphome::librevee_h7131;
+
+static int g_failures = 0;
+static const char *g_test = "";
+
+#define CHECK(cond) \
+  do { \
+    if (!(cond)) { \
+      std::printf("FAIL [%s] line %d: %s\n", g_test, __LINE__, #cond); \
+      g_failures++; \
+    } \
+  } while (0)
+
+static uint16_t c_to_f100(float c) { return static_cast<uint16_t>(std::lround((c * 1.8f + 32.0f) * 100.0f)); }
+
+struct Sent {
+  uint32_t at;
+  uint8_t cmd;
+  std::vector<uint8_t> data;
+};
+
+// What the heater's control MCU does with frames from the Wi-Fi module.
+struct Mcu {
+  bool alive{true};         // false: the MCU neither hears nor answers (dead link)
+  bool deaf_wifi{false};    // true: the MCU obeys, but none of its frames reach the Wi-Fi module
+  bool mute_status{false};  // true: status polls go unanswered (other traffic continues)
+  bool echo_power{true};    // false: power changes are only visible in the next status
+  uint8_t lose_cmd{0};      // the next `lose_count` frames with this command are lost on the wire
+  int lose_count{0};
+  uint8_t mute_reply_cmd{0};  // the MCU obeys this command but its answer never arrives
+  uint32_t power_on_lag_ms{0};  // how long the MCU takes to report "running" after an ON
+  bool starting{false};
+  uint32_t start_requested_at{0};
+
+  bool running{false};
+  uint8_t mode{MCU_MODE_MEDIUM};
+  uint8_t gear{0};
+  uint8_t warn{0};
+  bool temp_valid{true};
+  float temp_c{20.0f};
+  uint16_t target_f100{0};
+
+  int off_while_off{0};      // 01 00 received while already off (restarts fan cooldown)
+  int heat_during_fault{0};  // heat-producing command received while a fault is flagged
+
+  std::vector<uint8_t> frame(uint8_t cmd, std::initializer_list<uint8_t> payload) const {
+    std::vector<uint8_t> out = {FRAME_RX_HEAD, FRAME_TAG, cmd, 0x00, static_cast<uint8_t>(payload.size())};
+    out.insert(out.end(), payload);
+    out.push_back(LibreveeH7131::calc_checksum(out.data(), out.size()));
+    return out;
+  }
+
+  std::vector<uint8_t> status(uint8_t cmd) const {
+    return this->frame(cmd, {static_cast<uint8_t>(this->running ? 1 : 0), this->mode, this->gear, 0, 0, 0, 0, 0, 0,
+                             0, 0, 0x05, 0xA0, this->warn});
+  }
+
+  void tick() {
+    if (this->starting && sim_now_ms - this->start_requested_at >= this->power_on_lag_ms) {
+      this->starting = false;
+      this->running = true;
+    }
+  }
+
+  std::vector<uint8_t> handle(const Sent &f) {
+    if (!this->alive) {
+      return {};
+    }
+    if (this->lose_count > 0 && f.cmd == this->lose_cmd) {
+      this->lose_count--;
+      return {};
+    }
+    std::vector<uint8_t> reply = this->apply(f);
+    return (this->deaf_wifi || f.cmd == this->mute_reply_cmd) ? std::vector<uint8_t>{} : reply;
+  }
+
+  std::vector<uint8_t> apply(const Sent &f) {
+    const uint8_t arg = f.data.empty() ? 0 : f.data[0];
+    const bool fault = (this->warn & WARN_INHIBIT_MASK) != 0;
+    switch (f.cmd) {
+      case CMD_HEARTBEAT:
+        return this->frame(CMD_HEARTBEAT, {0x01});
+      case CMD_STATUS_POLL:
+        return this->mute_status ? std::vector<uint8_t>{} : this->status(CMD_STATUS_POLL);
+      case CMD_TEMP_POLL: {
+        const uint16_t raw = this->temp_valid ? c_to_f100(this->temp_c) : 0xFFFF;
+        return this->frame(CMD_TEMP_POLL, {static_cast<uint8_t>(raw >> 8), static_cast<uint8_t>(raw & 0xFF)});
+      }
+      case CMD_MCU_VERSION:
+        return this->frame(CMD_MCU_VERSION, {0x01, 1, 0, 7});
+      case CMD_POWER:
+        if (arg == 0 && !this->running && !this->starting) {
+          this->off_while_off++;
+        }
+        if (arg != 0 && fault) {
+          this->heat_during_fault++;
+        }
+        if (arg != 0 && this->power_on_lag_ms != 0 && !this->running) {
+          this->starting = true;
+          this->start_requested_at = sim_now_ms;
+        } else {
+          this->starting = false;
+          this->running = arg != 0;
+        }
+        return this->echo_power ? this->frame(CMD_POWER, {arg}) : std::vector<uint8_t>{};
+      case CMD_MODE:
+        if (arg != MCU_MODE_FAN && fault) {
+          this->heat_during_fault++;
+        }
+        this->mode = arg;
+        return this->frame(CMD_MODE, {arg});
+      case CMD_AUTO_OUTPUT:
+        if (arg != 0 && fault) {
+          this->heat_during_fault++;
+        }
+        this->gear = arg;
+        return this->frame(CMD_AUTO_OUTPUT, {arg});
+      case CMD_TARGET_TEMP:
+        this->target_f100 = static_cast<uint16_t>((f.data[0] << 8) | f.data[1]);
+        return {};
+      default:
+        return {};
+    }
+  }
+};
+
+struct Sim {
+  LibreveeH7131 hub;
+  LibreveeH7131Climate climate;
+  sensor::Sensor ext;
+  Mcu mcu;
+  std::vector<Sent> sent;
+  size_t consumed{0};
+  bool blind_off_expected{false};  // scenarios where the MCU's state is unknown, so a repeated OFF is right
+
+  explicit Sim(bool with_ext = false) {
+    api::global_api_server->connected = true;
+    this->climate.set_parent(&this->hub);
+    this->hub.set_climate(&this->climate);
+    if (with_ext) {
+      this->climate.set_external_temperature_sensor(&this->ext);
+    }
+  }
+
+  void boot() {
+    this->hub.setup();
+    this->climate.setup();
+  }
+
+  // Deliver everything the firmware wrote to the MCU and queue the MCU's answers.
+  void pump() {
+    while (this->consumed < this->hub.written.size()) {
+      const uart::Written &w = this->hub.written[this->consumed++];
+      const std::vector<uint8_t> &b = w.bytes;
+      CHECK(b.size() >= 6 && b[0] == FRAME_TX_HEAD && b[1] == FRAME_TAG && b[3] == 0x00);
+      CHECK(b.size() == static_cast<size_t>(b[4]) + 6);
+      CHECK(b.back() == LibreveeH7131::calc_checksum(b.data(), b.size() - 1));
+      Sent f{w.at, b[2], std::vector<uint8_t>(b.begin() + 5, b.end() - 1)};
+      this->sent.push_back(f);
+      this->push(this->mcu.handle(f));
+    }
+  }
+
+  void push(const std::vector<uint8_t> &bytes) { this->hub.rx.insert(this->hub.rx.end(), bytes.begin(), bytes.end()); }
+
+  void step(uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 10) {
+      sim_now_ms += 10;
+      this->mcu.tick();
+      this->hub.loop();
+      this->pump();
+    }
+  }
+
+  int count(uint8_t cmd, int arg = -1) const {
+    int n = 0;
+    for (const Sent &f : this->sent) {
+      if (f.cmd == cmd && (arg < 0 || (!f.data.empty() && f.data[0] == arg))) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  int heat_gears() const {
+    return this->count(CMD_AUTO_OUTPUT, 1) + this->count(CMD_AUTO_OUTPUT, 2) + this->count(CMD_AUTO_OUTPUT, 3);
+  }
+
+  bool step_until_sent(uint8_t cmd, int arg, uint32_t max_ms) {
+    const int before = this->count(cmd, arg);
+    for (uint32_t t = 0; t < max_ms; t += 10) {
+      this->step(10);
+      if (this->count(cmd, arg) > before) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Rules that must hold in every scenario.
+  void finish() {
+    this->pump();
+    for (size_t i = 1; i < this->sent.size(); i++) {
+      CHECK(this->sent[i].at - this->sent[i - 1].at >= 150);
+    }
+    CHECK(this->mcu.heat_during_fault == 0);
+    if (!this->blind_off_expected) {
+      CHECK(this->mcu.off_while_off == 0);
+    }
+  }
+};
+
+// A heater running in Auto with a 21 °C target and the given room temperature.
+static void auto_sim(Sim *s, float room_c) {
+  s->climate.restored = climate::ClimateDeviceRestoreState{21.0f};
+  s->mcu.running = true;
+  s->mcu.mode = MCU_MODE_AUTO;
+  s->mcu.temp_c = room_c;
+  s->boot();
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+static void test_boot_changes_nothing() {
+  g_test = "boot never changes the heater state";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(4000);
+  CHECK(s.hub.is_mcu_connected());
+  CHECK(s.hub.is_running());
+  CHECK(s.count(CMD_POWER) == 0 && s.count(CMD_MODE) == 0 && s.count(CMD_AUTO_OUTPUT) == 0);
+  CHECK(s.mcu.running && s.mcu.mode == MCU_MODE_HIGH);
+  s.finish();
+}
+
+static void test_boot_target_zero_ignored() {
+  g_test = "an MCU target of 0 never replaces the restored target";
+  Sim s;
+  s.climate.restored = climate::ClimateDeviceRestoreState{23.0f};
+  s.boot();
+  s.step(2000);
+  s.push(s.mcu.frame(CMD_TARGET_TEMP, {0x00, 0x00}));
+  s.step(500);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 23.0f) < 0.01f);
+  s.push(s.mcu.frame(CMD_TARGET_TEMP, {0x1B, 0x58}));  // 70.00 °F from the panel
+  s.step(500);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 21.11f) < 0.01f);
+  CHECK(s.climate.mode == climate::CLIMATE_MODE_OFF);
+  s.finish();
+}
+
+static void test_boot_cuts_inherited_auto_gear() {
+  g_test = "an Auto heat gear left over from before a reset is cut until control is re-established";
+  Sim s;
+  s.mcu.gear = 3;  // the Wi-Fi module crashed while heating
+  auto_sim(&s, 18.0f);
+  s.step(4000);
+  CHECK(s.mcu.gear == 0);
+  s.step(40000);
+  CHECK(s.mcu.gear == 3);  // regulated again after the stage hold
+  s.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Power OFF
+// ---------------------------------------------------------------------------
+
+static void test_off_when_already_off() {
+  g_test = "OFF is never repeated when already off";
+  Sim s;
+  s.boot();
+  s.step(2000);
+  for (int i = 0; i < 3; i++) {
+    s.hub.set_power(false);
+    s.step(700);
+  }
+  CHECK(s.count(CMD_POWER) == 0);
+  s.finish();
+}
+
+static void test_on_then_off_before_send() {
+  g_test = "ON then OFF before anything was sent leaves the heater off";
+  Sim s;
+  s.boot();
+  s.step(2000);
+  CHECK(s.hub.set_power(true));
+  s.hub.set_mode(MCU_MODE_HIGH);
+  s.hub.set_power(false);
+  s.step(3000);
+  CHECK(s.count(CMD_POWER, 1) == 0);
+  CHECK(s.count(CMD_MODE) == 0);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_on_sent_then_off_before_report() {
+  g_test = "OFF right after ON reaches the heater even before it reports running";
+  Sim s;
+  s.mcu.echo_power = false;
+  s.boot();
+  s.step(5500);  // just after a status poll, so the next one is 5 s away
+  CHECK(s.hub.set_power(true));
+  CHECK(s.step_until_sent(CMD_POWER, 1, 1500));
+  CHECK(s.mcu.running && !s.hub.is_running());
+  s.hub.set_power(false);
+  s.step(1500);
+  CHECK(!s.mcu.running);
+  s.step(15000);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_off_during_mcu_startup() {
+  g_test = "OFF right after ON lands even while the heater is still starting up";
+  Sim s;
+  s.mcu.echo_power = false;
+  s.mcu.power_on_lag_ms = 1200;
+  s.boot();
+  s.step(5500);
+  CHECK(s.hub.set_power(true));
+  CHECK(s.step_until_sent(CMD_POWER, 1, 1500));
+  s.hub.set_power(false);
+  s.step(15000);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  CHECK(!s.mcu.running && !s.mcu.starting);
+  s.finish();
+}
+
+static void test_lost_off_during_mcu_startup() {
+  g_test = "an OFF lost while the heater is still starting up is sent again";
+  Sim s;
+  s.mcu.echo_power = false;
+  s.mcu.power_on_lag_ms = 1200;
+  s.boot();
+  s.step(5500);
+  CHECK(s.hub.set_power(true));
+  CHECK(s.step_until_sent(CMD_POWER, 1, 1500));
+  s.mcu.lose_cmd = CMD_POWER;
+  s.mcu.lose_count = 1;
+  s.hub.set_power(false);
+  s.step(15000);  // "not running" reports during the start-up must not count as confirmation
+  CHECK(s.count(CMD_POWER, 0) == 2);
+  CHECK(!s.mcu.running && !s.mcu.starting);
+  s.finish();
+}
+
+static void test_lost_off_during_startup_then_silence() {
+  g_test = "waiting out a start-up never ends in giving up on the OFF";
+  Sim s;
+  s.blind_off_expected = true;
+  s.mcu.echo_power = false;
+  s.mcu.power_on_lag_ms = 1200;
+  s.boot();
+  s.step(5500);
+  CHECK(s.hub.set_power(true));
+  CHECK(s.step_until_sent(CMD_POWER, 1, 1500));
+  s.mcu.lose_cmd = CMD_POWER;
+  s.mcu.lose_count = 1;
+  s.hub.set_power(false);
+  s.step(800);             // one "not running" report arrives while the heater is still starting
+  s.mcu.deaf_wifi = true;  // and then nothing from the MCU any more
+  s.step(10000);
+  CHECK(!s.mcu.running && !s.mcu.starting);
+  s.finish();
+}
+
+static void test_old_status_read_late() {
+  g_test = "an old 'off' report read after a long pause cannot cancel a new OFF";
+  Sim s;
+  s.boot();
+  s.step(5500);
+  s.push(s.mcu.status(CMD_STATUS_POLL));  // an older answer: off
+  s.mcu.running = true;                   // then switched on at the panel; that report was lost
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.hub.set_power(false);
+  sim_now_ms += 700;  // the firmware is busy and reads nothing for a while
+  s.step(4000);
+  CHECK(!s.mcu.running);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  s.finish();
+}
+
+static void test_off_during_startup_with_echo() {
+  g_test = "the MCU's echo of an ON is not proof that the heater has started";
+  Sim s;
+  s.mcu.power_on_lag_ms = 1200;  // echoes the ON at once, reports "running" 1.2 s later
+  s.boot();
+  s.step(4800);
+  CHECK(s.hub.set_power(true));
+  s.step(400);  // the 5 s status poll in between still says "off"
+  s.hub.set_power(false);
+  s.step(15000);
+  CHECK(!s.mcu.running && !s.mcu.starting);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  s.finish();
+}
+
+static void test_stale_report_in_buffer() {
+  g_test = "an old 'off' report already waiting to be read cannot cancel a new OFF";
+  Sim s;
+  s.boot();
+  s.step(5500);
+  s.push(s.mcu.status(CMD_STATUS_POLL));  // an older answer: off
+  s.mcu.running = true;                   // then switched on at the panel
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  s.hub.set_power(false);  // requested before either frame was read
+  s.step(3000);
+  CHECK(!s.mcu.running);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  s.finish();
+}
+
+static void test_early_report_then_silence() {
+  g_test = "one early report does not stop the OFF from being repeated";
+  Sim s;
+  s.blind_off_expected = true;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(2000);
+  s.mcu.lose_cmd = CMD_POWER;
+  s.mcu.lose_count = 1;
+  s.hub.set_power(false);
+  CHECK(s.step_until_sent(CMD_POWER, 0, 1000));
+  s.push(s.mcu.status(CMD_STATUS_PUSH));  // still running, 0.1 s after the lost OFF
+  s.step(100);
+  s.mcu.deaf_wifi = true;  // after that nothing from the MCU arrives any more
+  s.step(5000);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_new_off_after_retries_ran_out() {
+  g_test = "a new OFF request works again after an earlier one ran out of attempts";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(2000);
+  s.mcu.lose_cmd = CMD_POWER;
+  s.mcu.lose_count = OFF_MAX_TRIES;
+  s.hub.set_power(false);
+  s.step(60000);
+  CHECK(s.mcu.running && s.count(CMD_POWER, 0) == OFF_MAX_TRIES);
+  CHECK(!s.hub.set_mode(MCU_MODE_LOW));  // heat stays blocked while the OFF is unconfirmed
+  s.hub.set_power(false);                // the link works again; the user presses OFF once more
+  s.step(3000);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_stale_off_is_verified() {
+  g_test = "OFF still lands when the last status wrongly said off";
+  Sim s;
+  s.boot();
+  s.step(5500);
+  s.mcu.running = true;  // turned on at the panel; the push frame was lost
+  CHECK(!s.hub.is_running());
+  s.hub.set_power(false);
+  s.step(2000);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_stale_off_unanswered_poll() {
+  g_test = "OFF is sent when the heater looked off but does not confirm it";
+  Sim s;
+  s.boot();
+  s.step(5500);
+  s.mcu.running = true;      // turned on at the panel; the push frame was lost
+  s.mcu.mute_status = true;  // and the verification poll gets no answer
+  s.hub.set_power(false);
+  s.step(3000);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_lost_off_is_repeated() {
+  g_test = "a power OFF lost on the wire is sent again";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(2000);
+  s.mcu.lose_cmd = CMD_POWER;
+  s.mcu.lose_count = 1;
+  s.hub.set_power(false);
+  s.step(2000);
+  CHECK(s.count(CMD_POWER, 0) == 2);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_off_goes_first() {
+  g_test = "OFF is the next frame on the wire, whatever else is queued";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(2000);
+  const size_t before = s.sent.size();
+  for (int i = 0; i < 5; i++) {
+    s.hub.set_oscillation(i % 2 == 0);
+    s.hub.set_child_lock(true);
+    s.hub.set_display_sleep(true);
+    s.hub.set_shutdown_timer(30);
+    s.hub.set_target_temp_c(22.0f + i);
+    s.hub.set_power(false);
+  }
+  s.step(400);
+  CHECK(s.sent.size() > before && s.sent[before].cmd == CMD_POWER && s.sent[before].data[0] == 0);
+  CHECK(!s.mcu.running);
+  s.step(3000);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  s.finish();
+}
+
+static void test_off_survives_a_burst() {
+  g_test = "OFF cancels queued heat commands and nothing else is lost";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  const int mode_before = s.count(CMD_MODE);
+  const int gears_before = s.heat_gears();
+  s.hub.set_mode(MCU_MODE_HIGH);
+  s.hub.set_power(false);
+  s.hub.set_oscillation(true);
+  s.hub.set_shutdown_timer(30);
+  s.hub.set_child_lock(true);
+  s.hub.set_display_sleep(true);
+  s.hub.set_target_temp_c(25.0f);
+  s.step(4000);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  CHECK(!s.mcu.running);
+  CHECK(s.count(CMD_MODE) == mode_before && s.heat_gears() == gears_before);
+  CHECK(s.count(CMD_SWING) == 1 && s.count(CMD_SHUTDOWN_TIMER) == 1 && s.count(CMD_CHILD_LOCK) == 1);
+  CHECK(s.count(CMD_DISPLAY_SLEEP) == 1 && s.count(CMD_TARGET_TEMP) == 1);
+  s.finish();
+}
+
+static void test_panel_off_then_off() {
+  g_test = "no repeated OFF after the heater was switched off at its panel";
+  Sim s;
+  s.boot();
+  s.step(2000);
+  CHECK(s.hub.set_power(true));
+  s.step(600);
+  s.push(s.mcu.status(CMD_STATUS_PUSH));  // the heater reports that it is running
+  s.step(200);
+  CHECK(s.hub.is_running());
+  s.mcu.running = false;  // off at the panel, well inside the 3 s "ON just sent" window
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  s.step(300);
+  s.hub.set_power(false);
+  s.step(3000);
+  CHECK(s.count(CMD_POWER, 0) == 0);
+  s.finish();
+}
+
+static void test_no_heat_while_off_is_pending() {
+  g_test = "Auto generates no heat once OFF was requested";
+  Sim s;
+  auto_sim(&s, 18.0f);  // cold room: the controller will ask for heat when the stage hold ends at 30 s
+  s.step(29500);
+  CHECK(s.heat_gears() == 0);
+  s.mcu.echo_power = false;
+  s.mcu.lose_cmd = CMD_POWER;
+  s.mcu.lose_count = 2;  // OFF is requested just before that and takes a while to land
+  s.hub.set_power(false);
+  s.step(20000);
+  CHECK(s.heat_gears() == 0);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Safety faults and unknown state
+// ---------------------------------------------------------------------------
+
+static void test_faults_block_heat() {
+  g_test = "safety faults block every heat command";
+  for (uint8_t fault : {WARN_OVERHEAT, WARN_TIP_OVER, WARN_SENSOR_FAULT, WARN_SAFETY_GUARD}) {
+    Sim s;
+    s.mcu.warn = fault;
+    s.boot();
+    s.step(2000);
+    CHECK(s.hub.is_control_inhibited());
+    CHECK(!s.hub.set_power(true));
+    CHECK(!s.hub.set_mode(MCU_MODE_LOW));
+    CHECK(!s.hub.set_mode(MCU_MODE_AUTO));
+    CHECK(s.hub.set_mode(MCU_MODE_FAN));
+    s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform();
+    s.climate.make_call().set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+    s.step(3000);
+    CHECK(s.count(CMD_POWER, 1) == 0);
+    CHECK(s.count(CMD_MODE, MCU_MODE_FAN) == 1 && s.count(CMD_MODE) == 1);
+    CHECK(!s.mcu.running);
+    s.finish();
+  }
+}
+
+static void test_notice_flags_do_not_block() {
+  g_test = "24h notice and panel flag are not faults";
+  Sim s;
+  s.mcu.warn = WARN_AUTO_SHUTDOWN_24H | WARN_PANEL_INTERACTION;
+  s.boot();
+  s.step(2000);
+  CHECK(!s.hub.is_control_inhibited());
+  CHECK(s.hub.set_power(true));
+  s.step(1500);
+  CHECK(s.mcu.running);
+  s.finish();
+}
+
+static void test_fault_while_queued() {
+  g_test = "a heat command queued just before a fault is never sent";
+  Sim s;
+  s.boot();
+  s.step(2000);
+  CHECK(s.hub.set_power(true));
+  CHECK(s.hub.set_mode(MCU_MODE_HIGH));
+  s.mcu.warn = WARN_TIP_OVER;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  s.step(3000);
+  CHECK(s.count(CMD_POWER, 1) == 0 && s.count(CMD_MODE) == 0);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_overheat_switches_off() {
+  g_test = "overheat or tip-over switches the heater off and it stays off";
+  for (uint8_t fault : {WARN_OVERHEAT, WARN_TIP_OVER}) {
+    Sim s;
+    auto_sim(&s, 18.0f);
+    s.step(35000);
+    CHECK(s.mcu.gear == 3 && s.mcu.running);
+    s.mcu.lose_cmd = CMD_POWER;
+    s.mcu.lose_count = 1;  // even when the first OFF is lost
+    s.mcu.warn = fault;
+    s.step(10000);
+    CHECK(!s.mcu.running);
+    CHECK(s.count(CMD_POWER, 0) == 2);
+    s.mcu.warn = 0;  // fault clears: nothing may turn the heater back on
+    s.step(120000);
+    CHECK(!s.mcu.running);
+    CHECK(s.count(CMD_POWER, 1) == 0);
+    s.finish();
+  }
+}
+
+static void test_trip_is_rearmed() {
+  g_test = "a heater that comes back on during an overheat is switched off again";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  s.mcu.warn = WARN_OVERHEAT;
+  s.step(8000);
+  CHECK(!s.mcu.running && s.count(CMD_POWER, 0) == 1);
+  s.mcu.running = true;  // restarted by itself or at the panel, the fault still flagged
+  s.step(8000);
+  CHECK(!s.mcu.running && s.count(CMD_POWER, 0) == 2);
+  s.finish();
+}
+
+static void test_fan_only_during_fault() {
+  g_test = "fan-only can take over from a heat mode while a fault blocks power-on";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.mcu.warn = WARN_SENSOR_FAULT;
+  s.boot();
+  s.step(2000);
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_FAN_ONLY).perform();
+  s.step(2000);
+  CHECK(s.mcu.mode == MCU_MODE_FAN);
+  CHECK(s.count(CMD_POWER) == 0);
+  s.finish();
+}
+
+static void test_unknown_state() {
+  g_test = "with no MCU status: ON refused, OFF still sent";
+  Sim s;
+  s.blind_off_expected = true;
+  s.mcu.alive = false;
+  s.boot();
+  s.step(3000);
+  CHECK(!s.hub.set_power(true));
+  CHECK(!s.hub.set_mode(MCU_MODE_HIGH));
+  s.hub.set_power(false);
+  s.step(900);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  s.step(60000);
+  CHECK(s.count(CMD_POWER, 1) == 0 && s.count(CMD_MODE) == 0);
+  CHECK(s.count(CMD_POWER, 0) == OFF_MAX_TRIES);  // repeated a few times, then no more
+  s.finish();
+}
+
+static void test_link_loss() {
+  g_test = "after the MCU link is lost: ON refused, OFF still sent";
+  Sim s;
+  s.blind_off_expected = true;
+  s.boot();
+  s.step(3000);
+  CHECK(s.hub.is_heating_allowed());
+  s.mcu.alive = false;
+  s.step(20000);
+  CHECK(!s.hub.is_mcu_connected());
+  CHECK(!s.hub.is_heating_allowed());
+  CHECK(!s.hub.set_power(true));
+  s.hub.set_power(false);
+  s.step(900);
+  CHECK(s.count(CMD_POWER, 1) == 0);
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  s.mcu.alive = true;  // link back: heat is allowed again only after a fresh status
+  s.step(8000);
+  CHECK(s.hub.is_heating_allowed());
+  s.finish();
+}
+
+static void test_status_stops_but_link_alive() {
+  g_test = "heat is blocked when status frames stop, even if other MCU traffic continues";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  s.mcu.mute_status = true;  // heartbeat and temperature replies keep coming
+  s.step(20000);
+  CHECK(s.hub.is_mcu_connected());
+  CHECK(!s.hub.is_heating_allowed());
+  CHECK(!s.hub.set_power(true));
+  CHECK(!s.hub.set_mode(MCU_MODE_HIGH));
+  CHECK(s.mcu.gear == 0);
+  s.step(60000);
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_wifi_module_goes_deaf() {
+  g_test = "when nothing from the MCU arrives any more, Auto heat is cut and OFF still works";
+  Sim s;
+  s.blind_off_expected = true;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  s.mcu.deaf_wifi = true;  // receive path broken; the MCU still hears the Wi-Fi module
+  s.step(20000);
+  CHECK(s.mcu.gear == 0);
+  s.hub.set_power(false);
+  s.step(1000);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Auto mode
+// ---------------------------------------------------------------------------
+
+static void test_auto_staging() {
+  g_test = "Auto heats below the target and stops above it";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  s.mcu.temp_c = 20.5f;
+  s.step(40000);
+  CHECK(s.mcu.gear == 1);
+  s.mcu.temp_c = 21.3f;
+  s.step(40000);
+  CHECK(s.mcu.gear == 0);
+  s.mcu.temp_c = 20.8f;  // inside the hysteresis band: stays idle
+  s.step(60000);
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_lost_gear_frames_are_repeated() {
+  g_test = "a lost heat-gear frame, up or down, is sent again";
+  Sim s;
+  s.mcu.lose_cmd = CMD_AUTO_OUTPUT;
+  s.mcu.lose_count = 1;
+  auto_sim(&s, 18.0f);
+  s.step(40000);
+  CHECK(s.mcu.gear == 3);
+  s.mcu.lose_count = 1;
+  s.mcu.temp_c = 22.0f;
+  s.step(40000);
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_gear_frame_rechecked_when_sent() {
+  g_test = "a heat gear decided just before a fault goes out as idle";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(29950);  // the stage hold ends at 30 s, on a controller tick
+  s.hub.set_oscillation(true);
+  s.hub.set_child_lock(true);
+  s.hub.set_display_sleep(true);
+  s.hub.set_shutdown_timer(30);
+  s.hub.set_target_temp_c(21.0f);
+  s.step(100);  // gear 3 is now queued behind those frames
+  CHECK(s.heat_gears() == 0);
+  s.mcu.warn = WARN_SENSOR_FAULT;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  s.step(5000);
+  CHECK(s.heat_gears() == 0);
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_unacknowledged_gear_is_cut() {
+  g_test = "a heat gear whose echo was lost is still taken back when heat must stop";
+  Sim s;
+  s.mcu.mute_reply_cmd = CMD_AUTO_OUTPUT;
+  auto_sim(&s, 18.0f);
+  s.step(29500);
+  s.mcu.mute_status = true;  // the firmware never learns that gear 3 arrived
+  s.step(1500);
+  CHECK(s.mcu.gear == 3 && s.hub.get_auto_output() == 0);
+  s.hub.set_target_temp_c(5.0f);  // far below the room: heat must stop now
+  s.step(3000);
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_room_sensor_lost_before_send() {
+  g_test = "a queued heat gear is dropped when the room sensor's source goes away";
+  Sim s(true);
+  s.ext.publish_state(18.0f);
+  auto_sim(&s, 23.0f);  // the onboard sensor already reads above the 21 °C target
+  s.step(29950);
+  s.hub.set_oscillation(true);
+  s.hub.set_child_lock(true);
+  s.hub.set_display_sleep(true);
+  s.hub.set_shutdown_timer(30);
+  s.hub.set_target_temp_c(21.0f);
+  s.step(100);  // gear 3 (from the room sensor's 18 °C) is queued behind those frames
+  api::global_api_server->connected = false;
+  s.step(5000);
+  CHECK(s.heat_gears() == 0);
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_auto_fault_forces_idle() {
+  g_test = "a fault in Auto cuts the heat gear at once";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  s.mcu.warn = WARN_SENSOR_FAULT;
+  s.step(8000);  // one status poll + one controller tick, well inside the 30 s stage hold
+  CHECK(s.mcu.gear == 0);
+  s.step(60000);
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_auto_stale_temperature() {
+  g_test = "Auto stops heating when the temperature reading goes stale";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  s.mcu.temp_valid = false;
+  s.step(25000);
+  CHECK(std::isnan(s.hub.get_onboard_temp_c()));
+  CHECK(s.mcu.gear == 0);
+  s.step(120000);
+  CHECK(s.mcu.gear == 0);
+  s.mcu.temp_valid = true;  // readings back: heating resumes on its own
+  s.step(45000);
+  CHECK(s.mcu.gear == 3);
+  s.finish();
+}
+
+static void test_auto_external_sensor() {
+  g_test = "a disconnected or wrong room sensor cannot keep Auto heating";
+  Sim s(true);
+  s.ext.publish_state(18.0f);
+  auto_sim(&s, 20.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);  // the room sensor (18) is used, not the onboard one (20)
+
+  api::global_api_server->connected = false;  // Home Assistant gone: the room value is frozen
+  s.mcu.temp_c = 21.5f;
+  s.step(45000);
+  CHECK(s.mcu.gear == 0);  // fell back to the onboard sensor, which is above target
+
+  api::global_api_server->connected = true;  // reconnected, but no new reading yet
+  s.step(45000);
+  CHECK(s.mcu.gear == 0);
+
+  s.ext.publish_state(18.0f);  // a wrong sensor keeps saying 18 while the heater sits in 29.5 °C air
+  s.mcu.temp_c = 29.5f;
+  s.step(90000);
+  CHECK(s.mcu.gear == 0);  // onboard sensor far above target: never heat
+
+  s.mcu.temp_c = 20.0f;
+  s.step(45000);
+  CHECK(s.mcu.gear == 3);
+  s.finish();
+}
+
+static void test_frozen_room_sensor() {
+  g_test = "a room sensor that stops reporting is dropped after 30 minutes of heating";
+  Sim s(true);
+  s.ext.publish_state(18.0f);
+  auto_sim(&s, 22.0f);  // the onboard sensor is already above the 21 °C target
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);  // the room sensor is trusted
+  s.step(31 * 60 * 1000);
+  CHECK(s.mcu.gear == 0);  // it never reported again: the onboard sensor took over
+  s.step(10 * 60 * 1000);
+  CHECK(s.mcu.gear == 0);
+  s.ext.publish_state(18.2f);  // the room sensor is alive again
+  s.step(45000);
+  CHECK(s.mcu.gear == 3);
+  s.finish();
+}
+
+static void test_onboard_sensor_required_with_room_sensor() {
+  g_test = "Auto needs a fresh onboard reading even when a room sensor regulates";
+  Sim s(true);
+  s.ext.publish_state(18.0f);
+  auto_sim(&s, 20.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  s.mcu.temp_valid = false;  // the onboard sensor stops delivering readings
+  for (int i = 0; i < 6; i++) {
+    s.step(5000);
+    s.ext.publish_state(18.0f + 0.1f * static_cast<float>(i % 2));  // the room sensor keeps reporting
+  }
+  CHECK(s.mcu.gear == 0);
+  s.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Mode, reboot, UART robustness, Home Assistant commands
+// ---------------------------------------------------------------------------
+
+static void test_lost_mode_frame_is_repeated() {
+  g_test = "a lost mode frame cannot leave the heater in a hotter mode than asked";
+  Sim s;
+  s.mcu.mode = MCU_MODE_HIGH;  // last used mode
+  s.boot();
+  s.step(2000);
+  s.mcu.lose_cmd = CMD_MODE;
+  s.mcu.lose_count = 1;
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_FAN_ONLY).perform();
+  s.step(12000);
+  CHECK(s.mcu.running && s.mcu.mode == MCU_MODE_FAN);
+  CHECK(s.count(CMD_MODE, MCU_MODE_FAN) == 2);
+  s.finish();
+}
+
+static void test_mode_not_replayed_over_panel() {
+  g_test = "a mode request is never replayed over a later choice at the panel";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_LOW;
+  s.boot();
+  s.step(2000);
+  s.mcu.deaf_wifi = true;  // High arrives, but its echo and everything after it is lost
+  CHECK(s.hub.set_mode(MCU_MODE_HIGH));
+  s.step(5000);
+  CHECK(s.mcu.mode == MCU_MODE_HIGH);
+  s.mcu.mode = MCU_MODE_FAN;  // fan-only chosen at the panel during the outage
+  s.step(20000);
+  s.mcu.deaf_wifi = false;
+  s.step(15000);
+  CHECK(s.mcu.mode == MCU_MODE_FAN);
+  s.finish();
+}
+
+static void test_queued_mode_retry_yields_to_panel() {
+  g_test = "a mode repeat still waiting to be sent is dropped when the panel is used";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_LOW;
+  s.boot();
+  s.step(2000);
+  s.mcu.lose_cmd = CMD_MODE;
+  s.mcu.lose_count = 1;
+  CHECK(s.hub.set_mode(MCU_MODE_HIGH));
+  CHECK(s.step_until_sent(CMD_MODE, MCU_MODE_HIGH, 1000));
+  s.step(MODE_CONFIRM_MS - 100);
+  s.hub.set_oscillation(true);  // other traffic, so the repeat has to wait in the queue
+  s.hub.set_child_lock(true);
+  s.hub.set_display_sleep(true);
+  s.hub.set_shutdown_timer(30);
+  s.hub.set_target_temp_c(22.0f);
+  s.step(150);
+  s.mcu.mode = MCU_MODE_FAN;  // fan-only chosen at the panel right now
+  s.mcu.warn = WARN_PANEL_INTERACTION;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  s.step(5000);
+  CHECK(s.mcu.mode == MCU_MODE_FAN);
+  s.finish();
+}
+
+static void test_mode_needs_fresh_confirmation() {
+  g_test = "an old report of the requested mode does not count as confirmation";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_FAN;
+  s.mcu.mute_reply_cmd = CMD_MODE;  // mode echoes never arrive
+  s.boot();
+  s.step(2000);
+  s.mcu.mute_status = true;  // and neither does any status: the last reported mode stays "fan"
+  CHECK(s.hub.set_mode(MCU_MODE_HIGH));
+  CHECK(s.step_until_sent(CMD_MODE, MCU_MODE_HIGH, 1000));
+  s.mcu.lose_cmd = CMD_MODE;
+  s.mcu.lose_count = 1;
+  CHECK(s.hub.set_mode(MCU_MODE_FAN));  // changed their mind at once; this frame is lost
+  s.step(8000);
+  CHECK(s.mcu.mode == MCU_MODE_FAN);
+  s.finish();
+}
+
+static void test_failed_update_resumes() {
+  g_test = "a firmware update that fails leaves Auto regulating again";
+  Sim s;
+  auto_sim(&s, 18.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  s.hub.on_shutdown();  // called when the transfer starts
+  s.pump();
+  CHECK(s.mcu.gear == 0);
+  s.step(10000);  // the transfer failed; the loop simply carries on
+  CHECK(s.mcu.gear == 3);
+  s.finish();
+}
+
+static void test_reboot_right_after_on() {
+  g_test = "a reboot right after ON does not leave an old Auto heat gear running";
+  Sim s;
+  s.mcu.mode = MCU_MODE_AUTO;
+  s.mcu.gear = 3;  // left over from the last Auto session
+  s.mcu.echo_power = false;
+  s.boot();
+  s.step(2000);
+  CHECK(s.hub.set_power(true));
+  CHECK(s.step_until_sent(CMD_POWER, 1, 1500));
+  s.hub.on_shutdown();  // the firmware still believes the heater is off
+  s.pump();
+  CHECK(s.mcu.running && s.mcu.gear == 0);
+  s.finish();
+}
+
+static void test_reboot_idles_auto() {
+  g_test = "a reboot never leaves an Auto heat gear latched";
+  {
+    Sim s;
+    auto_sim(&s, 18.0f);
+    s.step(35000);
+    CHECK(s.mcu.gear == 3);
+    s.hub.on_shutdown();
+    s.pump();
+    CHECK(s.mcu.gear == 0);
+    s.finish();
+  }
+  {
+    Sim s;  // same, but nothing from the MCU has arrived for so long that its state is unknown
+    auto_sim(&s, 18.0f);
+    s.step(35000);
+    s.mcu.deaf_wifi = true;
+    s.step(20000);
+    s.mcu.gear = 3;  // as if the blind "stop heating" frame had been lost
+    s.hub.on_shutdown();
+    s.pump();
+    CHECK(s.mcu.gear == 0);
+    s.finish();
+  }
+}
+
+static void test_reboot_delivers_pending_off() {
+  g_test = "a reboot right after an OFF request still switches the heater off";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(2000);
+  s.hub.set_oscillation(true);
+  s.step(20);  // a frame just went out, so the OFF has to wait for its TX slot
+  s.hub.set_power(false);
+  s.hub.on_shutdown();
+  s.pump();
+  CHECK(!s.mcu.running);
+  s.step(10000);  // and if the loop carries on (failed update), the OFF is not repeated
+  CHECK(s.count(CMD_POWER, 0) == 1);
+  s.finish();
+}
+
+static void test_rx_resync() {
+  g_test = "line noise and half frames do not break the link";
+  Sim s;
+  s.mcu.running = true;
+  s.boot();
+  s.push({0x00, 0xFF, 0xAA, 0x33, 0xAA, 0x10, 0xF1, 0x00, 0x63});  // noise + impossible length
+  s.step(2000);
+  CHECK(s.hub.is_running());
+  s.mcu.alive = false;
+  s.push({0xAA, 0x10, 0xF1, 0x00, 0x0E, 0x01});  // frame cut off mid-payload
+  s.step(11000);                                   // > 10 s: the partial frame is discarded
+  s.mcu.running = false;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));  // the very next complete frame must be understood
+  s.step(50);
+  CHECK(!s.hub.is_running());
+  s.finish();
+}
+
+static void test_clock_wraparound() {
+  g_test = "the 49-day millisecond counter wrapping changes nothing";
+  const uint32_t saved = sim_now_ms;
+  sim_now_ms = 0xFFFFFFFFu - 20000;
+  {
+    Sim s;
+    auto_sim(&s, 18.0f);
+    s.step(45000);  // crosses the wrap
+    CHECK(sim_now_ms < 60000);
+    CHECK(s.hub.is_heating_allowed());
+    CHECK(s.mcu.gear == 3);
+    s.hub.set_power(false);
+    s.step(2000);
+    CHECK(!s.mcu.running && s.count(CMD_POWER, 0) == 1);
+    s.finish();
+  }
+  sim_now_ms = saved;
+}
+
+static void test_climate_commands() {
+  g_test = "only an explicit heat request powers the heater on";
+  Sim s;
+  s.climate.restored = climate::ClimateDeviceRestoreState{21.0f};
+  s.boot();
+  s.step(2000);
+  s.climate.make_call().set_target_temperature(24.0f).perform();
+  s.climate.make_call().set_swing_mode(climate::CLIMATE_SWING_HORIZONTAL).perform();
+  s.step(2000);
+  CHECK(s.count(CMD_POWER) == 0 && !s.mcu.running);
+  CHECK(s.mcu.target_f100 == c_to_f100(24.0f));
+
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT_COOL).perform();
+  s.step(2000);
+  CHECK(s.mcu.running && s.mcu.mode == MCU_MODE_AUTO);
+  CHECK(s.climate.mode == climate::CLIMATE_MODE_HEAT_COOL);
+
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_OFF).perform();
+  s.step(2000);
+  CHECK(!s.mcu.running && s.count(CMD_POWER, 0) == 1);
+  CHECK(s.climate.mode == climate::CLIMATE_MODE_OFF);
+
+  s.climate.make_call().set_target_temperature(99.0f).perform();  // clamped to 30 °C / 86 °F
+  s.step(1000);
+  CHECK(s.mcu.target_f100 == TARGET_MAX_F100);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+static void test_off_then_on_again() {
+  g_test = "an ON right after an OFF wins, whether or not the OFF already went out";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(2000);
+  s.hub.set_power(false);
+  CHECK(s.hub.set_power(true));  // changed their mind before the OFF was sent
+  s.step(2000);
+  CHECK(s.mcu.running && s.count(CMD_POWER) == 0);
+
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_OFF).perform();
+  CHECK(s.step_until_sent(CMD_POWER, 0, 1000));
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform();  // ... and after it was sent
+  s.step(3000);
+  CHECK(s.mcu.running);
+  CHECK(s.climate.mode == climate::CLIMATE_MODE_HEAT);
+  s.finish();
+}
+
+int main() {
+  test_boot_changes_nothing();
+  test_boot_target_zero_ignored();
+  test_boot_cuts_inherited_auto_gear();
+  test_off_when_already_off();
+  test_on_then_off_before_send();
+  test_on_sent_then_off_before_report();
+  test_off_during_mcu_startup();
+  test_lost_off_during_mcu_startup();
+  test_off_during_startup_with_echo();
+  test_lost_off_during_startup_then_silence();
+  test_old_status_read_late();
+  test_stale_report_in_buffer();
+  test_early_report_then_silence();
+  test_new_off_after_retries_ran_out();
+  test_stale_off_is_verified();
+  test_stale_off_unanswered_poll();
+  test_lost_off_is_repeated();
+  test_off_goes_first();
+  test_off_survives_a_burst();
+  test_panel_off_then_off();
+  test_no_heat_while_off_is_pending();
+  test_faults_block_heat();
+  test_notice_flags_do_not_block();
+  test_fault_while_queued();
+  test_overheat_switches_off();
+  test_trip_is_rearmed();
+  test_fan_only_during_fault();
+  test_unknown_state();
+  test_link_loss();
+  test_status_stops_but_link_alive();
+  test_wifi_module_goes_deaf();
+  test_auto_staging();
+  test_lost_gear_frames_are_repeated();
+  test_unacknowledged_gear_is_cut();
+  test_room_sensor_lost_before_send();
+  test_auto_fault_forces_idle();
+  test_gear_frame_rechecked_when_sent();
+  test_auto_stale_temperature();
+  test_auto_external_sensor();
+  test_frozen_room_sensor();
+  test_onboard_sensor_required_with_room_sensor();
+  test_lost_mode_frame_is_repeated();
+  test_mode_not_replayed_over_panel();
+  test_reboot_right_after_on();
+  test_queued_mode_retry_yields_to_panel();
+  test_mode_needs_fresh_confirmation();
+  test_failed_update_resumes();
+  test_reboot_idles_auto();
+  test_reboot_delivers_pending_off();
+  test_rx_resync();
+  test_clock_wraparound();
+  test_climate_commands();
+  test_off_then_on_again();
+  if (g_failures != 0) {
+    std::printf("%d check(s) failed\n", g_failures);
+    return 1;
+  }
+  std::printf("all firmware safety scenarios passed\n");
+  return 0;
+}

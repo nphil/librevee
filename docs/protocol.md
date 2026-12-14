@@ -117,7 +117,7 @@ Commands use Govee's standard JSON envelope:
 }
 ```
 
-- `cmd: "turn"` (`data: {"val": 0|1}`, `type: 1`) — Power off / on.
+- `cmd: "turn"` (`data: {"val": 0|1}`, `type: 1`) — Power off / on. The integration never sends `val: 0` while the last reported state is already off (a repeated OFF restarts the heater's fan cooldown), except within 10 s of sending an ON that has not been reported back yet.
 - `cmd: "status"` (`data: {}`, `type: 0`) — Request immediate telemetry refresh.
 - `cmd: "ptReal"` (`data: {"command": ["<b64>", ...]}`) — Send one or more 20-byte frames.
 
@@ -155,7 +155,7 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 | **MCU -> Wi-Fi (RX)** | `0xAA` | `0x10` | `cmd` | `len_hi`, `len_lo` (BE16, `<= 20`) | `payload[0..len-1]` | `sum8(bytes[0..4+len])` |
 
 - **Checksum:** 8-bit additive sum `sum(frame[:-1]) & 0xFF` (**not** XOR).
-- **TX pacing:** Minimum **150 ms** spacing between frames; queue capacity 10 frames.
+- **TX pacing:** Minimum **150 ms** spacing between frames; queue capacity 16 frames, one pending frame per command. Power OFF (`01 00`), Auto "stop heating" (`09 00`) and the status polls that verify an OFF or a mode change bypass the queue, in that order, and take the next TX slot.
 - **RX timeout:** Reset partial frame state machine if idle > **10 s**.
 
 ### Command Table
@@ -202,4 +202,5 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 | 4 | `0x10` | **Safety Guard Flag** (`safety_guard_flag`) | **Yes** |
 | 7 | `0x80` | **Front-Panel Key Interaction** (`panel_interaction` event) | **No** (not a fault) |
 
-- Derived safety interlock: `control_inhibited = (F2[13] & 0x1D) != 0`. While `control_inhibited` is active, `librevee_h7131` refuses power-ON, manual heat modes, and non-zero Auto heat stages (and forces Auto output to `0`).
+- Derived safety interlock: `control_inhibited = (F2[13] & 0x1D) != 0`. While `control_inhibited` is active, `librevee_h7131` refuses power-ON, manual heat modes, and non-zero Auto heat stages (and forces Auto output to `0`), both when a command is requested and again when a queued frame is about to be sent. The same applies while no fresh status frame is available.
+- Overheat (`0x01`) or tip-over (`0x04`) while the appliance is running additionally triggers a power OFF; the heater stays off until it is turned on again. The full list of fail-safe rules is in [`esphome.md`](esphome.md#safety-behavior).

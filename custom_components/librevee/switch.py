@@ -7,8 +7,10 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .const import MODE_AUTO
 from .entity import LibreveeEntity, register_platform_devices
 from .hub import LibreveeHub
 
@@ -105,8 +107,18 @@ class LibreveeAutoStopSwitch(LibreveeEntity, SwitchEntity):
     def is_on(self) -> bool:
         return self.device.state.auto_stop
 
+    async def _async_set(self, enabled: bool) -> None:
+        st = self.device.state
+        if st.power and st.mode != MODE_AUTO:
+            # Auto Stop only exists inside an Auto-mode command, which would switch a
+            # running heater to Auto (and start heating from fan-only).
+            raise ServiceValidationError(
+                "Auto Stop can only be changed while the heater is in Auto mode or off."
+            )
+        await self.hub.async_set_auto_stop(self.device_id, enabled)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.hub.async_set_auto_stop(self.device_id, True)
+        await self._async_set(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.hub.async_set_auto_stop(self.device_id, False)
+        await self._async_set(False)
