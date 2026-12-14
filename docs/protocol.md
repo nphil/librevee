@@ -162,7 +162,7 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 
 | Cmd | Name | TX Len | RX Len | Payload & Notes |
 | --- | --- | --- | --- | --- |
-| `0xF0` | Heartbeat | `1` | `1` | TX every 1 s (`0x00` first boot handshake, then rolling `1..255`). MCU replies `0x00` on first boot, `0x01` thereafter. |
+| `0xF0` | Heartbeat | `1` | `1` | TX every 1 s (`0x00` first boot handshake, then rolling `1..255`). The MCU echoes the payload it received. |
 | `0xF1` | Status Poll | `0` | `14` | TX every 5 s. The MCU answers with an **`F2`** frame carrying the 14-byte status payload (it never answers with `F1`). |
 | `0xF2` | Status Push | — | `14` | 14-byte MCU state, sent in answer to `F1` and unsolicited on changes. **Never send `F2` to the MCU:** a zero-length `F2` is not an acknowledgement, it switches the heater off. The MCU does not repeat a push that is not answered. |
 | `0xF3` | Wi-Fi LED | `1` | `0` | `0x00`=off, `0x01`=fast blink (AP/pairing), `0x02`=slow blink (connecting), `0x03`=solid ON (connected). |
@@ -215,3 +215,13 @@ Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame
 - Power: `01 01` / `01 00` are echoed within about 0.3 s, and the next status shows the new state. While the heater is off, a status poll is enough to confirm it; no `01 00` is needed.
 - The Auto heat gear (`09`) is accepted and echoed while the heater is off, and **stays latched in the MCU across power off** (`F2[2]` keeps its value). The MCU wakes up in the mode it was last used in. `librevee_h7131` therefore sends `09 00` before every `01 01`, and gives no Auto heat while another mode is requested but not confirmed.
 - A mode frame that arrives while the MCU is still handling a power-on (about 0.2 s) can be ignored: the echo then reports the old mode. The mode retry repairs this within a second.
+- After a firmware update of the Wi-Fi module (heater running in Auto when it started), the heater was **off** once the new firmware had booted. Seen once; which side switches it off was not traced. Expect the heater to be off after an update.
+
+### What the Stock Wi-Fi Firmware Sends (`1.00.29`, disassembly, 2026-12-14)
+
+- It **never acknowledges an `F2`** and never sends a zero-length `F2`. Its only `F2` is 14 bytes long: its cached copy of the heater state, sent only in answer to an `F1` that the MCU itself sends. A zero-length `F2` is therefore most likely read by the MCU as "state = all zeros", which is power off. `librevee_h7131` ignores an `F1` from the MCU and never answers it.
+- `F1` (empty) is sent after link-up and after a cloud power command, not on a timer. `librevee_h7131` polls every `status_interval`; the MCU answers every poll.
+- `F0`: `00` once a second until the MCU answers, then a counter from `1` every 15 s. `librevee_h7131` sends the counter every second.
+- `16` (empty) every 5 s, as `librevee_h7131` does.
+- No call site sends `15` (target temperature), although the command table lists it. `librevee_h7131` sends it when the target changes; the MCU does not answer it and nothing in the status changes. It is a candidate for removal.
+- No retransmits and no acknowledgements in either direction; frames are at least about 95 ms apart.
