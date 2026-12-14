@@ -39,6 +39,14 @@ logger:
 api:
   encryption:
     key: !secret api_encryption_key
+  # Room temperature for Auto mode. The Librevee Home Assistant integration calls this with
+  # every new reading of the room sensor chosen in the card settings (in °C; NaN = none).
+  actions:
+    - action: set_room_temperature
+      variables:
+        temperature: float
+      then:
+        - lambda: id(room_temperature).publish_state(temperature);
 
 ota:
   - platform: esphome
@@ -86,19 +94,14 @@ librevee_h7131:
   auto_hysteresis: 0.5
   auto_stage_hold: 30s
 
-# Optional: feed an external Home Assistant room temperature sensor into Auto mode.
-# When unavailable/NaN, the climate entity automatically falls back to the onboard NTC thermistor.
-# sensor:
-#   - platform: homeassistant
-#     id: external_room_temp
-#     entity_id: sensor.your_room_temperature
-
 climate:
   - platform: librevee_h7131
     librevee_h7131_id: h7131_hub
     id: heater_climate
     name: None
-    # external_temperature_sensor: external_room_temp
+    # Auto regulates to the room sensor chosen in the card settings; without one (or when it
+    # stops reporting) it uses the heater's own sensor.
+    external_temperature_sensor: room_temperature
 
 switch:
   - platform: librevee_h7131
@@ -121,6 +124,16 @@ number:
       name: "Shutdown Timer"
 
 sensor:
+  # The room temperature Auto mode regulates to, set by the set_room_temperature action.
+  # Unknown when no room sensor is chosen.
+  - platform: template
+    id: room_temperature
+    name: "Room Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
   - platform: librevee_h7131
     librevee_h7131_id: h7131_hub
     temperature:

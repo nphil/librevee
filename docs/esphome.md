@@ -15,7 +15,7 @@ This guide walks through compiling [`esphome/librevee-h7131.yaml`](../esphome/li
      friendly_name: "Space Heater"
    ```
    Make sure `wifi_ssid`, `wifi_password` and `api_encryption_key` exist in your ESPHome `secrets.yaml` (generate a key with `openssl rand -base64 32`). The key encrypts both the Home Assistant API and wireless firmware updates, so nobody else on your network can switch the heater on or reflash it. The fallback hotspot is left open on purpose as the emergency way back in.
-4. *(Optional)* To drive Auto mode from a dedicated room temperature sensor in Home Assistant (instead of the heater's onboard thermistor), uncomment the `homeassistant` sensor and `external_temperature_sensor:` line in the YAML. The onboard thermistor takes over automatically whenever the room sensor cannot be trusted (see [Safety behavior](#safety-behavior)).
+4. *(Optional, after install)* To make Auto regulate to a room temperature sensor in Home Assistant instead of the heater's own sensor (which reads several degrees warm while heating), pick it under **Room temperature sensor** in the Librevee card's settings. See [Room temperature sensor](#room-temperature-sensor).
 5. Click **Install -> Manual download** and download **Application Image** (`image_firmware_is.0x00C000.bin`).
    - On LibreTiny `1.14.0` + ESPHome `2026.11.3`, `image_firmware_is.0x00C000.bin` is **already** a complete AmebaZ2 OTA image signed with the public default HMAC-SHA256 key, trailing `sum32` checksum, and a LibreTiny timestamp serial (`> 10030`). Run `tools/prepare_esphome_ota.py` on it to verify all hashes/size/checksum (and extract `md5[8:24]`).
 
@@ -97,6 +97,16 @@ Home Assistant auto-discovers the ESPHome device within seconds:
 
 ---
 
+### Room temperature sensor
+
+The heater's own sensor sits in its warm air and reads about 5 °F above the room while heating, so Auto stops early. Any Home Assistant temperature sensor can stand in for it:
+
+1. The YAML defines an API action, `set_room_temperature` (°C, `NaN` = none), and a `Room Temperature` template sensor that holds the last value; the climate uses it as `external_temperature_sensor`.
+2. In the Librevee card's settings, **Room temperature sensor** links a Home Assistant sensor to the heater. The link is a heater setting kept by the Librevee integration (`.storage/librevee.room_sensors`, WebSocket commands `librevee/room_sensor/get` and `librevee/room_sensor/set`, admin only), not card config: it applies at once, on every dashboard.
+3. The integration (`custom_components/librevee/room_sensor.py`) sends every new reading of that sensor, converted to °C, and sends it again whenever the heater reconnects. An unavailable reading, or removing the link, sends `NaN`, and the heater goes back to its own sensor. There is no keep-alive, so the firmware can still notice a sensor that stopped reporting.
+
+The firmware's own rules still apply (see [Safety behavior](#safety-behavior)): the room value is ignored while Home Assistant is not connected or after 30 min of heating without a new reading, and the onboard sensor still cuts heat at target + 8 °C. Only heaters running this ESPHome firmware can use a room sensor; the stock Govee firmware always uses its own.
+
 ## 4. Future ESPHome & Librevee Updates
 
 Once ESPHome is running on the H7131, you **never** need `prepare_esphome_ota.py` or temporary DNS again:
@@ -117,7 +127,7 @@ Once ESPHome is running on the H7131, you **never** need `prepare_esphome_ota.py
 | Fan Modes | `low` (MCU mode 1), `medium` (mode 2), `high` (mode 3), `auto` (mode 5). Selecting a fan mode also powers the heater on. Changing only the target temperature or swing never does. |
 | Swing Modes | `off`, `horizontal` (oscillation) |
 | Target Temp | `5.0–30.0 °C` (`41–86 °F`), `0.5 °C` step, restored across reboots (ignores MCU boot-zero `0`). Mode and action are never restored: they always come from the MCU. |
-| Temperature Source | Optional external HA sensor with automatic fallback to onboard NTC thermistor |
+| Temperature Source | The room sensor chosen in the card settings (see [Room temperature sensor](#room-temperature-sensor)), otherwise the onboard NTC thermistor. `current_temperature` is the one Auto uses. |
 | Action Reporting | `off`, `fan`, `heating`, `idle` |
 
 ### Staged Auto Mode Controller (`CMD 0x09`)
@@ -167,6 +177,7 @@ These rules are exercised by a host simulation of the real component source agai
 | `switch` | `Oscillation` | Bidirectional `CMD 0x03` / `F2[3] bit 6` |
 | `number` | `Shutdown Timer` | Bidirectional `0..1440 min` (`CMD 0x04` / `F2[5..6]`) |
 | `sensor` | `Temperature` | Onboard NTC (`CMD 0x16`), °C converted from centi-°F (`1400..11300`, `0xFFFF` filtered) |
+| `sensor` | `Room Temperature` | The room reading Auto regulates to, set by the `set_room_temperature` action; unknown when no room sensor is chosen |
 | `sensor` | `24h Cutoff Remaining` | Minutes until 24h hardware auto-shutdown (`F2[11..12]`) |
 | `sensor` | `Warnings Bitmask` | Raw diagnostic `F2[13]` value |
 | `binary_sensor` | `MCU Connected` | Connectivity heartbeat/frame freshness |

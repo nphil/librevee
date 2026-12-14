@@ -13,7 +13,7 @@
  * 320px), tactile controls, full-height mobile settings sheet, and visual editor.
  */
 
-const CARD_VERSION = "0.2.1";
+const CARD_VERSION = "0.3.0";
 
 // [domain, suffix]: the entity is `<domain>.<heater>_<suffix>`. Suffix "$" means the entity that
 // carries the heater's own name (`climate.space_heater`, `switch.govee_h7131`). Names come from
@@ -27,6 +27,7 @@ const ROLE_CANDIDATES = {
   autoStop: [["switch", "auto_stop"]],
   nightLight: [["light", "night_light"]],
   temperature: [["sensor", "temperature"]],
+  roomTemperature: [["sensor", "room_temperature"]],
   mode: [["sensor", "mode"]],
   firmware: [
     ["sensor", "mcu_firmware_version"],
@@ -135,6 +136,7 @@ const OVERRIDE_ALIASES = {
   autoStop: ["auto_stop", "autoStop"],
   nightLight: ["night_light", "nightLight"],
   temperature: ["temperature"],
+  roomTemperature: ["room_temperature", "roomTemperature"],
   mode: ["mode"],
   firmware: ["firmware", "firmware_version", "mcu_firmware_version"],
   shutdownTimer: ["shutdown_timer", "shutdownTimer"],
@@ -2151,6 +2153,7 @@ class LibreveeHeaterCard extends HTMLElement {
       subtext: r.querySelector(".lv-subtext"),
       roomReadout: r.querySelector(".lv-room-readout"),
       roomTemp: r.querySelector(".lv-room-temp"),
+      roomCaption: r.querySelector(".lv-room-caption"),
       gear: r.querySelector(".lv-gear"),
       powerBtn: r.querySelector(".lv-power-btn"),
       stepper: r.querySelector(".lv-stepper"),
@@ -2178,7 +2181,12 @@ class LibreveeHeaterCard extends HTMLElement {
 
     const e = this._els;
     e.roomReadout.addEventListener("click", () =>
-      this._fireMoreInfo(this._map.temperature || this._map.climate || this._map.power)
+      this._fireMoreInfo(
+        (this._lastModel?.roomSource === "room" && this._map.roomTemperature) ||
+          this._map.temperature ||
+          this._map.climate ||
+          this._map.power
+      )
     );
     e.gear.addEventListener("click", () => this._openSheet("all"));
     e.powerBtn.addEventListener("click", () => this._togglePower());
@@ -2222,6 +2230,7 @@ class LibreveeHeaterCard extends HTMLElement {
     const lockSw = st("childLock");
     const nl = st("nightLight");
     const tempSensor = st("temperature");
+    const roomSensor = st("roomTemperature");
     const modeSensor = st("mode");
     const connBin = st("connected");
     const displaySleep = st("displaySleep");
@@ -2267,8 +2276,11 @@ class LibreveeHeaterCard extends HTMLElement {
     }
 
     // Temperatures
+    // The room sensor Auto regulates to (chosen in the card settings), else the heater's own.
+    const roomFromRoomSensor = isUsableState(roomSensor) ? toNum(roomSensor.state) : null;
     const roomFromSensor = isUsableState(tempSensor) ? toNum(tempSensor.state) : null;
-    const roomTemp = roomFromSensor ?? toNum(attrs.current_temperature);
+    const roomTemp = roomFromRoomSensor ?? roomFromSensor ?? toNum(attrs.current_temperature);
+    const roomSource = roomFromRoomSensor !== null ? "room" : "heater";
     const minTemp = toNum(attrs.min_temp) ?? (isCelsius ? 5 : 41);
     const maxTemp = toNum(attrs.max_temp) ?? (isCelsius ? 30 : 86);
     const tempStep = toNum(attrs.target_temp_step) ?? (isCelsius ? 0.5 : 1);
@@ -2414,6 +2426,7 @@ class LibreveeHeaterCard extends HTMLElement {
       unit,
       isCelsius,
       roomTemp,
+      roomSource,
       targetTemp,
       minTemp,
       maxTemp,
@@ -3171,9 +3184,13 @@ class LibreveeHeaterCard extends HTMLElement {
     const roomText =
       m.online && m.roomTemp !== null ? `${m.roomTemp.toFixed(m.isCelsius ? 1 : 0)}°` : "--°";
     els.roomTemp.textContent = roomText;
+    const roomWord = m.roomSource === "room" ? "Room" : "Heater";
+    els.roomCaption.textContent = roomWord;
     els.roomReadout.setAttribute(
       "aria-label",
-      m.roomTemp !== null && m.online ? `Room temperature ${roomText} ${m.unit}. Show history` : "Room temperature unavailable"
+      m.roomTemp !== null && m.online
+        ? `${roomWord} temperature ${roomText} ${m.unit}. Show history`
+        : `${roomWord} temperature unavailable`
     );
 
     // Power button: turning off is always allowed; turning on is blocked by a safety fault
@@ -3248,6 +3265,8 @@ class LibreveeHeaterCardEditor extends HTMLElement {
     this._config = { finish: "white" };
     this._hass = null;
     this._built = false;
+    // The room sensor is a heater setting kept by the Librevee integration, not card config.
+    this._room = { climate: "", info: null, note: "", error: false, busy: false };
   }
 
   setConfig(config) {
@@ -3298,6 +3317,12 @@ class LibreveeHeaterCardEditor extends HTMLElement {
           </select>
         </label>
 
+        <label style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
+          <span style="font-weight:500;">Room temperature sensor</span>
+          <select data-room style="${inputStyle}"></select>
+          <span data-room-note style="font-size:12px;line-height:1.4;color:var(--secondary-text-color);"></span>
+        </label>
+
         <details style="border:1px solid var(--divider-color,rgba(148,163,184,0.25));border-radius:10px;padding:10px 12px;">
           <summary style="cursor:pointer;font-size:13px;font-weight:500;color:var(--secondary-text-color);">
             Advanced entity overrides (optional)
@@ -3341,6 +3366,8 @@ class LibreveeHeaterCardEditor extends HTMLElement {
         this._emit(next);
       });
     });
+
+    this.querySelector("[data-room]").addEventListener("change", (ev) => this._setRoomSensor(ev.target.value));
   }
 
   _render() {
@@ -3382,6 +3409,8 @@ class LibreveeHeaterCardEditor extends HTMLElement {
     const finishSel = this.querySelector('[data-k="finish"]');
     finishSel.value = this._config?.finish || "white";
 
+    this._renderRoom(states);
+
     // Populate override datalists & values
     for (const f of OVERRIDE_FIELDS) {
       const inp = this.querySelector(`[data-override="${f.configKey}"]`);
@@ -3395,6 +3424,106 @@ class LibreveeHeaterCardEditor extends HTMLElement {
         dl.innerHTML = matches.map((eid) => `<option value="${escapeHtml(eid)}"></option>`).join("");
       }
     }
+  }
+
+  // Room temperature sensor: read from and saved to the Librevee integration right away.
+  _renderRoom(states) {
+    const sel = this.querySelector("[data-room]");
+    const note = this.querySelector("[data-room-note]");
+    const hass = this._hass;
+    if (!sel || !note || !hass) return;
+
+    const map = resolveHeaterEntities(hass, this._config, pickPrimary(hass, this._config));
+    const climate = map.climate || "";
+    if (climate !== this._room.climate) {
+      this._room = { climate, info: null, note: "", error: false, busy: false };
+      if (climate) this._loadRoom(climate);
+    }
+    const info = this._room.info;
+    const current = info?.sensor_entity_id || "";
+    const reg = hass.entities || {};
+    const label = (eid) => states[eid]?.attributes?.friendly_name || eid;
+    const candidates = Object.keys(states)
+      .filter(
+        (eid) =>
+          eid.startsWith("sensor.") &&
+          states[eid]?.attributes?.device_class === "temperature" &&
+          !(map.deviceId && reg[eid]?.device_id === map.deviceId)
+      )
+      .sort((a, b) => label(a).localeCompare(label(b)));
+    const options = ["", ...candidates];
+    if (current && !options.includes(current)) options.push(current);
+
+    const sig = options.join("|");
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = options
+        .map((eid) => {
+          if (!eid) return `<option value="">Heater's own sensor</option>`;
+          return `<option value="${escapeHtml(eid)}">${escapeHtml(`${label(eid)} (${eid})`)}</option>`;
+        })
+        .join("");
+    }
+    sel.value = current;
+    sel.disabled = !info || !info.supported || this._room.busy;
+
+    const setting = " This is a heater setting: it applies right away, on every dashboard.";
+    let text;
+    if (!climate) text = "Pick the heater first.";
+    else if (this._room.error) text = this._room.note;
+    else if (!info) text = "Checking the heater…";
+    else if (!info.supported) {
+      text =
+        info.reason === "no_action"
+          ? "The heater is offline, or its ESPHome YAML is older than Librevee 0.3.0 and lacks the set_room_temperature action."
+          : "Only heaters running the Librevee ESPHome firmware can use a room sensor; the stock Govee firmware always uses its own.";
+    } else if (this._room.busy) text = "Saving…";
+    else if (current) {
+      text = `${this._room.note}Auto heats until ${label(current)} reaches the target. If it stops reporting, the heater uses its own sensor.${setting}`;
+    } else {
+      text = `${this._room.note}Auto uses the heater's own sensor, which reads several degrees warmer than the room while heating.${setting}`;
+    }
+    note.textContent = text;
+  }
+
+  async _loadRoom(climate) {
+    try {
+      const info = await this._hass.callWS({ type: "librevee/room_sensor/get", entity_id: climate });
+      if (this._room.climate === climate) this._room.info = info;
+    } catch (_err) {
+      if (this._room.climate === climate) {
+        this._room.error = true;
+        this._room.note = "Needs the Librevee integration (0.3.0 or newer) in Home Assistant.";
+      }
+    }
+    this._render();
+  }
+
+  async _setRoomSensor(value) {
+    const climate = this._room.climate;
+    if (!climate || this._room.busy) return;
+    this._room.busy = true;
+    this._room.error = false;
+    this._room.note = "";
+    this._render();
+    try {
+      const info = await this._hass.callWS({
+        type: "librevee/room_sensor/set",
+        entity_id: climate,
+        sensor_entity_id: value || null,
+      });
+      if (this._room.climate === climate) {
+        this._room.info = info;
+        this._room.note = "Saved. ";
+      }
+    } catch (err) {
+      if (this._room.climate === climate) {
+        this._room.error = true;
+        this._room.note = `Not saved: ${err?.message || err}`;
+      }
+    }
+    this._room.busy = false;
+    this._render();
   }
 }
 

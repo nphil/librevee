@@ -10,7 +10,7 @@ Workspace checkout: `/data/home/librevee`
 
 | Path | Purpose |
 | --- | --- |
-| `custom_components/librevee/` | Home Assistant integration (`domain: librevee`): in-process local MQTT 3.1/3.1.1 broker (`:18883`), local `/ota` endpoint, device entities, and Lovelace card auto-registration |
+| `custom_components/librevee/` | Home Assistant integration (`domain: librevee`): in-process local MQTT 3.1/3.1.1 broker (`:18883`), local `/ota` endpoint, device entities, Lovelace card auto-registration, and room sensors for ESPHome heaters (`room_sensor.py`: forwards a chosen HA sensor to the heater's `set_room_temperature` action) |
 | `custom_components/librevee/www/librevee-heater-card.js` | Zero-dependency Lucent-style Lovelace card (`custom:librevee-heater-card`) with auto-discovery for both patched-stock MQTT and ESPHome backends |
 | `components/librevee_h7131/` | ESPHome 2026.11+ external component (`librevee_h7131`) implementing the full H7131 MCU UART protocol (`55 10` / `AA 10`), safety interlocks, and Auto staged heat controller |
 | `esphome/librevee-h7131.yaml` | Copy-paste-ready ESPHome Device Builder YAML for H7131 (`generic-rtl8720cf-2mb-896k`, custom `ota1`/`ota2` map, 25 kHz PWM RGB night light, physical light button wiring) |
@@ -18,7 +18,7 @@ Workspace checkout: `/data/home/librevee`
 | `tools/prepare_esphome_ota.py` | AmebaZ2 OTA image inspector & wireless packager for compiled ESPHome/LibreTiny `.ota.bin` images (serial bump, HMAC-SHA256 signing, trailing `sum32`, slot size check) |
 | `tools/ota_and_mqtt_server.py` | Standalone temporary HTTP/HTTPS OTA + MQTT 3.1.1 server used during initial wireless flashing |
 | `firmware/` | Reference H7131 OTA images (`H7131_SW1.00.29_OTA.bin` stock rollback image and `H7131_SW1.00.30_LOCAL.bin` patched local image) |
-| `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`) and the firmware safety simulation (`test_firmware_sim.py` builds the real `components/librevee_h7131` source against `tests/firmware/esphome_stub.h` and runs `tests/firmware/sim_h7131.cpp` against a simulated MCU) |
+| `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`, and `test_room_sensor.py`, which runs against a real Home Assistant core) and the firmware safety simulation (`test_firmware_sim.py` builds the real `components/librevee_h7131` source against `tests/firmware/esphome_stub.h` and runs `tests/firmware/sim_h7131.cpp` against a simulated MCU) |
 | `assets/` | Source SVG branding (`icon.svg`, `logo.svg`, `logo-dark.svg`); raster PNGs live under `custom_components/librevee/brand/` |
 | `docs/` | Deep technical docs: [`architecture.md`](docs/architecture.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |
 | `hacs.json` | Home Assistant Community Store / Marketplace metadata |
@@ -87,7 +87,7 @@ Custom LAN hostnames or ports work as long as `mqtt_host` and `ota_url` are `<= 
   6. Always enforce `>= 150 ms` spacing between UART TX frames and a `10 s` partial-tail reset on RX.
   7. Never fire-and-forget a safety command. Power OFF stays pending (blocking all heat) and is repeated until the MCU reports "not running"; the Auto heat gear is reconciled against the gear the MCU reports; a requested mode is re-sent until reported. OFF and "stop heating" (`09 00`) bypass the TX queue.
   8. Heat needs a fresh status frame (`F1`/`F2` within the MCU timeout; other traffic does not count). Without one: refuse power-on and heat modes, send `09 00` blind, still send a requested OFF.
-  9. Auto must fail to gear `0`: no fresh onboard temperature (even with an external sensor), onboard `>= target + 8 °C`, safety fault, or pending OFF. An external room sensor is ignored until it reports again when Home Assistant is disconnected or it stayed silent during 30 min of continuous heating.
+  9. Auto must fail to gear `0`: no fresh onboard temperature (even with an external sensor), onboard `>= target + 8 °C`, safety fault, or pending OFF. An external room sensor is ignored until it reports again when Home Assistant is disconnected or it stayed silent during 30 min of continuous heating; the integration therefore forwards only real changes of the linked room sensor, never a keep-alive.
   10. Overheat or tip-over while running also switches the heater off; nothing turns it back on by itself. `on_shutdown` (reboot, and `ota.on_begin` in the YAML before a firmware transfer blocks the loop) delivers a pending OFF and never leaves an Auto heat gear latched. Nothing at boot may change the heater's state except cutting a leftover Auto gear.
   11. Every change to `components/librevee_h7131` must keep `pytest tests/test_firmware_sim.py` green, add a scenario for any new heat-related path, and compile with `esphome compile` before release.
   12. Never send an `F2` frame to the MCU. A zero-length `F2` is not an acknowledgement: it switches the heater off (found on hardware 2026-12-14; it made the heater go off seconds after every power-on).

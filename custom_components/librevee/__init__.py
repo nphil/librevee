@@ -14,7 +14,8 @@ from homeassistant.const import (
 )
 from homeassistant.core import CoreState, Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.event import async_call_later
 from homeassistant.loader import async_get_integration
 
@@ -32,6 +33,7 @@ from .const import (
     DOMAIN,
 )
 from .hub import LibreveeHub
+from .room_sensor import async_setup_room_sensors
 
 _LOGGER = logging.getLogger(__name__)
 _STATIC_PATH_KEY = f"{DOMAIN}_static_path_registered"
@@ -43,6 +45,14 @@ PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
 ]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up what does not depend on a config entry: room sensors for ESPHome heaters."""
+    await async_setup_room_sensors(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

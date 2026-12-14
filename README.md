@@ -117,7 +117,7 @@ The Librevee integration automatically registers `/librevee/librevee-heater-card
 
 1. Open any dashboard -> **Edit -> Add card -> Search "Librevee Heater Card"**.
 2. Pick your heater's **Climate** entity (works identically for **Option A Patched Stock** and **Option B ESPHome**!).
-3. The card auto-discovers all sibling entities (temperature, oscillation, child lock, display sleep, RGB night light, shutdown timer, 24h cutoff, and safety fault alerts) and offers a visual editor for finish (`white` / `black`) and custom entity overrides.
+3. The card auto-discovers all sibling entities (temperature, oscillation, child lock, display sleep, RGB night light, shutdown timer, 24h cutoff, and safety fault alerts) and offers a visual editor for finish (`white` / `black`) and custom entity overrides. On an ESPHome heater the editor also has **Room temperature sensor**: pick any Home Assistant temperature sensor and Auto mode regulates to it instead of the heater's own sensor (which reads warm while heating). It is a heater setting, so it applies right away on every dashboard; see [`docs/esphome.md`](docs/esphome.md#room-temperature-sensor).
 4. The picture is the real H7131: the panel shows the live temperature and mode, the grille glows with the heat level, and the LED ring at the foot mirrors the night light's colour, brightness and effect. The settings sheet has one-tap night-light presets and, on ESPHome, an effect picker.
 
 Or paste minimal YAML:
