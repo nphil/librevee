@@ -1,0 +1,496 @@
+"""End-to-end asyncio tests for LibreveeHub, entities, OTA view, and card registration."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+from typing import Any
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from aiohttp import web
+
+from homeassistant.components.climate import HVACAction, HVACMode, SWING_OFF, SWING_ON
+from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_RGB_COLOR
+from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.helpers.entity import EntityCategory
+
+from custom_components.librevee import _async_add_resource
+from custom_components.librevee.binary_sensor import LibreveeConnectedSensor
+from custom_components.librevee.climate import LibreveeHeaterClimate
+from custom_components.librevee.const import (
+    CARD_URL,
+    DOMAIN,
+    SIGNAL_DEVICE_NEW,
+    SIGNAL_DEVICE_UPDATE,
+)
+from custom_components.librevee.hub import LibreveeHub, LibreveeOtaView
+from custom_components.librevee.light import LibreveeNightLight
+from custom_components.librevee.protocol import (
+    MQTT_CONNACK,
+    MQTT_PINGRESP,
+    MQTT_PUBACK,
+    MQTT_PUBLISH,
+    MQTT_SUBACK,
+    build_mqtt_publish,
+    parse_mqtt_string,
+    read_mqtt_packet,
+)
+from custom_components.librevee.sensor import _SENSORS, LibreveeSensor
+from custom_components.librevee.switch import (
+    LibreveeAutoStopSwitch,
+    LibreveeChildLockSwitch,
+    LibreveeOscillationSwitch,
+    LibreveePowerSwitch,
+)
+from tests.test_protocol import (
+    LIVE_H7131_STATUS,
+    build_qcloud_connect_packet,
+    build_subscribe_packet,
+)
+
+
+class _FakeHttp:
+    def __init__(self) -> None:
+        self.views: list[Any] = []
+
+    def register_view(self, view: Any) -> None:
+        self.views.append(view)
+
+
+class _FakeHass:
+    def __init__(self) -> None:
+        self.data: dict[str, Any] = {}
+        self.http = _FakeHttp()
+
+
+class _FakeResources:
+    def __init__(self, items: list[dict[str, Any]] | None = None) -> None:
+        self.loaded = True
+        self._items = list(items or [])
+        self.created: list[dict[str, Any]] = []
+        self.updated: list[tuple[str, dict[str, Any]]] = []
+
+    def async_items(self) -> list[dict[str, Any]]:
+        return list(self._items)
+
+    async def async_create_item(self, item: dict[str, Any]) -> None:
+        self.created.append(item)
+        self._items.append({"id": f"id_{len(self._items) + 1}", **item})
+
+    async def async_update_item(self, item_id: str, data: dict[str, Any]) -> None:
+        self.updated.append((item_id, data))
+        for existing in self._items:
+            if existing["id"] == item_id:
+                existing.update(data)
+
+
+async def _read_published_json(
+    reader: asyncio.StreamReader, *, timeout: float = 2.0
+) -> tuple[str, dict[str, Any]]:
+    pkt = await asyncio.wait_for(read_mqtt_packet(reader), timeout=timeout)
+    assert pkt is not None
+    ptype, flags, data = pkt
+    assert ptype == MQTT_PUBLISH, f"Expected PUBLISH, got type={ptype}"
+    qos = (flags >> 1) & 0x03
+    topic, pos = parse_mqtt_string(data, 0)
+    if qos > 0:
+        pos += 2
+    payload = json.loads(data[pos:].decode("utf-8"))
+    return topic, payload
+
+
+class TestLibreveeHubEndToEnd(unittest.IsolatedAsyncioTestCase):
+    """End-to-end TCP tests simulating a real Govee H7131 heater."""
+
+    async def test_full_lifecycle_commands_entities_and_disconnect(self) -> None:
+        hass = _FakeHass()
+        signals: list[tuple[str, tuple[Any, ...]]] = []
+
+        def _capture_signal(_hass: Any, signal: str, *args: Any) -> None:
+            signals.append((signal, args))
+
+        hub = LibreveeHub(
+            hass,  # type: ignore[arg-type]
+            enable_mqtt_hub=True,
+            mqtt_host="127.0.0.1",
+            mqtt_port=0,
+            enable_ota_endpoint=True,
+            poll_interval=0.25,
+            refresh_delay=0.05,
+        )
+
+        with patch(
+            "custom_components.librevee.hub.async_dispatcher_send",
+            side_effect=_capture_signal,
+        ):
+            await hub.async_start()
+            try:
+                self.assertIsNotNone(hub.bound_port)
+                self.assertEqual(len(hass.http.views), 2)
+
+                reader, writer = await asyncio.open_connection(
+                    "127.0.0.1", hub.bound_port
+                )
+                dev_hash = "0123456789abcdef0123456789abcdef"
+                gd_topic = f"GD/{dev_hash}"
+                ga_topic = f"GA/{dev_hash}"
+
+                # 1. Send CONNECT with 12-byte Tencent qcloud rem_len quirk + SUBSCRIBE back-to-back
+                connect_pkt = build_qcloud_connect_packet(
+                    client_id=gd_topic,
+                    will_topic=f"LWT/{gd_topic}",
+                    will_msg='{"status":"offline"}',
+                    username=f"{gd_topic};21010406;ab12c;2147483647",
+                    undercount=12,
+                )
+                sub_pkt = build_subscribe_packet(1, gd_topic, qos=0)
+                writer.write(connect_pkt + sub_pkt)
+                await writer.drain()
+
+                # Expect CONNACK, SUBACK, and initial status query on GD/<hash>
+                pkt_connack = await asyncio.wait_for(read_mqtt_packet(reader), 2.0)
+                assert pkt_connack is not None
+                self.assertEqual(pkt_connack[0], MQTT_CONNACK)
+                self.assertEqual(pkt_connack[2], b"\x00\x00")
+
+                pkt_suback = await asyncio.wait_for(read_mqtt_packet(reader), 2.0)
+                assert pkt_suback is not None
+                self.assertEqual(pkt_suback[0], MQTT_SUBACK)
+
+                topic, status_req = await _read_published_json(reader)
+                self.assertEqual(topic, gd_topic)
+                self.assertEqual(status_req["msg"]["cmd"], "status")
+                self.assertEqual(status_req["msg"]["accountTopic"], ga_topic)
+
+                # 2. Send LWT online (QoS 1) and PINGREQ
+                writer.write(
+                    build_mqtt_publish(
+                        f"LWT/{gd_topic}", b'{"status":"online"}', qos=1, pkt_id=42
+                    )
+                )
+                writer.write(b"\xc0\x00")  # PINGREQ
+                await writer.drain()
+
+                pkt_puback = await asyncio.wait_for(read_mqtt_packet(reader), 2.0)
+                assert pkt_puback is not None
+                self.assertEqual(pkt_puback[0], MQTT_PUBACK)
+                self.assertEqual(struct.unpack("!H", pkt_puback[2])[0], 42)
+
+                pkt_ping = await asyncio.wait_for(read_mqtt_packet(reader), 2.0)
+                assert pkt_ping is not None
+                self.assertEqual(pkt_ping[0], MQTT_PINGRESP)
+
+                # 3. Publish live captured status JSON on GA/<hash>
+                writer.write(
+                    build_mqtt_publish(
+                        ga_topic,
+                        json.dumps(LIVE_H7131_STATUS).encode("utf-8"),
+                        qos=0,
+                    )
+                )
+                await writer.drain()
+
+                dev_id = "A5:3F:60:74:F4:2E:4D:C2"
+                for _ in range(40):
+                    if dev_id in hub.devices and hub.devices[dev_id].has_status:
+                        break
+                    await asyncio.sleep(0.02)
+
+                self.assertIn(dev_id, hub.devices)
+                dev = hub.devices[dev_id]
+                self.assertTrue(dev.connected)
+                self.assertTrue(dev.has_status)
+                self.assertIn((SIGNAL_DEVICE_NEW, (dev_id,)), signals)
+
+                # 4. Verify all HA entities reflect decoded state & availability
+                climate = LibreveeHeaterClimate(hub, dev_id)
+                sw_power = LibreveePowerSwitch(hub, dev_id)
+                sw_osc = LibreveeOscillationSwitch(hub, dev_id)
+                sw_lock = LibreveeChildLockSwitch(hub, dev_id)
+                sw_stop = LibreveeAutoStopSwitch(hub, dev_id)
+                night_light = LibreveeNightLight(hub, dev_id)
+                connected_bs = LibreveeConnectedSensor(hub, dev_id)
+                sensors = {
+                    spec.key: LibreveeSensor(hub, dev_id, spec) for spec in _SENSORS
+                }
+
+                # DeviceInfo checks
+                dinfo = climate.device_info
+                self.assertEqual(dinfo["identifiers"], {(DOMAIN, dev_id)})
+                self.assertEqual(dinfo["manufacturer"], "Govee")
+                self.assertEqual(dinfo["model"], "H7131")
+                self.assertEqual(dinfo["sw_version"], "1.00.30")
+                self.assertEqual(dinfo["name"], "Govee H7131")
+
+                # Entity state checks
+                self.assertTrue(climate.available)
+                temp_unit = getattr(
+                    climate, "native_temperature_unit", None
+                ) or climate.temperature_unit
+                cur_temp = (
+                    climate.native_current_temperature
+                    if hasattr(climate, "native_current_temperature")
+                    else climate.current_temperature
+                )
+                tgt_temp = (
+                    climate.native_target_temperature
+                    if hasattr(climate, "native_target_temperature")
+                    else climate.target_temperature
+                )
+                self.assertEqual(temp_unit, UnitOfTemperature.FAHRENHEIT)
+                self.assertEqual(climate.min_temp, 41)
+                self.assertEqual(climate.max_temp, 86)
+                self.assertEqual(climate.target_temperature_step, 1)
+                self.assertEqual(climate.hvac_mode, HVACMode.OFF)
+                self.assertEqual(climate.hvac_action, HVACAction.OFF)
+                self.assertEqual(climate.preset_mode, "Auto")
+                self.assertEqual(climate.swing_mode, SWING_ON)
+                self.assertAlmostEqual(cur_temp or 0.0, 66.92)
+                self.assertAlmostEqual(tgt_temp or 0.0, 69.80)
+
+                self.assertIsNone(sw_power.name)
+                self.assertFalse(sw_power.is_on)
+                self.assertTrue(sw_osc.is_on)
+                self.assertFalse(sw_lock.is_on)
+                self.assertTrue(sw_stop.is_on)
+
+                self.assertFalse(night_light.is_on)
+                self.assertEqual(night_light.rgb_color, (0, 0, 255))
+                self.assertEqual(night_light.brightness, 3)
+
+                self.assertAlmostEqual(sensors["temperature"].native_value, 66.92)
+                self.assertEqual(sensors["mode"].native_value, "auto")
+                self.assertEqual(sensors["firmware_version"].native_value, "1.00.30")
+                self.assertEqual(
+                    sensors["firmware_version"].entity_category,
+                    EntityCategory.DIAGNOSTIC,
+                )
+
+                self.assertTrue(connected_bs.available)
+                self.assertTrue(connected_bs.is_on)
+                self.assertEqual(connected_bs.entity_category, EntityCategory.DIAGNOSTIC)
+
+                # 5. Send entity write commands and verify wire payloads + delayed refresh
+                await sw_power.async_turn_on()
+                _, msg_turn = await _read_published_json(reader)
+                self.assertEqual(msg_turn["msg"]["cmd"], "turn")
+                self.assertEqual(msg_turn["msg"]["data"], {"val": 1})
+
+                # Delayed status refresh should follow (~0.05s)
+                _, msg_refresh = await _read_published_json(reader, timeout=1.0)
+                self.assertEqual(msg_refresh["msg"]["cmd"], "status")
+
+                # Climate preset -> High (0x3A 0x05 0x01 0x03)
+                await climate.async_set_preset_mode("High")
+                _, msg_high = await _read_published_json(reader)
+                self.assertEqual(msg_high["msg"]["cmd"], "ptReal")
+                frame_high = base64.b64decode(msg_high["msg"]["data"]["command"][0])
+                self.assertEqual(frame_high[:4], bytes((0x3A, 0x05, 0x01, 0x03)))
+
+                # Night light on with brightness=50% and RGB=(255, 128, 0)
+                await night_light.async_turn_on(
+                    **{ATTR_BRIGHTNESS: 128, ATTR_RGB_COLOR: (255, 128, 0)}
+                )
+                rx_frames: list[bytes] = []
+                while len(rx_frames) < 3:
+                    _, m = await _read_published_json(reader)
+                    if m["msg"]["cmd"] == "ptReal":
+                        rx_frames.append(base64.b64decode(m["msg"]["data"]["command"][0]))
+                self.assertEqual(rx_frames[0][:5], bytes((0x3A, 0x1B, 0x01, 0x01, 1)))
+                self.assertEqual(rx_frames[1][:5], bytes((0x3A, 0x1B, 0x01, 0x02, 50)))
+                self.assertEqual(
+                    rx_frames[2][:7], bytes((0x3A, 0x1B, 0x05, 0x0D, 255, 128, 0))
+                )
+
+                # Climate temperature while off uses 0x33 without forcing power on
+                await climate.async_set_temperature(**{ATTR_TEMPERATURE: 72})
+                while True:
+                    _, m = await _read_published_json(reader)
+                    if m["msg"]["cmd"] == "ptReal":
+                        frame_temp = base64.b64decode(m["msg"]["data"]["command"][0])
+                        self.assertEqual(frame_temp[:4], bytes((0x33, 0x05, 0x03, 0x01)))
+                        self.assertEqual(
+                            ((frame_temp[4] << 8) | frame_temp[5]) & 0x7FFF, 7200
+                        )
+                        break
+
+                # Verify climate hvac_action HEATING vs IDLE when on in Auto mode
+                dev.state.power = True
+                self.assertEqual(climate.hvac_mode, HVACMode.HEAT)
+                self.assertEqual(climate.hvac_action, HVACAction.HEATING)
+                dev.state.current_temp_f = 71.0
+                self.assertEqual(climate.hvac_action, HVACAction.IDLE)
+                dev.state.mode = "fan_only"
+                self.assertEqual(climate.hvac_mode, HVACMode.FAN_ONLY)
+                self.assertEqual(climate.hvac_action, HVACAction.FAN)
+
+                # Swing off command
+                await climate.async_set_swing_mode(SWING_OFF)
+                while True:
+                    _, m = await _read_published_json(reader)
+                    if m["msg"]["cmd"] == "ptReal":
+                        frame_osc = base64.b64decode(m["msg"]["data"]["command"][0])
+                        self.assertEqual(frame_osc[:4], bytes((0x33, 0x1F, 0x01, 0)))
+                        break
+
+                # 6. Verify periodic status poll fires while connected
+                saw_poll = False
+                for _ in range(5):
+                    _, m = await _read_published_json(reader, timeout=1.0)
+                    if m["msg"]["cmd"] == "status":
+                        saw_poll = True
+                        break
+                self.assertTrue(saw_poll)
+
+                # 7. Disconnect heater: Connected stays available=True (is_on=False),
+                #    all other entities flip to available=False!
+                writer.close()
+                await writer.wait_closed()
+                for _ in range(40):
+                    if not dev.connected:
+                        break
+                    await asyncio.sleep(0.02)
+
+                self.assertFalse(dev.connected)
+                self.assertTrue(connected_bs.available)
+                self.assertFalse(connected_bs.is_on)
+                self.assertFalse(climate.available)
+                self.assertFalse(sw_power.available)
+                self.assertFalse(sw_osc.available)
+                self.assertFalse(sw_lock.available)
+                self.assertFalse(sw_stop.available)
+                self.assertFalse(night_light.available)
+                for sensor in sensors.values():
+                    self.assertFalse(sensor.available)
+                self.assertIn((f"{SIGNAL_DEVICE_UPDATE}_{dev_id}", ()), signals)
+            finally:
+                await hub.async_stop()
+
+    async def test_card_only_esphome_mode_does_not_open_mqtt_port(self) -> None:
+        hass = _FakeHass()
+        hub = LibreveeHub(
+            hass,  # type: ignore[arg-type]
+            enable_mqtt_hub=False,
+            mqtt_port=18883,
+            enable_ota_endpoint=False,
+        )
+        await hub.async_start()
+        try:
+            self.assertIsNone(hub.bound_port)
+            self.assertEqual(len(hass.http.views), 0)
+        finally:
+            await hub.async_stop()
+
+    async def test_ota_view_default_and_staged_ota(self) -> None:
+        hass = _FakeHass()
+        hub = LibreveeHub(
+            hass,  # type: ignore[arg-type]
+            enable_mqtt_hub=False,
+            enable_ota_endpoint=True,
+        )
+        await hub.async_start()
+        try:
+            view = LibreveeOtaView()
+            req = MagicMock(spec=web.Request)
+            req.app = {"hass": hass}
+            req.text = AsyncMock(
+                return_value=json.dumps(
+                    {
+                        "sku": "H7131",
+                        "wifiVersionHard": "1.02.00",
+                        "wifiVersionSoft": "1.00.30",
+                    }
+                )
+            )
+            resp = await view.post(req)
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.text)
+            self.assertEqual(
+                body,
+                {
+                    "checkVersion": {
+                        "sku": "H7131",
+                        "versionHard": "1.02.00",
+                        "versionSoft": "1.00.30",
+                        "needUpdate": False,
+                    },
+                    "message": "success",
+                    "status": 200,
+                },
+            )
+
+            # Stage an optional local OTA and verify it offers update only to target version
+            with tempfile.TemporaryDirectory() as td:
+                fw_file = Path(td) / "H7131_TEST.bin"
+                fw_file.write_bytes(b"fake-firmware-payload")
+                staged = hub.stage_ota(
+                    sku="H7131",
+                    version_soft="1.00.31",
+                    fw_path=fw_file,
+                    download_url="http://govee-local.nateshome.net/ota/firmware/H7131_TEST.bin",
+                    target_current_soft="1.00.30",
+                )
+                self.assertEqual(hub.get_staged_ota_bytes("H7131_TEST.bin"), b"fake-firmware-payload")
+
+                resp2 = await view.post(req)
+                body2 = json.loads(resp2.text)
+                self.assertTrue(body2["checkVersion"]["needUpdate"])
+                self.assertEqual(body2["checkVersion"]["versionSoft"], "1.00.31")
+                self.assertEqual(body2["checkVersion"]["md5"], staged.md5_16)
+                self.assertEqual(body2["checkVersion"]["size"], len(b"fake-firmware-payload"))
+
+                hub.clear_staged_ota()
+                self.assertIsNone(hub.get_staged_ota_bytes("H7131_TEST.bin"))
+                resp3 = await view.post(req)
+                self.assertFalse(json.loads(resp3.text)["checkVersion"]["needUpdate"])
+        finally:
+            await hub.async_stop()
+
+    async def test_lovelace_resource_registration_updates_in_place(self) -> None:
+        resources = _FakeResources()
+        hass = _FakeHass()
+        hass.data["lovelace"] = SimpleNamespace(
+            resource_mode="storage", resources=resources
+        )
+        fake_integration = SimpleNamespace(version="0.1.0")
+
+        with patch(
+            "custom_components.librevee.async_get_integration",
+            AsyncMock(return_value=fake_integration),
+        ):
+            # 1. First call creates the resource
+            await _async_add_resource(hass)  # type: ignore[arg-type]
+            self.assertEqual(len(resources.created), 1)
+            self.assertEqual(
+                resources.created[0],
+                {"res_type": "module", "url": f"{CARD_URL}?v=0.1.0"},
+            )
+
+            # 2. Second call with same version does nothing
+            await _async_add_resource(hass)  # type: ignore[arg-type]
+            self.assertEqual(len(resources.created), 1)
+            self.assertEqual(len(resources.updated), 0)
+
+        # 3. Version bump updates existing entry in place without duplicating
+        fake_integration_v2 = SimpleNamespace(version="0.2.0")
+        with patch(
+            "custom_components.librevee.async_get_integration",
+            AsyncMock(return_value=fake_integration_v2),
+        ):
+            await _async_add_resource(hass)  # type: ignore[arg-type]
+            self.assertEqual(len(resources.created), 1)
+            self.assertEqual(len(resources.updated), 1)
+            self.assertEqual(
+                resources.updated[0],
+                ("id_1", {"url": f"{CARD_URL}?v=0.2.0"}),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

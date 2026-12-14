@@ -1,0 +1,7 @@
+firmware/*.bin
+firmware/*.elf
+logs/
+__pycache__/
+.pytest_cache/
+*.pem
+.DS_Store

@@ -1,0 +1,92 @@
+# Librevee — Contributor & Agent Guide
+
+**Librevee** is an extensible, 100% local, zero-cloud platform for liberating Govee smart appliances on Home Assistant without taking hardware apart.
+
+The **Govee H7131 Smart Space Heater** is the first supported device. The repository layout is deliberately structured as a multi-device platform so future Govee devices (floor lamps, strip/ambient lights, fans, air purifiers, and additional heaters) plug in cleanly under the same Home Assistant integration, per-model ESPHome external components (`components/librevee_<model>/`), device configs (`esphome/`), firmware tooling (`tools/`), and Lucent UI cards (`custom_components/librevee/www/`).
+
+## Repository Layout
+
+Workspace checkout: `/data/home/librevee`
+
+| Path | Purpose |
+| --- | --- |
+| `custom_components/librevee/` | Home Assistant integration (`domain: librevee`): in-process local MQTT 3.1/3.1.1 broker (`:18883`), local `/ota` endpoint, device entities, and Lovelace card auto-registration |
+| `custom_components/librevee/www/librevee-heater-card.js` | Zero-dependency Lucent-style Lovelace card (`custom:librevee-heater-card`) with auto-discovery for both patched-stock MQTT and ESPHome backends |
+| `components/librevee_h7131/` | ESPHome 2026.11+ external component (`librevee_h7131`) implementing the full H7131 MCU UART protocol (`55 10` / `AA 10`), safety interlocks, and Auto staged heat controller |
+| `esphome/librevee-h7131.yaml` | Copy-paste-ready ESPHome Device Builder YAML for H7131 (`generic-rtl8720cf-2mb-896k`, custom `ota1`/`ota2` map, 25 kHz PWM RGB night light, physical light button wiring) |
+| `tools/patch_h7131.py` | Reproducible binary patcher turning stock H7131 `1.00.29` into local-control `1.00.30` and re-signing all 4 AmebaZ2 HMAC-SHA256 digests + trailing `sum32` |
+| `tools/prepare_esphome_ota.py` | AmebaZ2 OTA image inspector & wireless packager for compiled ESPHome/LibreTiny `.ota.bin` images (serial bump, HMAC-SHA256 signing, trailing `sum32`, slot size check) |
+| `tools/ota_and_mqtt_server.py` | Standalone temporary HTTP/HTTPS OTA + MQTT 3.1.1 server used during initial wireless flashing |
+| `firmware/` | Reference H7131 OTA images (`H7131_SW1.00.29_OTA.bin` stock rollback image and `H7131_SW1.00.30_LOCAL.bin` patched local image) |
+| `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`) |
+| `assets/` | Source SVG branding (`icon.svg`, `logo.svg`, `logo-dark.svg`); raster PNGs live under `custom_components/librevee/brand/` |
+| `docs/` | Deep technical docs: [`architecture.md`](docs/architecture.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |
+| `hacs.json` | Home Assistant Community Store / Marketplace metadata |
+
+## Common Commands
+
+### 1. Run Python Unit Tests & Syntax Checks
+
+```bash
+cd /data/home/librevee
+
+# Integration & protocol tests
+pytest tests/
+
+# Verify ESPHome component Python files and tools compile cleanly
+python3 -m py_compile components/librevee_h7131/*.py tools/prepare_esphome_ota.py tools/patch_h7131.py
+
+# Run built-in OTA packager self-test & inspect local firmware image
+python3 tools/prepare_esphome_ota.py --self-test
+python3 tools/prepare_esphome_ota.py firmware/H7131_SW1.00.30_LOCAL.bin
+```
+
+### 2. Rebuild Patched-Stock H7131 Firmware (`1.00.29` -> `1.00.30`)
+
+```bash
+cd /data/home/librevee
+python3 tools/patch_h7131.py \
+  --stock firmware/H7131_SW1.00.29_OTA.bin \
+  --out firmware/H7131_SW1.00.30_LOCAL.bin \
+  --mqtt-host govee-local.nateshome.net \
+  --mqtt-port 18883 \
+  --ota-url http://govee-local.nateshome.net/ota \
+  --serial 10030
+```
+
+Custom LAN hostnames or ports work as long as `mqtt_host` and `ota_url` are `<= 46` ASCII characters each (null-terminated inside the 47-byte `.rodata` slots).
+
+### 3. Build & Package ESPHome Firmware for Wireless Flash
+
+1. Copy [`esphome/librevee-h7131.yaml`](esphome/librevee-h7131.yaml) into **ESPHome Device Builder**, set your `name` / `friendly_name`, and click **Install -> Manual download -> Modern/Legacy format** (or compile with `esphome compile esphome/librevee-h7131.yaml`).
+2. Take the compiled `firmware.ota1.bin` (or `.ota.bin`) and package it with [`tools/prepare_esphome_ota.py`](tools/prepare_esphome_ota.py):
+   ```bash
+   python3 tools/prepare_esphome_ota.py path/to/firmware.ota1.bin \
+     --out firmware/librevee-h7131-esphome.ota.bin \
+     --serial 10040
+   ```
+3. Serve the packaged image over local OTA once (see [`docs/esphome.md`](docs/esphome.md)). After ESPHome boots, all future firmware and component updates happen directly inside ESPHome Device Builder over native Wi-Fi OTA.
+
+### 4. Release & Home Assistant Marketplace Install
+
+1. Bump `"version"` in `custom_components/librevee/manifest.json` and `CARD_VERSION` in `custom_components/librevee/www/librevee-heater-card.js`.
+2. Ensure tests pass (`pytest tests/`, `python3 tools/prepare_esphome_ota.py --self-test`, `python3 -m py_compile ...`).
+3. Commit, push `main` to `github.com/nphil/librevee`, and tag a GitHub Release (`vX.Y.Z`).
+4. In Home Assistant Marketplace (HACS), add `https://github.com/nphil/librevee` as a custom Integration repository, install **Librevee**, restart Home Assistant, and add **Librevee** under **Settings -> Devices & services**.
+
+## Engineering Rules
+
+- **Multi-device scalability:** Keep device-specific ESPHome code isolated under `components/librevee_<model>/` and `esphome/librevee-<model>.yaml`. Share common local MQTT / OTA / UI plumbing in `custom_components/librevee/`.
+- **H7131 MCU safety invariants (non-negotiable):**
+  1. Never echo `01 00` (OFF) back to the MCU when it is already off — a repeated OFF restarts the MCU's fan cooldown cycle.
+  2. Never let an MCU boot target of `0` overwrite ESPHome's restored target temperature.
+  3. Enforce `control_inhibited = (F2[13] & 0x1D) != 0` (Overheat `0x01` | Tip-Over `0x04` | NTC Fault `0x08` | Safety Guard `0x10`) and refuse heating commands while active.
+  4. Report `F2[13] & 0x02` (`auto_shutdown_24h`) separately — do NOT block an explicit user restart (matches stock firmware).
+  5. Treat `F2[13] & 0x80` as a `panel_interaction` event, never as a fault.
+  6. Always enforce `>= 150 ms` spacing between UART TX frames and a `10 s` partial-tail reset on RX.
+- **AmebaZ2 OTA invariants:**
+  1. Never exceed `0xE0000` (917,504 bytes) for an H7131 OTA slot (`OTA1 = 0x00C000+0xE0000`, `OTA2 = 0x0EC000+0xE0000`).
+  2. Always recompute `ota_signature` (`0x0000..0x0020`) **before** sub-image 0's HMAC (`0x0000..hash0`), because sub-image 0 hashes over the key block.
+  3. Always verify the trailing 4-byte LE additive checksum (`sum(buf[:-4]) & 0xFFFFFFFF`) for Govee's `HAL_Ota_DoChecksum`.
+- **ESPHome 2026.11+ APIs:** Use `ClimateTraits::add_feature_flags(...)` (not removed `set_supports_*` shims), `event.new_event(..., event_types=...)`, and `logger: baud_rate: 0` on RTL8720CF so logs never corrupt UART0 (`PA14`/`PA13`).
+- **Keep docs current:** Any protocol, entity, wiring, or workflow change must update `README.md`, `AGENTS.md`, and the matching `docs/*.md` file in the same change.

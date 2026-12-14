@@ -1,0 +1,112 @@
+"""Switch platform for Librevee."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .entity import LibreveeEntity, register_platform_devices
+from .hub import LibreveeHub
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up Librevee switch entities."""
+    register_platform_devices(
+        hass,
+        entry,
+        async_add_entities,
+        lambda hub, device_id: [
+            LibreveePowerSwitch(hub, device_id),
+            LibreveeOscillationSwitch(hub, device_id),
+            LibreveeChildLockSwitch(hub, device_id),
+            LibreveeAutoStopSwitch(hub, device_id),
+        ],
+    )
+
+
+class LibreveePowerSwitch(LibreveeEntity, SwitchEntity):
+    """Primary power switch (adopts the device name cleanly)."""
+
+    _attr_name = None
+    _attr_icon = "mdi:power"
+
+    def __init__(self, hub: LibreveeHub, device_id: str) -> None:
+        super().__init__(hub, device_id, "power")
+
+    @property
+    def is_on(self) -> bool:
+        return self.device.state.power
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.hub.async_set_power(self.device_id, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.hub.async_set_power(self.device_id, False)
+
+
+class LibreveeOscillationSwitch(LibreveeEntity, SwitchEntity):
+    """Oscillation (swing) toggle switch."""
+
+    _attr_name = "Oscillation"
+    _attr_icon = "mdi:oscillate"
+
+    def __init__(self, hub: LibreveeHub, device_id: str) -> None:
+        super().__init__(hub, device_id, "oscillation")
+
+    @property
+    def is_on(self) -> bool:
+        return self.device.state.oscillation
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.hub.async_set_oscillation(self.device_id, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.hub.async_set_oscillation(self.device_id, False)
+
+
+class LibreveeChildLockSwitch(LibreveeEntity, SwitchEntity):
+    """Hardware button child lock toggle switch."""
+
+    _attr_name = "Child Lock"
+    _attr_icon = "mdi:lock-outline"
+
+    def __init__(self, hub: LibreveeHub, device_id: str) -> None:
+        super().__init__(hub, device_id, "child_lock")
+
+    @property
+    def is_on(self) -> bool:
+        return self.device.state.child_lock
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.hub.async_set_child_lock(self.device_id, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.hub.async_set_child_lock(self.device_id, False)
+
+
+class LibreveeAutoStopSwitch(LibreveeEntity, SwitchEntity):
+    """Auto-stop thermostat toggle switch."""
+
+    _attr_name = "Auto Stop"
+    _attr_icon = "mdi:thermostat-auto"
+
+    def __init__(self, hub: LibreveeHub, device_id: str) -> None:
+        super().__init__(hub, device_id, "auto_stop")
+
+    @property
+    def is_on(self) -> bool:
+        return self.device.state.auto_stop
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.hub.async_set_auto_stop(self.device_id, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.hub.async_set_auto_stop(self.device_id, False)

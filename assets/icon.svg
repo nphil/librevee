@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#192434"/>
+      <stop offset="100%" stop-color="#0d131d"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="50%" cy="54%" r="50%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.34"/>
+      <stop offset="52%" stop-color="#fb923c" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.55"/>
+      <stop offset="68%" stop-color="#000000" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shellWhite" x1="0" y1="0" x2="1" y2="0.25">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#f4f7fb"/>
+      <stop offset="84%" stop-color="#e2e9f2"/>
+      <stop offset="100%" stop-color="#cfd9e6"/>
+    </linearGradient>
+    <linearGradient id="baseCollar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#273244"/>
+      <stop offset="100%" stop-color="#0b111b"/>
+    </linearGradient>
+    <linearGradient id="ringGlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="30%" stop-color="#fed7aa"/>
+      <stop offset="50%" stop-color="#fff7ed"/>
+      <stop offset="70%" stop-color="#fed7aa"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="grilleBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#090e17"/>
+      <stop offset="100%" stop-color="#131c2b"/>
+    </linearGradient>
+    <radialGradient id="emberCore" cx="50%" cy="52%" r="54%">
+      <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.96"/>
+      <stop offset="28%" stop-color="#fb923c" stop-opacity="0.92"/>
+      <stop offset="62%" stop-color="#ea580c" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#7c2d12" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softGlow" x="-30%" y="-40%" width="160%" height="180%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="shellClip">
+      <rect x="164" y="82" width="184" height="320" rx="38"/>
+    </clipPath>
+    <clipPath id="grilleClip">
+      <rect x="192" y="168" width="128" height="202" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <!-- Dark slate squircle backdrop -->
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#bg)"/>
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#halo)"/>
+  <rect x="21.5" y="21.5" width="469" height="469" rx="110.5" fill="none" stroke="rgba(255,255,255,0.13)" stroke-width="3"/>
+
+  <!-- Grounded ambient shadow -->
+  <ellipse cx="256" cy="432" rx="112" ry="15" fill="url(#floorShadow)"/>
+
+  <!-- Dark recessed oscillating pedestal base -->
+  <rect x="194" y="394" width="124" height="32" rx="12" fill="url(#baseCollar)" stroke="rgba(255,255,255,0.12)" stroke-width="2"/>
+  <rect x="212" y="408" width="88" height="4" rx="2" fill="rgba(148,163,184,0.28)"/>
+
+  <!-- Pearl-white Govee H7131 tower housing -->
+  <rect x="164" y="82" width="184" height="320" rx="38" fill="url(#shellWhite)"/>
+
+  <!-- Upper ambient light ring groove & warm glow wash clipped inside shell -->
+  <g clip-path="url(#shellClip)">
+    <!-- Subtle warm neck glow wash onto white shell -->
+    <rect x="164" y="110" width="184" height="54" fill="#fb923c" opacity="0.20" filter="url(#softGlow)"/>
+    <!-- Recessed neck channel -->
+    <rect x="164" y="130" width="184" height="14" fill="#1e293b"/>
+    <!-- Floating glowing RGB/amber ambient ring -->
+    <rect x="164" y="133" width="184" height="8" fill="url(#ringGlow)" filter="url(#softGlow)"/>
+    <!-- Subtle side bevel depth -->
+    <rect x="164" y="82" width="16" height="320" fill="#ffffff" opacity="0.35"/>
+    <rect x="330" y="82" width="18" height="320" fill="#94a3b8" opacity="0.22"/>
+  </g>
+
+  <!-- Crisp shell outline rim -->
+  <rect x="164" y="82" width="184" height="320" rx="38" fill="none" stroke="rgba(255,255,255,0.70)" stroke-width="2.5"/>
+
+  <!-- Subtle top touch control bezel strip -->
+  <rect x="212" y="99" width="88" height="16" rx="8" fill="#1e293b" opacity="0.88"/>
+  <circle cx="232" cy="107" r="3" fill="#94a3b8" opacity="0.65"/>
+  <circle cx="256" cy="107" r="3.6" fill="#fb923c"/>
+  <circle cx="280" cy="107" r="3" fill="#94a3b8" opacity="0.65"/>
+
+  <!-- Front recessed dark mesh grille -->
+  <rect x="192" y="168" width="128" height="202" rx="22" fill="url(#grilleBg)"/>
+  <g clip-path="url(#grilleClip)">
+    <!-- Warm glowing PTC ceramic heater core behind louvers -->
+    <ellipse cx="256" cy="272" rx="74" ry="96" fill="url(#emberCore)"/>
+    <rect x="208" y="192" width="96" height="154" rx="14" fill="#f97316" opacity="0.26" filter="url(#softGlow)"/>
+    <!-- Crisp vertical louver slats -->
+    <g fill="#0c131f" opacity="0.86">
+      <rect x="204" y="168" width="7" height="202"/>
+      <rect x="220" y="168" width="7" height="202"/>
+      <rect x="236" y="168" width="7" height="202"/>
+      <rect x="252.5" y="168" width="7" height="202"/>
+      <rect x="269" y="168" width="7" height="202"/>
+      <rect x="285" y="168" width="7" height="202"/>
+      <rect x="301" y="168" width="7" height="202"/>
+    </g>
+    <!-- Horizontal structural baffle crossbars -->
+    <rect x="192" y="218" width="128" height="4" fill="#090e17" opacity="0.68"/>
+    <rect x="192" y="268" width="128" height="4" fill="#090e17" opacity="0.68"/>
+    <rect x="192" y="318" width="128" height="4" fill="#090e17" opacity="0.68"/>
+  </g>
+  <!-- Grille inner bevel border -->
+  <rect x="192" y="168" width="128" height="202" rx="22" fill="none" stroke="rgba(15,23,42,0.45)" stroke-width="3"/>
+</svg>

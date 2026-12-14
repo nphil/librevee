@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 160" width="600" height="160">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#192434"/>
+      <stop offset="100%" stop-color="#0d131d"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="50%" cy="54%" r="50%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.34"/>
+      <stop offset="52%" stop-color="#fb923c" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shellWhite" x1="0" y1="0" x2="1" y2="0.25">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#f4f7fb"/>
+      <stop offset="84%" stop-color="#e2e9f2"/>
+      <stop offset="100%" stop-color="#cfd9e6"/>
+    </linearGradient>
+    <linearGradient id="baseCollar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#273244"/>
+      <stop offset="100%" stop-color="#0b111b"/>
+    </linearGradient>
+    <linearGradient id="ringGlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="30%" stop-color="#fed7aa"/>
+      <stop offset="50%" stop-color="#fff7ed"/>
+      <stop offset="70%" stop-color="#fed7aa"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="grilleBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#090e17"/>
+      <stop offset="100%" stop-color="#131c2b"/>
+    </linearGradient>
+    <radialGradient id="emberCore" cx="50%" cy="52%" r="54%">
+      <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.96"/>
+      <stop offset="28%" stop-color="#fb923c" stop-opacity="0.92"/>
+      <stop offset="62%" stop-color="#ea580c" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#7c2d12" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="shellClip">
+      <rect x="164" y="82" width="184" height="320" rx="38"/>
+    </clipPath>
+    <clipPath id="grilleClip">
+      <rect x="192" y="168" width="128" height="202" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <g transform="translate(14, 14) scale(0.2578)">
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#bg)"/>
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#halo)"/>
+    <rect x="21.5" y="21.5" width="469" height="469" rx="110.5" fill="none" stroke="rgba(255,255,255,0.13)" stroke-width="3"/>
+    <rect x="194" y="394" width="124" height="32" rx="12" fill="url(#baseCollar)" stroke="rgba(255,255,255,0.12)" stroke-width="2"/>
+    <rect x="164" y="82" width="184" height="320" rx="38" fill="url(#shellWhite)"/>
+    <g clip-path="url(#shellClip)">
+      <rect x="164" y="130" width="184" height="14" fill="#1e293b"/>
+      <rect x="164" y="133" width="184" height="8" fill="url(#ringGlow)"/>
+      <rect x="330" y="82" width="18" height="320" fill="#94a3b8" opacity="0.22"/>
+    </g>
+    <rect x="164" y="82" width="184" height="320" rx="38" fill="none" stroke="rgba(255,255,255,0.70)" stroke-width="2.5"/>
+    <rect x="212" y="99" width="88" height="16" rx="8" fill="#1e293b" opacity="0.88"/>
+    <circle cx="256" cy="107" r="3.6" fill="#fb923c"/>
+    <rect x="192" y="168" width="128" height="202" rx="22" fill="url(#grilleBg)"/>
+    <g clip-path="url(#grilleClip)">
+      <ellipse cx="256" cy="272" rx="74" ry="96" fill="url(#emberCore)"/>
+      <g fill="#0c131f" opacity="0.86">
+        <rect x="204" y="168" width="7" height="202"/>
+        <rect x="220" y="168" width="7" height="202"/>
+        <rect x="236" y="168" width="7" height="202"/>
+        <rect x="252.5" y="168" width="7" height="202"/>
+        <rect x="269" y="168" width="7" height="202"/>
+        <rect x="285" y="168" width="7" height="202"/>
+        <rect x="301" y="168" width="7" height="202"/>
+      </g>
+      <rect x="192" y="218" width="128" height="4" fill="#090e17" opacity="0.68"/>
+      <rect x="192" y="268" width="128" height="4" fill="#090e17" opacity="0.68"/>
+      <rect x="192" y="318" width="128" height="4" fill="#090e17" opacity="0.68"/>
+    </g>
+    <rect x="192" y="168" width="128" height="202" rx="22" fill="none" stroke="rgba(15,23,42,0.45)" stroke-width="3"/>
+  </g>
+
+  <text x="168" y="86" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="56" font-weight="700" letter-spacing="-1.2">
+    <tspan fill="#0f172a">Libre</tspan><tspan fill="#ea580c">vee</tspan>
+  </text>
+  <text x="170" y="121" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="21" font-weight="500" fill="#475569">
+    Local control for Govee
+  </text>
+</svg>

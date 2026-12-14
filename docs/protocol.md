@@ -1,0 +1,205 @@
+# Govee H7131 Hardware & Wire Protocol Reference
+
+This document records the hardware pinout, RTL8720CF flash geometry, AmebaZ2 OTA image signing, stock firmware binary patches, local MQTT wire protocol, and internal MCU UART protocol verified directly against Govee H7131 hardware (`HW 1.02.00`, `SW 1.00.29`).
+
+---
+
+## 1. Hardware Architecture & Pinout
+
+The Govee H7131 uses a split two-processor architecture:
+
+- **Wi-Fi / BLE Module:** Realtek **RTL8720CF** (AmebaZ2, ARM Cortex-M33, 2 MiB flash). Handles Wi-Fi, OTA updates, RGB night light PWM, and communicates with the main control MCU over UART.
+- **Control MCU:** Directly drives the PTC heating elements, blower fan, oscillation stepper motor, top-panel touch buttons/LEDs, onboard NTC thermistor, tip-over switch, thermal cutoff, and 24-hour hardware auto-shutdown timer.
+
+### RTL8720CF Pin Map
+
+| Pin | Function | Configuration |
+| --- | --- | --- |
+| `PA14` | UART0 TX (Wi-Fi -> Control MCU) | `9600` baud, `8N1` |
+| `PA13` | UART0 RX (Control MCU -> Wi-Fi) | `9600` baud, `8N1` |
+| `PA2` | RGB Night Light — **Red** | Hardware PWM (`libretiny_pwm`), `25 kHz` |
+| `PA11` | RGB Night Light — **Green** | Hardware PWM (`libretiny_pwm`), `25 kHz` |
+| `PA3` | RGB Night Light — **Blue** | Hardware PWM (`libretiny_pwm`), `25 kHz` |
+
+> **Important:** Because `PA14`/`PA13` is UART0, ESPHome configs **must** set `logger: baud_rate: 0` so log output never corrupts the MCU serial protocol.
+
+---
+
+## 2. RTL8720CF Flash Partition Table & AmebaZ2 OTA Format
+
+### Dual-Slot OTA Layout (2 MiB Flash)
+
+| Partition | Start Offset | Size | End Offset | Notes |
+| --- | --- | --- | --- | --- |
+| Bootloader / Partition Table / Calibration | `0x000000` | `0x00C000` (48 KiB) | `0x00BFFF` | Factory Realtek bootloader |
+| **`OTA1`** | `0x00C000` | `0x0E0000` (896 KiB / 917,504 B) | `0x0EBFFF` | Primary dual-slot image |
+| **`OTA2`** | `0x0EC000` | `0x0E0000` (896 KiB / 917,504 B) | `0x1CBFFF` | Secondary dual-slot image |
+| User / NVRAM / Wi-Fi / Key Storage | `0x1CC000` | `0x034000` (208 KiB) | `0x1FFFFF` | Preserved across OTA swaps |
+
+The AmebaZ2 ROM bootloader inspects both `OTA1` and `OTA2`, verifies every HMAC-SHA256 signature, and boots whichever valid slot carries the **higher `ImageHeader.serial`** (`uint32` little-endian at offset `0x00F4`).
+
+### AmebaZ2 OTA Image Binary Structure
+
+Every OTA slot image (`H7131_SW1.00.29_OTA.bin` = `872,260` bytes = `0x0D4F44`, or a LibreTiny `firmware.ota1.bin`) follows this structure:
+
+```
+0x000000 .. 0x00001F  ota_signature[32]  = HMAC-SHA256(KEY, img[0x00E0 : 0x0140])
+0x000020 .. 0x0000DF  key_block_rest     (public/user key + 0xFF padding; total key block = 0xE0 bytes)
+0x0000E0 .. 0x00013F  fw_img_hdr_t[0]    (96-byte / 0x60 header for sub-image 0)
+  +0x00 (0x00E0)        uint32 imglen      (payload byte length)
+  +0x04 (0x00E4)        uint32 nxtoffset   (relative offset to next fw_img_hdr_t, or 0xFFFFFFFF if last)
+  +0x08 (0x00E8)        uint8  type_id     (0x02 = FW head, 0x08 = XIP code/rodata)
+  +0x14 (0x00F4)        uint32 serial      (version serial: stock 1.00.29 = 10029, patched = 10030, ESPHome = 10040)
+0x000140 .. hash0-1   sub-image 0 payload (imglen bytes)
+hash0    .. hash0+31  sub-image 0 HMAC   = HMAC-SHA256(KEY, img[0x0000 : hash0])
+...
+hdr_N    .. hdr_N+5F  fw_img_hdr_t[N]    (96-byte header for sub-image N)
+hdr_N+60 .. hashN-1   sub-image N payload
+hashN    .. hashN+31  sub-image N HMAC   = HMAC-SHA256(KEY, img[hdr_N : hashN])
+[optional 32 bytes]   0x87 padding (present in Govee stock images)
+EOF - 4  .. EOF - 1   uint32 LE sum32    = sum(img[0 : EOF - 4]) & 0xFFFFFFFF  (Govee HAL_Ota_DoChecksum)
+```
+
+### Cryptographic Key & Signing Order
+
+- **HMAC-SHA256 Key (public Realtek AmebaZ2 SDK default, verified 4/4 on stock `1.00.29`):**
+  `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e5f`
+- **Critical signing order:** Recompute `ota_signature` (`0x0000..0x0020`) **first**, because sub-image 0's HMAC (`0x0000..hash0`) covers the leading 224-byte key block including `ota_signature`.
+- **Govee OTA check fields:**
+  - `size`: total byte length of the file **including** the trailing 4-byte `sum32`.
+  - `md5`: middle 16 hex characters of the file's MD5 (`hashlib.md5(img).hexdigest()[8:24]`).
+
+---
+
+## 3. Binary Patches in `tools/patch_h7131.py` (`1.00.29` -> `1.00.30`)
+
+Applied to stock `H7131_SW1.00.29_OTA.bin` (MD5 `d1c099e2cee5d6bd406a79dffb6e9707`, 872,260 bytes):
+
+| # | Symbol / Region | Virtual Addr | File Offset | Stock | Patched | Purpose |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `ImageHeader.serial` | — | `0x0000F4` | `10029` (`2d270000`) | `10030` (`2e270000`) | Makes bootloader select `1.00.30` slot |
+| 2 | `qcloud_iot_network_init` | `0x9B03D6E0` | `0x0416E0` | `movs r3, #2` (`0223`) | `movs r3, #0` (`0023`) | Plain LAN TCP MQTT instead of TLS |
+| 3 | `GetMqttURL` literal | `0x9B040C1C` | `0x044C1C` | `0x10009756` | `0x9B80A5B2` | Redirect MQTT host to `.rodata` slot 1 |
+| 4 | `GetMqttPort` | `0x9B040CA0` | `0x044CA0` | NVRAM lookup (10 B) | `ldr r0,[pc,#0]; bx lr; .word 18883; nop` | Return fixed local MQTT port (`18883`) |
+| 5 | `GetOtaURL` literal | `0x9B040CDC` | `0x044CDC` | `0x10009885` | `0x9B80A5E1` | Redirect OTA check URL to `.rodata` slot 2 |
+| 6 | `.rodata` slot 1 (47 B) | `0x9B80A5B2` | `0x0AE5B2` | `a3d1vz6v56pkuw-ats.iot.us-east-1.amazonaws.com` | `govee-local.nateshome.net` (NUL-padded) | Local MQTT hostname |
+| 7 | `.rodata` slot 2 (47 B) | `0x9B80A5E1` | `0x0AE5E1` | `aqm3wd1qlc3dy-ats.iot.us-east-1.amazonaws.com` | `http://govee-local.nateshome.net/ota` (NUL-padded) | Local OTA check URL |
+
+After patching, all 4 AmebaZ2 HMAC-SHA256 digests (`0x0000`, `0x2C60`, `0xA0AE0`, `0xD4F00`) and the trailing `sum32` (`0x0D4F40`) are recomputed and verified.
+
+---
+
+## 4. Local MQTT Wire Protocol (Patched Stock `1.00.30`)
+
+### Tencent qcloud 12-Byte `CONNECT` Quirk
+
+Govee's firmware embeds Tencent's `qcloud-iot-sdk` MQTT client, which has a bug when encoding `CONNECT`: the MQTT Fixed Header's `Remaining Length` field is **12 bytes shorter** than the actual packet payload because the username string's declared length extends past `rem_len`.
+
+Standard brokers (such as Mosquitto) drop the connection on the next packet because those 12 trailing bytes desynchronize the TCP stream. Librevee's in-process broker (`custom_components/librevee/protocol.py` -> `parse_mqtt_connect`) and `tools/ota_and_mqtt_server.py` detect the declared username/password length overrun and read those exact trailing bytes from the socket before sending `CONNACK`, keeping the stream aligned.
+
+### Topics & JSON Envelopes
+
+- **Subscribe / Command topic (HA -> Heater):** `GD/<32-hex-hash>`
+- **Publish / Telemetry topic (Heater -> HA):** `GA/<32-hex-hash>`
+
+Commands use Govee's standard JSON envelope:
+
+```json
+{
+  "msg": {
+    "accountTopic": "GA/<hash>",
+    "cmd": "ptReal",
+    "cmdVersion": 0,
+    "data": { "command": ["<base64 20-byte frame>"] },
+    "transaction": "u_1734140000000",
+    "type": 1
+  }
+}
+```
+
+- `cmd: "turn"` (`data: {"val": 0|1}`, `type: 1`) — Power off / on.
+- `cmd: "status"` (`data: {}`, `type: 0`) — Request immediate telemetry refresh.
+- `cmd: "ptReal"` (`data: {"command": ["<b64>", ...]}`) — Send one or more 20-byte frames.
+
+### 20-Byte `0x33` / `0x3A` / `0xAA` Frames
+
+Every frame is **20 bytes**, zero-padded, with byte 19 equal to the **XOR of bytes `0..18`**:
+
+- Lead byte `0x33`: Set feature without forcing power ON.
+- Lead byte `0x3A`: Set feature and wake / power ON if needed (also used for RGB night light).
+- Lead byte `0xAA`: Telemetry status frame inside `op.command[]` reported on `GA/<hash>`.
+
+| Feature | Command Frame (TX) | Status Frame (`0xAA`, RX) |
+| --- | --- | --- |
+| Fan Only | `[3A/33, 05, 09, ...]` | `[AA, 05, 09, ...]` |
+| Heat Low / Med / High | `[3A/33, 05, 01, level(1..3), ...]` | `[AA, 05, 01, level(1..3), ...]` |
+| Auto Thermostat | `[3A/33, 05, 03, auto_stop(0/1), u16_hi, u16_lo, ...]` (`u16 = (display_f ? 0x8000 : 0) \| round(°F*100)`) | `[AA, 05, 03, auto_stop, u16_hi, u16_lo, ...]` |
+| Oscillation | `[33, 1F, 01, 0/1, ...]` | `[AA, 1F, osc(0/1), child_lock(0/1), ...]` |
+| Child Lock | `[33, 1F, 02, 0/1, ...]` | *(same `AA 1F` frame)* |
+| Night Light Power | `[3A, 1B, 01, 01, 0/1, ...]` | `[AA, 1B, 01, on(0/1), brightness(1..100), ...]` |
+| Night Light Brightness | `[3A, 1B, 01, 02, pct(1..100), ...]` | *(same `AA 1B 01` frame)* |
+| Night Light RGB | `[3A, 1B, 05, 0D, R, G, B, ...]` | `[AA, 1B, 05, 0D, R, G, B, ...]` |
+| Display Active | *(read-only on stock MQTT)* | `[AA, 16, on(0/1), ...]` |
+
+---
+
+## 5. Internal MCU UART Protocol (`55 10` / `AA 10`)
+
+Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at `9600 8N1`. Every byte offset, command length, and checksum formula below was verified directly against the H7131 stock binary (`govee_uart_protocol_calu_chk`, `Govee_Uart_Protocol_Package`, `govee_uart_service_rx_state_process_parse`, and the `.rodata` command table at file offset `0xB36CC`).
+
+### Wire Framing
+
+| Direction | Byte 0 | Byte 1 | Byte 2 | Byte 3..4 | Byte `5 .. 5+len-1` | Byte `5+len` |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Wi-Fi -> MCU (TX)** | `0x55` | `0x10` | `cmd` | `0x00`, `len` (BE16, `<= 20`) | `payload[0..len-1]` | `sum8(bytes[0..4+len])` |
+| **MCU -> Wi-Fi (RX)** | `0xAA` | `0x10` | `cmd` | `len_hi`, `len_lo` (BE16, `<= 20`) | `payload[0..len-1]` | `sum8(bytes[0..4+len])` |
+
+- **Checksum:** 8-bit additive sum `sum(frame[:-1]) & 0xFF` (**not** XOR).
+- **TX pacing:** Minimum **150 ms** spacing between frames; queue capacity 10 frames.
+- **RX timeout:** Reset partial frame state machine if idle > **10 s**.
+
+### Command Table
+
+| Cmd | Name | TX Len | RX Len | Payload & Notes |
+| --- | --- | --- | --- | --- |
+| `0xF0` | Heartbeat | `1` | `1` | TX every 1 s (`0x00` first boot handshake, then rolling `1..255`). MCU replies `0x00` on first boot, `0x01` thereafter. |
+| `0xF1` | Status Poll | `0` | `14` | TX every 5 s. MCU returns the 14-byte status payload (same layout as `F2`). |
+| `0xF2` | Status Push / ACK | `0` | `14` | Unsolicited 14-byte MCU state push; Wi-Fi replies with 0-byte `0xF2` ACK. |
+| `0xF3` | Wi-Fi LED | `1` | `0` | `0x00`=off, `0x01`=fast blink (AP/pairing), `0x02`=slow blink (connecting), `0x03`=solid ON (connected). |
+| `0xF7` | MCU Version | `1` | `4` | TX `0x01` (SW ver) or `0x02` (HW ver). RX `[subcmd, major, minor, patch]` -> `"%d.%02d.%02d"` (`"%02d.%02d.%02d"` if `major > 9`). |
+| `0x01` | Power | `1` | `1` | `0x00`=OFF, `0x01`=ON. **Never echo `01 00` when already OFF** (restarts fan cooldown). |
+| `0x02` | Mode | `1` | `1` | `1`=Low, `2`=Medium, `3`=High, `4`=Fan Only, `5`=Auto. |
+| `0x03` | Oscillation | `1` | `1` | `0x00`=off, `0x01`=on. |
+| `0x04` | Shutdown Timer | `2` | `2` | BE16 minutes `0..1440` (`0x0000`=off). |
+| `0x05` | Child Lock | `1` | `1` | `0x00`=off, `0x01`=on. |
+| `0x07` | Display Sleep | `1` | `1` | `0x00`=awake, `0x01`=sleep. |
+| `0x09` | Auto Output Gear | `1` | `1` | `0`=idle/fan, `1`=Low, `2`=Medium, `3`=High (used in Mode `5` Auto). |
+| `0x15` | Target Temp | `2` | `0` | BE16 centi-°F (`°F × 100`, `4100..8600` = 41–86°F / 5–30°C). Ignore `0` on MCU boot. |
+| `0x16` | NTC Temp Poll | `0` | `2` | TX every 5 s. RX BE16 centi-°F; valid range `1400..11300` (ignore `0xFFFF`). `°C = (raw / 100 - 32) / 1.8`. |
+
+### 14-Byte Status Payload (`F1` Response / `F2` Push)
+
+| Byte(s) | Field | Encoding / Bitmask |
+| --- | --- | --- |
+| `F2[0]` | Appliance Running | `0x00`=Off, `0x01`=Running |
+| `F2[1]` | Operating Mode | `1`=Low, `2`=Medium, `3`=High, `4`=Fan Only, `5`=Auto |
+| `F2[2]` | Auto Output Gear | `0`=Idle, `1`=Low, `2`=Medium, `3`=High |
+| `F2[3]` | Function Flags | `0x80` Child Lock \| `0x40` Oscillation \| `0x20` Display Sleep \| `0x10` Display Temporarily Awake |
+| `F2[4]` | Physical Light Button | Non-zero on top-panel light button press (rising edge triggers `light_button` event) |
+| `F2[5..6]` | Shutdown Timer Remaining | BE16 `& 0x7FFF` (`0..1440` minutes) |
+| `F2[7..10]` | Reserved | Unused on stock H7131 MCU |
+| `F2[11..12]` | 24h Cutoff Remaining | BE16 minutes remaining until mandatory 24-hour hardware auto-shutdown |
+| `F2[13]` | Warnings & Panel Flag | See bit table below |
+
+### `F2[13]` Warning & Event Bitmask
+
+| Bit | Mask | Meaning | Inhibits Heating (`0x1D`)? |
+| --- | --- | --- | --- |
+| 0 | `0x01` | **Overheat** (`overheat`) | **Yes** |
+| 1 | `0x02` | **24h Auto-Shutdown Triggered** (`auto_shutdown_24h`) | **No** (explicit user restart allowed, matching stock) |
+| 2 | `0x04` | **Tip-Over** (`tip_over`) | **Yes** |
+| 3 | `0x08` | **NTC Temperature Sensor Fault** (`sensor_fault`) | **Yes** |
+| 4 | `0x10` | **Safety Guard Flag** (`safety_guard_flag`) | **Yes** |
+| 7 | `0x80` | **Front-Panel Key Interaction** (`panel_interaction` event) | **No** (not a fault) |
+
+- Derived safety interlock: `control_inhibited = (F2[13] & 0x1D) != 0`. While `control_inhibited` is active, `librevee_h7131` refuses power-ON, manual heat modes, and non-zero Auto heat stages (and forces Auto output to `0`).

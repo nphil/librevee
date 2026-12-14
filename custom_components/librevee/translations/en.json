@@ -1,0 +1,33 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Librevee",
+        "description": "Starts the local MQTT hub and HTTP OTA endpoint for patched Govee heaters, and registers the Librevee Lovelace heater card. Disable the MQTT hub for card-only / ESPHome mode.",
+        "data": {
+          "enable_mqtt_hub": "Enable local MQTT hub",
+          "mqtt_host": "MQTT bind address",
+          "mqtt_port": "MQTT port",
+          "enable_ota_endpoint": "Enable HTTP /ota endpoint"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Librevee is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Librevee options",
+        "description": "Adjust the local MQTT broker settings, HTTP OTA endpoint, or switch to card-only / ESPHome mode.",
+        "data": {
+          "enable_mqtt_hub": "Enable local MQTT hub",
+          "mqtt_host": "MQTT bind address",
+          "mqtt_port": "MQTT port",
+          "enable_ota_endpoint": "Enable HTTP /ota endpoint"
+        }
+      }
+    }
+  }
+}

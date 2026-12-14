@@ -1,0 +1,41 @@
+{
+  "entity": {
+    "climate": {
+      "climate": {
+        "default": "mdi:radiator"
+      }
+    },
+    "light": {
+      "night_light": {
+        "default": "mdi:lightbulb-night-outline"
+      }
+    },
+    "switch": {
+      "power": {
+        "default": "mdi:power"
+      },
+      "oscillation": {
+        "default": "mdi:oscillate"
+      },
+      "child_lock": {
+        "default": "mdi:lock-outline"
+      },
+      "auto_stop": {
+        "default": "mdi:thermostat-auto"
+      }
+    },
+    "sensor": {
+      "mode": {
+        "default": "mdi:heat-wave"
+      },
+      "firmware_version": {
+        "default": "mdi:chip"
+      }
+    },
+    "binary_sensor": {
+      "connected": {
+        "default": "mdi:lan-connect"
+      }
+    }
+  }
+}

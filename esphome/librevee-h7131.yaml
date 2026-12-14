@@ -1,0 +1,231 @@
+substitutions:
+  name: librevee-h7131
+  friendly_name: "Space Heater"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # Match Govee H7131's exact RTL8720CF dual-slot OTA partition layout
+  # (OTA1 = 0x00C000, OTA2 = 0x0EC000, 896 KiB = 0xE0000 each)
+  platformio_options:
+    board_flash.ota1: "0x00C000+0xE0000"
+    board_flash.ota2: "0x0EC000+0xE0000"
+
+rtl87xx:
+  board: generic-rtl8720cf-2mb-896k
+
+# Pull the Librevee H7131 component directly from GitHub so ESPHome Device Builder
+# keeps both ESPHome and Librevee up to date over Wi-Fi.
+external_components:
+  - source:
+      type: git
+      url: https://github.com/nphil/librevee
+      ref: main
+    components: [librevee_h7131]
+    refresh: 1d
+
+# Disable serial logging so log output never collides with the MCU UART on PA14/PA13.
+logger:
+  baud_rate: 0
+  level: INFO
+
+api:
+
+ota:
+  - platform: esphome
+
+safe_mode:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback Hotspot"
+
+captive_portal:
+
+# Optional local web UI (uncomment if you want a standalone browser page on the heater)
+# web_server:
+#   port: 80
+
+# Hardware UART link to the H7131 control MCU (9600 8N1 on PA14 TX / PA13 RX)
+uart:
+  id: mcu_uart
+  tx_pin: PA14
+  rx_pin: PA13
+  baud_rate: 9600
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+
+# Librevee H7131 MCU protocol hub
+librevee_h7131:
+  id: h7131_hub
+  uart_id: mcu_uart
+  status_interval: 5s
+  heartbeat_interval: 1s
+  wifi_led: true
+  auto_response_profile: balanced
+  auto_hysteresis: 0.5
+  auto_stage_hold: 30s
+
+# Optional: feed an external Home Assistant room temperature sensor into Auto mode.
+# When unavailable/NaN, the climate entity automatically falls back to the onboard NTC thermistor.
+# sensor:
+#   - platform: homeassistant
+#     id: external_room_temp
+#     entity_id: sensor.your_room_temperature
+
+climate:
+  - platform: librevee_h7131
+    librevee_h7131_id: h7131_hub
+    id: heater_climate
+    name: None
+    # external_temperature_sensor: external_room_temp
+
+switch:
+  - platform: librevee_h7131
+    librevee_h7131_id: h7131_hub
+    child_lock:
+      id: child_lock_switch
+      name: "Child Lock"
+    display_sleep:
+      id: display_sleep_switch
+      name: "Display Sleep"
+    oscillation:
+      id: oscillation_switch
+      name: "Oscillation"
+
+number:
+  - platform: librevee_h7131
+    librevee_h7131_id: h7131_hub
+    shutdown_timer:
+      id: shutdown_timer_number
+      name: "Shutdown Timer"
+
+sensor:
+  - platform: librevee_h7131
+    librevee_h7131_id: h7131_hub
+    temperature:
+      id: onboard_temperature
+      name: "Temperature"
+    cutoff_remaining:
+      id: cutoff_remaining_sensor
+      name: "24h Cutoff Remaining"
+    warnings_raw:
+      id: warnings_raw_sensor
+      name: "Warnings Bitmask"
+
+binary_sensor:
+  - platform: librevee_h7131
+    librevee_h7131_id: h7131_hub
+    mcu_connected:
+      id: mcu_connected_bs
+      name: "MCU Connected"
+    appliance_running:
+      id: appliance_running_bs
+      name: "Appliance Running"
+    display_temporarily_awake:
+      id: display_temp_awake_bs
+      name: "Display Temporarily Awake"
+    overheat:
+      id: overheat_bs
+      name: "Overheat"
+    tip_over:
+      id: tip_over_bs
+      name: "Tip Over"
+    sensor_fault:
+      id: sensor_fault_bs
+      name: "Sensor Fault"
+    auto_shutdown_24h:
+      id: auto_shutdown_24h_bs
+      name: "24h Auto Shutdown"
+    safety_guard_flag:
+      id: safety_guard_bs
+      name: "Safety Guard Flag"
+    control_inhibited:
+      id: control_inhibited_bs
+      name: "Control Inhibited"
+
+  # Derived top-panel display state: lit whenever the heater is running and either
+  # Display Sleep is off or the display was temporarily woken by a panel touch.
+  - platform: template
+    id: display_active_bs
+    name: "Display"
+    icon: mdi:monitor
+    lambda: |-
+      return id(appliance_running_bs).state &&
+             (!id(display_sleep_switch).state || id(display_temp_awake_bs).state);
+
+text_sensor:
+  - platform: librevee_h7131
+    librevee_h7131_id: h7131_hub
+    mcu_firmware_version:
+      id: mcu_fw_version_ts
+      name: "MCU Firmware Version"
+
+event:
+  - platform: librevee_h7131
+    librevee_h7131_id: h7131_hub
+    panel_interaction:
+      id: panel_interaction_event
+      name: "Panel Interaction"
+    light_button:
+      id: light_button_event
+      name: "Light Button"
+      on_event:
+        then:
+          - light.toggle: night_light
+
+# 25 kHz hardware PWM RGB Night Light (PA2 = Red, PA11 = Green, PA3 = Blue)
+output:
+  - platform: libretiny_pwm
+    id: pwm_red
+    pin: PA2
+    frequency: 25000 Hz
+  - platform: libretiny_pwm
+    id: pwm_green
+    pin: PA11
+    frequency: 25000 Hz
+  - platform: libretiny_pwm
+    id: pwm_blue
+    pin: PA3
+    frequency: 25000 Hz
+
+light:
+  - platform: rgb
+    id: night_light
+    name: "Night Light"
+    red: pwm_red
+    green: pwm_green
+    blue: pwm_blue
+    default_transition_length: 300ms
+    restore_mode: RESTORE_DEFAULT_OFF
+    effects:
+      - pulse:
+          name: "Pulse"
+          transition_length: 1.5s
+          update_interval: 1.5s
+          min_brightness: 15%
+          max_brightness: 100%
+      - random:
+          name: "Random"
+          transition_length: 4s
+          update_interval: 5s
+      - lambda:
+          name: "Ember Glow"
+          update_interval: 120ms
+          lambda: |-
+            static float phase = 0.0f;
+            phase += 0.14f;
+            if (phase > 6.283185f) phase -= 6.283185f;
+            float flicker = 0.72f + 0.18f * sinf(phase) + 0.10f * sinf(phase * 2.7f);
+            if (flicker < 0.35f) flicker = 0.35f;
+            if (flicker > 1.0f) flicker = 1.0f;
+            auto call = id(night_light).turn_on();
+            call.set_transition_length(120);
+            call.set_rgb(1.0f, 0.28f * flicker, 0.02f);
+            call.set_brightness(flicker);
+            call.set_publish(false);
+            call.set_save(false);
+            call.perform();

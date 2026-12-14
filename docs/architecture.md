@@ -1,0 +1,114 @@
+# Librevee Architecture
+
+Librevee is designed as an extensible **multi-device local Govee platform** for Home Assistant. The **Govee H7131 Smart Space Heater** is the first supported appliance, and every layer of the repository is structured so additional Govee Wi-Fi devices (floor lamps, ambient lights, fans, air purifiers, and other heaters) plug in without rewriting shared infrastructure.
+
+```
+/data/home/librevee/
+├── custom_components/librevee/        # Shared HA hub: local MQTT (:18883), /ota, device entities, card registration
+│   └── www/librevee-heater-card.js    # Bundled Lucent card (auto-discovers MQTT or ESPHome entities)
+├── components/librevee_<model>/       # Per-model ESPHome 2026.11+ external components (first: librevee_h7131)
+├── esphome/librevee-<model>.yaml      # Ready-to-use ESPHome Device Builder YAML per model
+├── tools/                             # Reproducible firmware patchers, AmebaZ2 OTA packager, temporary flasher
+└── firmware/                          # Reference stock rollback and patched-stock OTA binaries
+```
+
+---
+
+## Two Local Firmware Paths
+
+Every H7131 can run on one of two completely cloud-free firmware stacks, and you can transition wirelessly from **Option A** to **Option B** with zero disassembly.
+
+### Option A: Patched-Stock Local MQTT (`1.00.30`)
+
+```
+H7131 (RTL8720CF, SW 1.00.30)
+   ├── Plain TCP MQTT 3.1.1 ──► govee-local.nateshome.net:18883 ──► HA Librevee Hub
+   └── HTTP POST /ota       ──► http://govee-local.nateshome.net/ota ──► HA Librevee OTA View
+                                                                          │
+                                                                          ▼
+                                                              Home Assistant Entities
+                                                              (climate, switch, light,
+                                                               sensor, binary_sensor)
+                                                                          │
+                                                                          ▼
+                                                              custom:librevee-heater-card
+```
+
+1. **Minimal binary patch (`tools/patch_h7131.py`):** Applies 7 surgical patches to stock `1.00.29` (bumps `ImageHeader.serial` to `10030`, disables TLS on Tencent qcloud MQTT, redirects MQTT host/port to `govee-local.nateshome.net:18883`, and redirects OTA checks to `http://govee-local.nateshome.net/ota`), then re-signs all 4 AmebaZ2 HMAC-SHA256 digests and Govee's trailing `sum32`.
+2. **In-process HA MQTT broker (`custom_components/librevee/hub.py`):** Runs inside Home Assistant on TCP `:18883` with zero external broker dependencies. It transparently handles Tencent qcloud's 12-byte `CONNECT` remaining-length under-count quirk, extracts each heater's topic hash (`GD/<hash>` command topic, `GA/<hash>` telemetry topic), and translates `0x33`/`0x3A`/`0xAA` 20-byte `ptReal` frames into native Home Assistant entities.
+3. **In-process HA `/ota` endpoint (`LibreveeOtaView` & `LibreveeOtaFileView`):** Answers `POST /ota` with `needUpdate: false` during normal operation so the heater never reaches Govee cloud servers. When you stage a local firmware (such as an ESPHome `.ota.bin` or a stock rollback image), `/ota` and `/ota/firmware/{filename}` serve it cleanly with HTTP `Range` support.
+
+### Option B: Full Open-Source ESPHome (`librevee_h7131`)
+
+```
+H7131 (RTL8720CF, ESPHome + LibreTiny)
+   ├── UART0 (PA14 TX / PA13 RX, 9600 8N1) ◄──► H7131 Control MCU (55 10 / AA 10 protocol)
+   ├── Hardware PWM 25 kHz (PA2/PA11/PA3)  ───► Built-in RGB Night Light
+   └── Native Encrypted ESPHome API        ◄──► Home Assistant ESPHome Integration
+                                                       │
+                                                       ▼
+                                           Home Assistant Entities
+                                           (climate, switches, shutdown_timer,
+                                            sensors, fault flags, events, light)
+                                                       │
+                                                       ▼
+                                           custom:librevee-heater-card
+```
+
+1. **Direct MCU control:** `components/librevee_h7131` speaks the native `55 10`/`AA 10` serial protocol directly to the heater's safety/power MCU, unlocking hardware capabilities hidden by Govee's cloud layer:
+   - Bidirectional shutdown timer (`0..1440` min) and 24-hour auto-shutdown cutoff remaining.
+   - Display sleep switch, temporary-awake detection, and derived `Display` active sensor.
+   - Granular safety fault flags (`overheat`, `tip_over`, `sensor_fault`, `auto_shutdown_24h`, `safety_guard_flag`) plus derived `control_inhibited` interlock (`0x1D`).
+   - Physical top-panel `light_button` and `panel_interaction` events (wired locally in YAML so pressing the top light button toggles the RGB night light with zero network latency).
+   - Staged Auto heat output (`0x09`) driven by an optional external Home Assistant room temperature sensor (with automatic fallback to the onboard NTC thermistor).
+2. **Wireless transition via AmebaZ2 dual-slot OTA:** Because the RTL8720CF keeps two equal 896 KiB slots (`OTA1` at `0x00C000`, `OTA2` at `0x0EC000`), `tools/prepare_esphome_ota.py` stamps `ImageHeader.serial = 10040` (`> 10030`), re-signs the AmebaZ2 HMAC-SHA256 chain, and appends Govee's trailing `sum32`. The existing firmware downloads ESPHome into the inactive slot, verifies all checksums, and reboots directly into ESPHome.
+3. **Zero-maintenance future updates:** Once ESPHome is running, `esphome/librevee-h7131.yaml` uses `external_components` (`https://github.com/nphil/librevee@main`) and native `ota: platform: esphome`. All future framework and component updates happen wirelessly inside **ESPHome Device Builder**.
+
+---
+
+## Dual-Backend Card Auto-Discovery
+
+The Librevee integration registers `/librevee/librevee-heater-card.js` automatically in Home Assistant's Lovelace storage resources (version-busted with `?v=<manifest version>`).
+
+`custom:librevee-heater-card` only needs a single `entity: climate.<heater>` entry. At render time it inspects the Home Assistant entity registry / sibling entity IDs sharing the same device and automatically binds every available feature:
+
+| Role | Option A (Patched Stock MQTT) | Option B (ESPHome `librevee_h7131`) |
+| --- | --- | --- |
+| Primary thermostat | `climate.<heater>` | `climate.<heater>` |
+| Temperature | `sensor.<heater>_temperature` | `sensor.<heater>_temperature` |
+| Oscillation | `switch.<heater>_oscillation` | `switch.<heater>_oscillation` |
+| Child Lock | `switch.<heater>_child_lock` | `switch.<heater>_child_lock` |
+| Auto Stop | `switch.<heater>_auto_stop` | *(handled natively by Auto controller)* |
+| Display Sleep | *(not exposed on stock MQTT)* | `switch.<heater>_display_sleep` |
+| Display Active | *(inferred)* | `binary_sensor.<heater>_display` |
+| RGB Night Light | `light.<heater>_night_light` | `light.<heater>_night_light` |
+| Shutdown Timer | *(not exposed on stock MQTT)* | `number.<heater>_shutdown_timer` |
+| 24h Cutoff Remaining | *(not exposed on stock MQTT)* | `sensor.<heater>_24h_cutoff_remaining` |
+| Safety Faults & Interlock | *(not exposed on stock MQTT)* | `overheat`, `tip_over`, `sensor_fault`, `24h_auto_shutdown`, `control_inhibited` |
+| Connectivity | `binary_sensor.<heater>_connected` | `binary_sensor.<heater>_mcu_connected` |
+| Firmware Version | `sensor.<heater>_firmware_version` | `text_sensor.<heater>_mcu_firmware_version` |
+
+Migrating a heater from Option A to Option B requires **no dashboard rewrite** — point the card at the new ESPHome climate entity (or reuse the same entity ID) and the extra ESPHome controls appear automatically.
+
+---
+
+## Multi-Device Extension Pattern
+
+To add a new Govee appliance (for example, a floor lamp `H6076` or fan `H7102`):
+
+1. **ESPHome component:** Add `components/librevee_<model>/` and `esphome/librevee-<model>.yaml` following `components/librevee_h7131/`.
+2. **Firmware tooling:** Add any model-specific patch script under `tools/` reusing the shared AmebaZ2 HMAC/checksum helpers in `tools/prepare_esphome_ota.py` (or the chip family's equivalent).
+3. **Home Assistant integration:** Add the SKU's `0x33`/`0x3A`/`0xAA` frame definitions to `custom_components/librevee/protocol.py` and dispatch by `device.sku` in `custom_components/librevee/` platforms — the shared local MQTT broker (`:18883`) and `/ota` server already support multiple simultaneous devices.
+4. **Lucent card:** Drop additional cards alongside `librevee-heater-card.js` in `custom_components/librevee/www/` and register them in `custom_components/librevee/__init__.py`.
+
+---
+
+## Post-Flash Cleanup Checklist
+
+Temporary flashing uses a local DNS override (`app.govee.com` / `device.govee.com`) and `tools/ota_and_mqtt_server.py`. Always verify every item below once your heater is online in Home Assistant:
+
+- [ ] `tools/ota_and_mqtt_server.py` is stopped and not left running in the background.
+- [ ] Temporary DNS overrides for `app.govee.com` and `device.govee.com` are deleted from your router.
+- [ ] `app.govee.com` resolves normally to public internet again.
+- [ ] For **Option A**, only the permanent internal DNS record (`govee-local.nateshome.net` -> Home Assistant IP) remains.
+- [ ] For **Option B**, even `govee-local.nateshome.net` is no longer needed once no patched-stock devices remain on your LAN.
