@@ -16,15 +16,10 @@ This guide walks through compiling [`esphome/librevee-h7131.yaml`](../esphome/li
    ```
    Make sure `wifi_ssid` and `wifi_password` exist in your ESPHome `secrets.yaml`.
 4. *(Optional)* To drive Auto mode from a dedicated room temperature sensor in Home Assistant (instead of the heater's onboard thermistor right next to the heating element), uncomment the `homeassistant` sensor and `external_temperature_sensor:` line in the YAML. If that room sensor ever goes unavailable, `librevee_h7131` automatically falls back to the onboard thermistor.
-5. Click **Install -> Manual download** (select **Legacy format** / raw `.ota1.bin` or `.ota.bin`).
-   - If building from CLI instead:
-     ```bash
-     esphome compile esphome/librevee-h7131.yaml
-     # Binary is at:
-     # .esphome/build/librevee-h7131/.pioenvs/librevee-h7131/firmware.ota1.bin
-     ```
+5. Click **Install -> Manual download** and download **Application Image** (`image_firmware_is.0x00C000.bin`).
+   - On LibreTiny `1.14.0` + ESPHome `2026.11.3`, `image_firmware_is.0x00C000.bin` is **already** a complete AmebaZ2 OTA image signed with the public default HMAC-SHA256 key, trailing `sum32` checksum, and a LibreTiny timestamp serial (`> 10030`). Run `tools/prepare_esphome_ota.py` on it to verify all hashes/size/checksum (and extract `md5[8:24]`).
 
-> **Flash map note:** `esphome/librevee-h7131.yaml` already overrides `board_flash.ota1: "0x00C000+0xE0000"` and `board_flash.ota2: "0x0EC000+0xE0000"` under `platformio_options` to match Govee H7131's exact RTL8720CF dual-slot partition table (896 KiB = 917,504 bytes per slot).
+> **Flash map & UART0 pin-mux note (hardware-verified):** `esphome/librevee-h7131.yaml` overrides `board_flash.ota1: "0x00C000+0xE0000"`, `board_flash.ota2: "0x0EC000+0xE0000"`, and sets `build_flags: ["-DPIN_SERIAL0_TX=14u", "-DPIN_SERIAL0_RX=13u"]`. On `generic-rtl8720cf-2mb-896k`, UART0 has two alternate pin pairs (`PA11/PA12` and `PA14/PA13`), so LibreTiny leaves `PIN_SERIAL0_TX`/`PIN_SERIAL0_RX` unbound unless explicitly set; without those flags, ESPHome's UART component fails with `SoftwareSerial is not implemented for this chip`.
 
 ---
 
@@ -73,11 +68,13 @@ python3 tools/prepare_esphome_ota.py firmware/H7131_SW1.00.30_LOCAL.bin
 Your heater already polls `http://govee-local.nateshome.net/ota` at boot — no `app.govee.com` override is needed!
 
 1. Temporarily point `govee-local.nateshome.net` to the LAN IP of the machine running the flasher (e.g. `192.168.1.75`) — or stage the image directly via Librevee's `/ota` endpoint.
-2. Start `tools/ota_and_mqtt_server.py` (update its `cur_soft` check or run with `--fw firmware/librevee-h7131-esphome.ota.bin` offering `1.00.40` to `1.00.30`):
+2. Start `tools/ota_and_mqtt_server.py` offering `1.00.40` specifically to `1.00.30`:
    ```bash
    python3 tools/ota_and_mqtt_server.py \
      --bind-ip 192.168.1.75 \
-     --fw firmware/librevee-h7131-esphome.ota.bin
+     --fw firmware/librevee-h7131-esphome.ota.bin \
+     --require-soft 1.00.30 \
+     --version-soft 1.00.40
    ```
 3. Power-cycle the heater (unplug 5 seconds, plug back in).
 4. Wait ~15–20 seconds for `OTA DOWNLOAD COMPLETE` and reboot. The top-panel Wi-Fi LED turns solid ON as ESPHome connects to Wi-Fi.

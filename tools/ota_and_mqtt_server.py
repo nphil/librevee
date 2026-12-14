@@ -30,7 +30,13 @@ def ts() -> str:
 
 
 class SharedState:
-    def __init__(self, fw_path: Path, bind_ip: str, version_soft: str = "1.00.30") -> None:
+    def __init__(
+        self,
+        fw_path: Path,
+        bind_ip: str,
+        version_soft: str = "1.00.30",
+        require_soft: str = "1.00.29",
+    ) -> None:
         self.fw_path = fw_path
         self.fw_bytes = fw_path.read_bytes()
         self.fw_size = len(self.fw_bytes)
@@ -39,6 +45,7 @@ class SharedState:
         self.fw_name = fw_path.name
         self.bind_ip = bind_ip
         self.version_soft = version_soft
+        self.require_soft = require_soft
         self.serve_ota = True
 
         self.lock = threading.Lock()
@@ -116,7 +123,7 @@ def make_ota_handler(state: SharedState):
                     state.serve_ota
                     and allowed_peer
                     and sku == "H7131"
-                    and cur_soft == "1.00.29"
+                    and cur_soft == state.require_soft
                 ):
                     resp = {
                         "checkVersion": {
@@ -622,10 +629,17 @@ def main() -> None:
     ap.add_argument("--mqtt-port", type=int, default=18883)
     ap.add_argument("--control-port", type=int, default=18884)
     ap.add_argument("--fw", required=True, type=Path)
+    ap.add_argument("--version-soft", default="1.00.30")
+    ap.add_argument("--require-soft", default="1.00.29")
     ap.add_argument("--cert-dir", default="/tmp/librevee-temp-cert", type=Path)
     args = ap.parse_args()
 
-    state = SharedState(args.fw, args.bind_ip)
+    state = SharedState(
+        args.fw,
+        args.bind_ip,
+        version_soft=args.version_soft,
+        require_soft=args.require_soft,
+    )
     state.log(
         f"Loaded firmware {state.fw_path} size={state.fw_size} "
         f"md5_full={state.fw_md5_full} md5_16={state.fw_md5_16}"

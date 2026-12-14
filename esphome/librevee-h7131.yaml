@@ -6,10 +6,14 @@ esphome:
   name: ${name}
   friendly_name: ${friendly_name}
   # Match Govee H7131's exact RTL8720CF dual-slot OTA partition layout
-  # (OTA1 = 0x00C000, OTA2 = 0x0EC000, 896 KiB = 0xE0000 each)
+  # (OTA1 = 0x00C000, OTA2 = 0x0EC000, 896 KiB = 0xE0000 each) and route
+  # hardware UART0 to PA14 (TX) / PA13 (RX) (the H7131 MCU UART mux pins).
   platformio_options:
     board_flash.ota1: "0x00C000+0xE0000"
     board_flash.ota2: "0x0EC000+0xE0000"
+    build_flags:
+      - -DPIN_SERIAL0_TX=14u
+      - -DPIN_SERIAL0_RX=13u
 
 rtl87xx:
   board: generic-rtl8720cf-2mb-896k
@@ -40,7 +44,7 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   ap:
-    ssid: "${friendly_name} Fallback Hotspot"
+    ssid: "${name} Fallback"
 
 captive_portal:
 
