@@ -149,10 +149,13 @@ The control MCU keeps its own hardware protections (thermal cutoff, tip-over swi
 | Auto: external room sensor with Home Assistant disconnected, or silent during 30 min of continuous heating | The room sensor is ignored until it reports a new value; the onboard sensor regulates meanwhile. |
 | Requested mode not shown by a status frame that arrived after the mode frame | The mode frame is re-sent up to 3 times within a few seconds; a repeat is dropped as soon as a key is pressed at the panel or the status goes stale. Fan-only can always be selected on a running heater, also during a fault. |
 | Reboot or firmware update (OTA, restart, safe mode) | Before a firmware transfer starts (`ota.on_begin` in the YAML) and again before the reboot, a power OFF that is not confirmed yet is delivered; otherwise an Auto heat gear is set to `0` and re-established afterwards. After an unexpected reset, a leftover Auto gear is cut until the controller is back in charge. |
+| Power-on, in any mode | `09 00` goes out before `01 01`, because the MCU keeps its last Auto heat gear while off and wakes up in the mode it was last used in. No Auto heat gear is given while another mode is requested but not confirmed. |
 
 `status_interval` is limited to `1s–30s` and `tx_spacing` to `150ms–300ms`, because fault detection, temperature freshness and the delivery of safety frames depend on them.
 
-These rules are exercised by a host simulation of the real component source against a fake MCU (`tests/firmware/`, run by `pytest tests/test_firmware_sim.py`).
+These rules are exercised by a host simulation of the real component source against a fake MCU (`tests/firmware/`, run by `pytest tests/test_firmware_sim.py`). The fake MCU behaves the way the real one was traced on 2026-12-14 ([`protocol.md`](protocol.md#observed-on-the-real-heater-mcu-10002-2026-12-14)); on that heater, power on/off, quick on-then-off, Low/High, fan-only, Auto start/stop/resume and OFF during Auto were also run by hand.
+
+**Tracing the heater link:** set `logger: level: VERBOSE` and every UART frame is logged with its payload (`UART TX cmd=0x01 len=1 [01]`). Go back to `INFO` afterwards.
 
 ### All Entities Exposed by `librevee-h7131.yaml`
 

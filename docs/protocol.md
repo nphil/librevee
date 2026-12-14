@@ -163,8 +163,8 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 | Cmd | Name | TX Len | RX Len | Payload & Notes |
 | --- | --- | --- | --- | --- |
 | `0xF0` | Heartbeat | `1` | `1` | TX every 1 s (`0x00` first boot handshake, then rolling `1..255`). MCU replies `0x00` on first boot, `0x01` thereafter. |
-| `0xF1` | Status Poll | `0` | `14` | TX every 5 s. MCU returns the 14-byte status payload (same layout as `F2`). |
-| `0xF2` | Status Push / ACK | `0` | `14` | Unsolicited 14-byte MCU state push; Wi-Fi replies with 0-byte `0xF2` ACK. |
+| `0xF1` | Status Poll | `0` | `14` | TX every 5 s. The MCU answers with an **`F2`** frame carrying the 14-byte status payload (it never answers with `F1`). |
+| `0xF2` | Status Push | — | `14` | 14-byte MCU state, sent in answer to `F1` and unsolicited on changes. **Never send `F2` to the MCU:** a zero-length `F2` is not an acknowledgement, it switches the heater off. The MCU does not repeat a push that is not answered. |
 | `0xF3` | Wi-Fi LED | `1` | `0` | `0x00`=off, `0x01`=fast blink (AP/pairing), `0x02`=slow blink (connecting), `0x03`=solid ON (connected). |
 | `0xF7` | MCU Version | `1` | `4` | TX `0x01` (SW ver) or `0x02` (HW ver). RX `[subcmd, major, minor, patch]` -> `"%d.%02d.%02d"` (`"%02d.%02d.%02d"` if `major > 9`). |
 | `0x01` | Power | `1` | `1` | `0x00`=OFF, `0x01`=ON. **Never echo `01 00` when already OFF** (restarts fan cooldown). |
@@ -174,7 +174,7 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 | `0x05` | Child Lock | `1` | `1` | `0x00`=off, `0x01`=on. |
 | `0x07` | Display Sleep | `1` | `1` | `0x00`=awake, `0x01`=sleep. |
 | `0x09` | Auto Output Gear | `1` | `1` | `0`=idle/fan, `1`=Low, `2`=Medium, `3`=High (used in Mode `5` Auto). |
-| `0x15` | Target Temp | `2` | `0` | BE16 centi-°F (`°F × 100`, `4100..8600` = 41–86°F / 5–30°C). Ignore `0` on MCU boot. |
+| `0x15` | Target Temp | `2` | `0` | BE16 centi-°F (`°F × 100`, `4100..8600` = 41–86°F / 5–30°C). Ignore `0` on MCU boot. The MCU sends no echo and the value does not appear in the status payload. |
 | `0x16` | NTC Temp Poll | `0` | `2` | TX every 5 s. RX BE16 centi-°F; valid range `1400..11300` (ignore `0xFFFF`). `°C = (raw / 100 - 32) / 1.8`. |
 
 ### 14-Byte Status Payload (`F1` Response / `F2` Push)
@@ -187,7 +187,8 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 | `F2[3]` | Function Flags | `0x80` Child Lock \| `0x40` Oscillation \| `0x20` Display Sleep \| `0x10` Display Temporarily Awake |
 | `F2[4]` | Physical Light Button | Non-zero on top-panel light button press (rising edge triggers `light_button` event) |
 | `F2[5..6]` | Shutdown Timer Remaining | BE16 `& 0x7FFF` (`0..1440` minutes) |
-| `F2[7..10]` | Reserved | Unused on stock H7131 MCU |
+| `F2[7..8]` | Reserved | Always `00 00` on MCU `1.00.02` |
+| `F2[9..10]` | Onboard Temperature | BE16 centi-°F, the same reading `0x16` returns (observed; `librevee_h7131` uses the `0x16` poll) |
 | `F2[11..12]` | 24h Cutoff Remaining | BE16 minutes remaining until mandatory 24-hour hardware auto-shutdown |
 | `F2[13]` | Warnings & Panel Flag | See bit table below |
 
@@ -204,3 +205,13 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 
 - Derived safety interlock: `control_inhibited = (F2[13] & 0x1D) != 0`. While `control_inhibited` is active, `librevee_h7131` refuses power-ON, manual heat modes, and non-zero Auto heat stages (and forces Auto output to `0`), both when a command is requested and again when a queued frame is about to be sent. The same applies while no fresh status frame is available.
 - Overheat (`0x01`) or tip-over (`0x04`) while the appliance is running additionally triggers a power OFF; the heater stays off until it is turned on again. The full list of fail-safe rules is in [`esphome.md`](esphome.md#safety-behavior).
+
+### Observed on the Real Heater (MCU `1.00.02`, 2026-12-14)
+
+Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame with its payload at that level). The host simulation in `tests/firmware/` models each of these.
+
+- **A zero-length `F2` from the Wi-Fi module switches the heater off.** Earlier `librevee_h7131` versions sent one after every status frame, so the heater went off 0.3–4 s after every power-on.
+- An `F1` poll is answered with `F2`, 0.1–1.1 s later. Unsolicited `F2` pushes arrive on changes (for example each minute of the 24 h countdown).
+- Power: `01 01` / `01 00` are echoed within about 0.3 s, and the next status shows the new state. While the heater is off, a status poll is enough to confirm it; no `01 00` is needed.
+- The Auto heat gear (`09`) is accepted and echoed while the heater is off, and **stays latched in the MCU across power off** (`F2[2]` keeps its value). The MCU wakes up in the mode it was last used in. `librevee_h7131` therefore sends `09 00` before every `01 01`, and gives no Auto heat while another mode is requested but not confirmed.
+- A mode frame that arrives while the MCU is still handling a power-on (about 0.2 s) can be ignored: the echo then reports the old mode. The mode retry repairs this within a second.

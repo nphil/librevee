@@ -20,6 +20,19 @@ namespace librevee_h7131 {
 
 static const char *const TAG = "librevee_h7131";
 
+// Payload as hex for the VERBOSE frame trace ("01 05 00 ..."), into a caller buffer.
+[[maybe_unused]] static const char *hex_(const uint8_t *data, size_t len, char *out, size_t out_size) {
+  static const char DIGITS[] = "0123456789ABCDEF";
+  size_t pos = 0;
+  for (size_t i = 0; i < len && pos + 3 < out_size; i++) {
+    out[pos++] = DIGITS[data[i] >> 4];
+    out[pos++] = DIGITS[data[i] & 0x0F];
+    out[pos++] = ' ';
+  }
+  out[pos > 0 ? pos - 1 : 0] = '\0';
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Utility helpers
 // ---------------------------------------------------------------------------
@@ -344,7 +357,8 @@ void LibreveeH7131::write_frame_(uint8_t cmd, const uint8_t *payload, uint8_t le
   wire[body_len] = calc_checksum(wire, body_len);
 
   this->write_array(wire, body_len + 1);
-  ESP_LOGV(TAG, "UART TX cmd=0x%02X len=%u chk=0x%02X", cmd, len, wire[body_len]);
+  [[maybe_unused]] char hex[MAX_PAYLOAD_LEN * 3 + 1];
+  ESP_LOGV(TAG, "UART TX cmd=0x%02X len=%u [%s]", cmd, len, hex_(payload, len, hex, sizeof(hex)));
 }
 
 void LibreveeH7131::drop_queued_(uint8_t cmd) {
@@ -617,7 +631,9 @@ void LibreveeH7131::dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_
     this->last_wifi_led_state_ = 0xFF;
   }
 
-  ESP_LOGV(TAG, "UART RX cmd=0x%02X len=%u", cmd, len);
+  [[maybe_unused]] char hex[MAX_PAYLOAD_LEN * 3 + 1];
+  ESP_LOGV(TAG, "UART RX cmd=0x%02X len=%u [%s]", cmd, len,
+           hex_(payload, std::min<size_t>(len, MAX_PAYLOAD_LEN), hex, sizeof(hex)));
 
   switch (cmd) {
     case CMD_HEARTBEAT:
@@ -641,8 +657,8 @@ void LibreveeH7131::dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_
       if (len == 14) {
         this->parse_status_14_(payload, now);
       }
-      // Acknowledge unsolicited F2 push with 0-byte F2 frame
-      this->enqueue_frame_(CMD_STATUS_PUSH, nullptr, 0, true);
+      // No reply. A zero-length F2 is NOT an acknowledgement: the MCU switches the heater
+      // off when it receives one (found on hardware, MCU 1.00.02).
       break;
 
     case CMD_TEMP_POLL:
@@ -964,6 +980,11 @@ bool LibreveeH7131::auto_heat_permitted_() const {
       this->control_inhibited_ || this->off_pending_) {
     return false;
   }
+  // Another mode was asked for and is not confirmed yet: the MCU is only passing through
+  // Auto (it wakes up in the mode it was last used in), so it must not be given heat.
+  if (this->mode_want_ != MCU_MODE_AUTO && (this->mode_tries_ > 0 || this->mode_tx_queued_)) {
+    return false;
+  }
   // The heater's own sensor must be fresh even when an external room sensor regulates,
   // and it caps the heat if that room sensor is wrong.
   if (std::isnan(this->onboard_temp_c_) || std::isnan(this->target_temp_c_) ||
@@ -1097,6 +1118,9 @@ bool LibreveeH7131::set_power(bool on) {
     this->off_pending_ = false;
     this->off_tx_due_ = false;
     if (!this->appliance_running_ || off_was_sent) {
+      // The MCU keeps its last Auto heat gear while it is off and wakes up in the mode it
+      // was last used in: clear the gear first, so it can never start on old heat.
+      this->idle_tx_due_ = true;
       const uint8_t val = 0x01;
       this->enqueue_frame_(CMD_POWER, &val, 1, true);
     }

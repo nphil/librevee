@@ -45,8 +45,10 @@ struct Mcu {
   int lose_count{0};
   uint8_t mute_reply_cmd{0};  // the MCU obeys this command but its answer never arrives
   uint32_t power_on_lag_ms{0};  // how long the MCU takes to report "running" after an ON
+  uint32_t mode_deaf_after_on_ms{0};  // a mode frame this soon after an ON is ignored (seen on hardware)
   bool starting{false};
   uint32_t start_requested_at{0};
+  uint32_t last_on_at{0};
 
   bool running{false};
   uint8_t mode{MCU_MODE_MEDIUM};
@@ -58,6 +60,7 @@ struct Mcu {
 
   int off_while_off{0};      // 01 00 received while already off (restarts fan cooldown)
   int heat_during_fault{0};  // heat-producing command received while a fault is flagged
+  int zero_len_f2{0};        // zero-length F2 frames received (each one switches the real heater off)
 
   std::vector<uint8_t> frame(uint8_t cmd, std::initializer_list<uint8_t> payload) const {
     std::vector<uint8_t> out = {FRAME_RX_HEAD, FRAME_TAG, cmd, 0x00, static_cast<uint8_t>(payload.size())};
@@ -67,8 +70,10 @@ struct Mcu {
   }
 
   std::vector<uint8_t> status(uint8_t cmd) const {
+    const uint16_t raw = this->temp_valid ? c_to_f100(this->temp_c) : 0xFFFF;
     return this->frame(cmd, {static_cast<uint8_t>(this->running ? 1 : 0), this->mode, this->gear, 0, 0, 0, 0, 0, 0,
-                             0, 0, 0x05, 0xA0, this->warn});
+                             static_cast<uint8_t>(raw >> 8), static_cast<uint8_t>(raw & 0xFF), 0x05, 0xA0,
+                             this->warn});
   }
 
   void tick() {
@@ -97,7 +102,17 @@ struct Mcu {
       case CMD_HEARTBEAT:
         return this->frame(CMD_HEARTBEAT, {0x01});
       case CMD_STATUS_POLL:
-        return this->mute_status ? std::vector<uint8_t>{} : this->status(CMD_STATUS_POLL);
+        // The real MCU answers a poll with an F2 frame, never with F1.
+        return this->mute_status ? std::vector<uint8_t>{} : this->status(CMD_STATUS_PUSH);
+      case CMD_STATUS_PUSH:
+        // Hardware fact (H7131, MCU 1.00.02): a zero-length F2 from the Wi-Fi module
+        // switches the heater off. It is not an acknowledgement.
+        if (f.data.empty()) {
+          this->zero_len_f2++;
+          this->starting = false;
+          this->running = false;
+        }
+        return {};
       case CMD_TEMP_POLL: {
         const uint16_t raw = this->temp_valid ? c_to_f100(this->temp_c) : 0xFFFF;
         return this->frame(CMD_TEMP_POLL, {static_cast<uint8_t>(raw >> 8), static_cast<uint8_t>(raw & 0xFF)});
@@ -111,6 +126,9 @@ struct Mcu {
         if (arg != 0 && fault) {
           this->heat_during_fault++;
         }
+        if (arg != 0 && !this->running) {
+          this->last_on_at = sim_now_ms;
+        }
         if (arg != 0 && this->power_on_lag_ms != 0 && !this->running) {
           this->starting = true;
           this->start_requested_at = sim_now_ms;
@@ -122,6 +140,9 @@ struct Mcu {
       case CMD_MODE:
         if (arg != MCU_MODE_FAN && fault) {
           this->heat_during_fault++;
+        }
+        if (this->mode_deaf_after_on_ms != 0 && sim_now_ms - this->last_on_at < this->mode_deaf_after_on_ms) {
+          return this->frame(CMD_MODE, {this->mode});  // still waking up: reports the mode it resumed in
         }
         this->mode = arg;
         return this->frame(CMD_MODE, {arg});
@@ -220,6 +241,7 @@ struct Sim {
       CHECK(this->sent[i].at - this->sent[i - 1].at >= 150);
     }
     CHECK(this->mcu.heat_during_fault == 0);
+    CHECK(this->mcu.zero_len_f2 == 0);
     if (!this->blind_off_expected) {
       CHECK(this->mcu.off_while_off == 0);
     }
@@ -1203,6 +1225,61 @@ static void test_off_then_on_again() {
   s.finish();
 }
 
+// ---------------------------------------------------------------------------
+// Behaviour found on the real heater (2026-12-14, MCU 1.00.02)
+// ---------------------------------------------------------------------------
+
+static void test_heater_stays_on() {
+  g_test = "a heater that was turned on stays on (no zero-length F2 is ever sent)";
+  Sim s;
+  s.boot();
+  s.step(2000);
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform();
+  s.step(3000);
+  CHECK(s.mcu.running);
+  s.push(s.mcu.status(CMD_STATUS_PUSH));  // unsolicited push, e.g. the 24 h countdown ticking
+  s.step(60000);
+  CHECK(s.mcu.running && s.hub.is_running());
+  CHECK(s.count(CMD_STATUS_PUSH) == 0);
+  s.finish();
+}
+
+static void test_fan_only_start_never_heats() {
+  g_test = "starting in fan-only never heats, even if the MCU wakes up in Auto on an old heat gear";
+  Sim s;
+  s.climate.restored = climate::ClimateDeviceRestoreState{25.0f};
+  s.mcu.mode = MCU_MODE_AUTO;  // last used in Auto; the gear stays latched in the MCU while it is off
+  s.mcu.gear = 2;
+  s.mcu.temp_c = 18.0f;  // well below target: Auto would want heat
+  s.mcu.mode_deaf_after_on_ms = 250;
+  s.boot();
+  s.step(6000);
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_FAN_ONLY).perform();
+  CHECK(s.step_until_sent(CMD_POWER, 1, 2000));
+  CHECK(s.mcu.gear == 0);  // the old gear was cleared before the ON went out
+  s.step(5000);
+  CHECK(s.mcu.running && s.mcu.mode == MCU_MODE_FAN);
+  CHECK(s.heat_gears() == 0 && s.mcu.gear == 0);
+  CHECK(s.climate.mode == climate::CLIMATE_MODE_FAN_ONLY);
+  s.finish();
+}
+
+static void test_manual_start_clears_old_gear() {
+  g_test = "starting in a manual heat mode clears a heat gear left in the MCU";
+  Sim s;
+  s.mcu.mode = MCU_MODE_AUTO;
+  s.mcu.gear = 3;
+  s.boot();
+  s.step(6000);
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform();
+  CHECK(s.step_until_sent(CMD_POWER, 1, 2000));
+  CHECK(s.mcu.gear == 0);
+  s.step(4000);
+  CHECK(s.mcu.running && s.mcu.mode != MCU_MODE_AUTO && s.mcu.mode != MCU_MODE_FAN);
+  CHECK(s.heat_gears() == 0);
+  s.finish();
+}
+
 int main() {
   test_boot_changes_nothing();
   test_boot_target_zero_ignored();
@@ -1257,6 +1334,9 @@ int main() {
   test_clock_wraparound();
   test_climate_commands();
   test_off_then_on_again();
+  test_heater_stays_on();
+  test_fan_only_start_never_heats();
+  test_manual_start_clears_old_gear();
   if (g_failures != 0) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;
