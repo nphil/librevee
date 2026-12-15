@@ -46,6 +46,18 @@
  * number.set_value, button.press, librevee.set_segments, librevee.save_look (from_current),
  * librevee.rename_look, librevee.delete_look. Palettes use the optional WebSocket command
  * librevee/palettes/search (see PALETTES below) plus librevee/ai/apply and librevee/ai/save for motion, and `librevee/ai/generate`.
+ *
+ * Preview. Explore tiles, saved looks, palettes (with their motion) and AI / theme results have a Preview
+ * button. It sends `librevee/preview/start` {entity_id, item: {type: scene|look|palette|spec, ...}, seconds: 20};
+ * the integration plays the item on the lamp and puts the lamp back to exactly what it was doing when the time is
+ * up (also with the card closed), so the card only shows a slim bar with a countdown ring, Keep
+ * (`librevee/preview/keep`) and Stop (`librevee/preview/stop`). The light's `preview: {name, until}` attribute is
+ * read as well, so a preview started elsewhere shows the same bar. Previewing something else swaps, never stacks.
+ * AI and theme results preview first and are only kept on Keep. Power during a preview stops it and turns the lamp off.
+ * Live lamp. While a preview or a scene / look is running, the drawing plays the real colours and motion from
+ * `librevee/effects/frames` ({fps, loop_ms, frames: [[hex per segment]], ripple?: [[hex]], approximate}) in one
+ * requestAnimationFrame loop (30 fps at most, paused offscreen, one still frame with reduced motion).
+ * When either command is missing (unknown_command) Preview is hidden and the drawing stays still.
  * Attributes read: scene select `categories` ({category: [scene names]}) and optional `icons`
  * ({scene name: image url}); look selects optional `previews` ({look name: [[r,g,b], ...]}); the
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
@@ -543,6 +555,7 @@ function heroLyra(n, order) {
   return `<svg class="ll-art" viewBox="0 0 220 420" role="img" aria-label="Lyra floor lamp">
   <defs>
     <filter id="llBlur" x="-30%" y="-10%" width="160%" height="120%"><feGaussianBlur stdDeviation="13"/></filter>
+    <filter id="llBlurC" x="-20%" y="-10%" width="140%" height="120%"><feGaussianBlur stdDeviation="6"/></filter>
     <filter id="llBlurS" x="-80%" y="-10%" width="260%" height="120%"><feGaussianBlur stdDeviation="5"/></filter>
     <linearGradient id="llLine" gradientUnits="userSpaceOnUse" x1="0" y1="${y0}" x2="0" y2="${y1}">${stops}</linearGradient>
     <linearGradient id="llWallX" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".3" stop-color="#fff" stop-opacity=".22"/><stop offset=".5" stop-color="#fff"/><stop offset=".7" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
@@ -595,105 +608,120 @@ function causticStreaks(seed, count, len, cx, cy, rx, ry) {
   return d;
 }
 
-// H60B0 Uplighter: a shallow glass bowl tilted toward the room on a thin straight pole with a small
-// round base. The ripple lens sits in the middle of the bowl's top face; the side light is the
-// glowing wall of the bowl, one continuous band (the 8 segments blend around the front half of
-// the rim, with invisible tap areas over each arc); the white light shines down from under the bowl.
-// The head is drawn flat in its own frame and tilted as a group.
+// H60B0 Uplighter, drawn from the product photos as a straight-on side view with the head level:
+// a wide, low, smoky-glass cushion whose side light glows THROUGH the shell as one soft band (the
+// 8 segments blend left to right, with invisible tap areas over each slice); a low clear glass
+// dome on top with the ripple lens inside; a thin dark plate underneath where the white downlight
+// comes out; a small collar; a very thin straight pole with its control button; and a wide flat
+// weighted base. Creative liberty on scale: the real head is 15% of the lamp's height, here about
+// 30%, the pole is shorter and the base thicker, so the band, tap arcs, lens and plate stay
+// readable on a phone. The ripple/nebula is projected above the lamp; the white light falls in a
+// soft cone onto the floor below it.
 function heroUplighter() {
-  const R = 96;
-  const RY = 58;
-  const D = 22;
-  const w = (2 * R) / 8;
+  const X0 = 100;
+  const W = 120;
+  const w = W / 8;
   let stops = "";
   let sel = "";
   let hits = "";
   let lbls = "";
   for (let i = 0; i < 8; i++) {
-    const x = -R + i * w;
+    const x = X0 + i * w;
     stops += `<stop offset="${(((i + 0.5) / 8) * 100).toFixed(1)}%" style="stop-color:var(--c${i})"/>`;
-    sel += `<rect class="ll-sel ll-sel-band" data-sel="${i}" x="${x}" y="-6" width="${w}" height="${RY + D + 14}"/>`;
-    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="${x}" y="-10" width="${w}" height="${RY + D + 18}"/>`;
-    const cx = x + w / 2;
-    const cy = RY * Math.sqrt(1 - (cx / R) ** 2) + D / 2;
-    lbls += `<text class="ll-lbl ll-lbl-c" transform="rotate(28 ${cx.toFixed(1)} ${cy.toFixed(1)})" x="${cx.toFixed(1)}" y="${(cy + 3.3).toFixed(1)}">${i + 1}</text>`;
+    sel += `<rect class="ll-sel ll-sel-band" data-sel="${i}" x="${x}" y="127" width="${w}" height="34"/>`;
+    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="${x}" y="125" width="${w}" height="40"/>`;
+    lbls += `<text class="ll-lbl ll-lbl-c" style="font-size:8px" x="${(x + w / 2).toFixed(1)}" y="147.2">${i + 1}</text>`;
   }
-  const band = `M${-R} 0A${R} ${RY} 0 0 0 ${R} 0V${D}A${R} ${RY} 0 0 1 ${-R} ${D}Z`;
-  const lip = `M${-R} 0A${R} ${RY} 0 0 0 ${R} 0`;
-  return `<svg class="ll-art" viewBox="0 0 320 440" role="img" aria-label="Uplighter floor lamp">
+  const body = "M100 144C100 133 108 129 126 128Q160 126.5 194 128C212 129 220 133 220 144C220 155 212 159 194 160Q160 161.5 126 160C108 159 100 155 100 144Z";
+  const dome = "M127 128.4C127 120 140 116 160 116C180 116 193 120 193 128.4Z";
+  return `<svg class="ll-art" viewBox="0 0 320 520" role="img" aria-label="Uplighter floor lamp">
   <defs>
-    <filter id="llBlurB" x="-40%" y="-80%" width="180%" height="260%"><feGaussianBlur stdDeviation="9"/></filter>
-    <filter id="llBlurT" x="-20%" y="-80%" width="140%" height="260%"><feGaussianBlur stdDeviation="3.2"/></filter>
-    <filter id="llBlurW" x="-10%" y="-30%" width="120%" height="160%"><feGaussianBlur stdDeviation="2.2"/></filter>
+    <filter id="llBlurB" x="-40%" y="-120%" width="180%" height="340%"><feGaussianBlur stdDeviation="8"/></filter>
+    <filter id="llBlurT" x="-20%" y="-30%" width="140%" height="160%"><feGaussianBlur stdDeviation="3.4"/></filter>
+    <filter id="llBlurC" x="-20%" y="-10%" width="140%" height="120%"><feGaussianBlur stdDeviation="6"/></filter>
+    <filter id="llBlurW" x="-10%" y="-30%" width="120%" height="160%"><feGaussianBlur stdDeviation="2.4"/></filter>
+    <filter id="llBlurS" x="-10%" y="-40%" width="120%" height="180%"><feGaussianBlur stdDeviation="1.7"/></filter>
     <radialGradient id="llFade" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <mask id="llProjMask"><ellipse cx="122" cy="78" rx="124" ry="68" fill="url(#llFade)"/></mask>
+    <mask id="llProjMask"><ellipse cx="160" cy="58" rx="152" ry="50" fill="url(#llFade)"/></mask>
     <radialGradient id="llBlobA"><stop offset="0" style="stop-color:var(--rip-a)" stop-opacity=".95"/><stop offset="1" style="stop-color:var(--rip-a)" stop-opacity="0"/></radialGradient>
     <radialGradient id="llBlobB"><stop offset="0" style="stop-color:var(--rip-b)" stop-opacity=".9"/><stop offset="1" style="stop-color:var(--rip-b)" stop-opacity="0"/></radialGradient>
     <radialGradient id="llBlobC"><stop offset="0" style="stop-color:var(--rip-c)" stop-opacity=".85"/><stop offset="1" style="stop-color:var(--rip-c)" stop-opacity="0"/></radialGradient>
     <linearGradient id="llBeamUp" x1="0" y1="1" x2="0" y2="0"><stop offset="0" style="stop-color:var(--rip-a)" stop-opacity=".5"/><stop offset="1" style="stop-color:var(--rip-a)" stop-opacity="0"/></linearGradient>
-    <linearGradient id="llBeamDown" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--bot)" stop-opacity=".62"/><stop offset="1" style="stop-color:var(--bot)" stop-opacity="0"/></linearGradient>
-    <linearGradient id="llSheenH" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
-    <linearGradient id="llRim" gradientUnits="userSpaceOnUse" x1="${-R}" y1="0" x2="${R}" y2="0">${stops}</linearGradient>
-    <linearGradient id="llRingGloss" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".36"/><stop offset=".3" stop-color="#fff" stop-opacity=".05"/><stop offset=".8" stop-color="#000" stop-opacity=".1"/><stop offset="1" stop-color="#000" stop-opacity=".32"/></linearGradient>
-    <linearGradient id="llShell" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2c3747"/><stop offset=".55" stop-color="#1b2330"/><stop offset="1" stop-color="#111722"/></linearGradient>
-    <linearGradient id="llDome" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8a98ad" stop-opacity=".6"/><stop offset=".45" stop-color="#344052" stop-opacity=".7"/><stop offset="1" stop-color="#141a25" stop-opacity=".9"/></linearGradient>
-    <linearGradient id="llRimMetal" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#94a3b8" stop-opacity=".6"/><stop offset=".5" stop-color="#f8fafc" stop-opacity=".32"/><stop offset="1" stop-color="#475569" stop-opacity=".5"/></linearGradient>
-    <linearGradient id="llPole" x1="0" x2="1"><stop offset="0" stop-color="#3a4556"/><stop offset=".4" stop-color="#1a212d"/><stop offset="1" stop-color="#0d121a"/></linearGradient>
-    <radialGradient id="llLensHi" cx="32%" cy="28%" r="70%"><stop offset="0" stop-color="#fff" stop-opacity=".42"/><stop offset=".5" stop-color="#fff" stop-opacity=".06"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <pattern id="llHex" width="8" height="6.93" patternUnits="userSpaceOnUse"><path d="M0 3.46h2l2-3.46 2 3.46H8M2 3.46L4 6.93l2-3.47" fill="none" stroke="rgba(255,255,255,.3)" stroke-width=".6"/></pattern>
-    <clipPath id="llBand"><path d="${band}"/></clipPath>
+    <linearGradient id="llBeamDown" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--bot)" stop-opacity=".7"/><stop offset=".7" style="stop-color:var(--bot)" stop-opacity=".22"/><stop offset="1" style="stop-color:var(--bot)" stop-opacity=".05"/></linearGradient>
+    <linearGradient id="llSheenH" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="llRim" gradientUnits="userSpaceOnUse" x1="${X0}" y1="0" x2="${X0 + W}" y2="0">${stops}</linearGradient>
+    <linearGradient id="llShell" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7d8798"/><stop offset=".2" stop-color="#454d5b"/><stop offset=".62" stop-color="#262d38"/><stop offset="1" stop-color="#12161d"/></linearGradient>
+    <linearGradient id="llEdge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#07090d" stop-opacity=".5"/><stop offset=".3" stop-color="#07090d" stop-opacity="0"/><stop offset=".7" stop-color="#07090d" stop-opacity="0"/><stop offset="1" stop-color="#07090d" stop-opacity=".62"/></linearGradient>
+    <linearGradient id="llBandFade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".2" stop-color="#fff" stop-opacity=".08"/><stop offset=".4" stop-color="#fff" stop-opacity=".9"/><stop offset=".55" stop-color="#fff"/><stop offset=".72" stop-color="#fff" stop-opacity=".75"/><stop offset=".86" stop-color="#fff" stop-opacity=".08"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <mask id="llBandMask" maskUnits="userSpaceOnUse" x="92" y="124" width="136" height="40"><rect x="92" y="126" width="136" height="36" fill="url(#llBandFade)"/></mask>
+    <linearGradient id="llDomeGl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e8eef8" stop-opacity=".3"/><stop offset="1" stop-color="#8d9ab0" stop-opacity=".06"/></linearGradient>
+    <linearGradient id="llPlate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b323d"/><stop offset="1" stop-color="#0a0c11"/></linearGradient>
+    <linearGradient id="llPole" x1="0" x2="1"><stop offset="0" stop-color="#2b3340"/><stop offset=".4" stop-color="#10141b"/><stop offset="1" stop-color="#07090d"/></linearGradient>
+    <clipPath id="llBand"><path d="${body}"/></clipPath>
+    <clipPath id="llDomeClip"><path d="${dome}"/></clipPath>
   </defs>
-  <path class="ll-ceil" d="M16 12H304"/>
+  <path class="ll-ceil" d="M16 10H304"/>
   <g class="ll-ripple" style="opacity:var(--rip-op)">
-    <polygon points="116,176 200,204 226,108 14,62" fill="url(#llBeamUp)"/>
+    <polygon points="150,117 170,117 262,82 58,82" fill="url(#llBeamUp)" filter="url(#llBlurT)" opacity=".8"/>
     <g mask="url(#llProjMask)">
-      <ellipse cx="122" cy="78" rx="124" ry="68" style="fill:var(--rip-a)" opacity=".3"/>
-      <circle class="ll-blob b1" cx="82" cy="78" r="58" fill="url(#llBlobA)"/>
-      <circle class="ll-blob b2" cx="160" cy="68" r="54" fill="url(#llBlobB)"/>
-      <circle class="ll-blob b3" cx="122" cy="92" r="50" fill="url(#llBlobC)"/>
+      <ellipse cx="160" cy="58" rx="152" ry="50" style="fill:var(--rip-a)" opacity=".26"/>
+      <circle class="ll-blob b1" cx="92" cy="60" r="58" fill="url(#llBlobA)"/>
+      <circle class="ll-blob b2" cx="208" cy="50" r="54" fill="url(#llBlobB)"/>
+      <circle class="ll-blob b3" cx="150" cy="72" r="50" fill="url(#llBlobC)"/>
       <g class="ll-waves" filter="url(#llBlurW)">
-        <path class="ll-wave w1" stroke-width="2.2" d="${causticStreaks(1, 4, 40, 122, 78, 92, 40)}"/>
-        <path class="ll-wave w2" stroke-width="3.6" d="${causticStreaks(4, 3, 52, 122, 80, 84, 38)}"/>
-        <path class="ll-wave w3" stroke-width="5.4" d="${causticStreaks(9, 3, 64, 122, 82, 78, 36)}"/>
+        <path class="ll-wave w1" stroke-width="2.4" d="${causticStreaks(1, 5, 50, 160, 58, 112, 34)}"/>
+        <path class="ll-wave w2" stroke-width="4.2" d="${causticStreaks(4, 4, 64, 160, 60, 104, 32)}"/>
+        <path class="ll-wave w3" stroke-width="6.5" d="${causticStreaks(9, 3, 80, 160, 62, 96, 30)}"/>
       </g>
     </g>
   </g>
   <g style="opacity:var(--bot-op)">
-    <polygon points="136,262 204,282 266,424 66,424" fill="url(#llBeamDown)" filter="url(#llBlurT)"/>
-    <ellipse cx="170" cy="424" rx="100" ry="10" style="fill:var(--bot)" opacity=".5" filter="url(#llBlurB)"/>
-    <ellipse cx="166" cy="268" rx="46" ry="7" style="fill:var(--bot)" opacity=".7" filter="url(#llBlurT)"/>
+    <polygon points="112,166 208,166 270,500 50,500" fill="url(#llBeamDown)" filter="url(#llBlurC)" opacity=".85"/>
+    <ellipse cx="160" cy="500" rx="120" ry="8" style="fill:var(--bot)" opacity=".5" filter="url(#llBlurB)"/>
+    <ellipse cx="160" cy="168" rx="46" ry="4.5" style="fill:var(--bot)" opacity=".75" filter="url(#llBlurT)"/>
   </g>
-  <ellipse cx="170" cy="428" rx="62" ry="6" fill="#000" opacity=".4" filter="url(#llBlurT)"/>
-  <rect x="166.5" y="226" width="7" height="190" fill="url(#llPole)"/>
-  <rect x="168.2" y="226" width="1.5" height="190" fill="#fff" opacity=".2"/>
-  <path d="M130 414A40 6 0 0 0 210 414V419A40 6 0 0 1 130 419Z" fill="#0d121a"/>
-  <ellipse cx="170" cy="414" rx="40" ry="6" fill="url(#llShell)" stroke="rgba(255,255,255,.16)" stroke-width="1.1"/>
-  <ellipse cx="170" cy="413.5" rx="9" ry="1.6" fill="#0b1019" stroke="rgba(255,255,255,.14)" stroke-width=".8"/>
-  <g transform="translate(160 190) rotate(-28)">
-    <g class="ll-bandglow" filter="url(#llBlurB)" style="opacity:var(--side-op)"><path d="${band}" fill="url(#llRim)"/></g>
-    <path d="${band}" fill="#141a24"/>
-    <g class="ll-segs" style="opacity:var(--side-op)"><path d="${band}" fill="url(#llRim)"/></g>
-    <rect class="ll-sheen ll-sheen-h" x="${-R}" y="0" width="50" height="${D + 4}" fill="url(#llSheenH)" clip-path="url(#llBand)"/>
-    <path d="${band}" fill="url(#llRingGloss)" stroke="rgba(255,255,255,.16)" stroke-width="1"/>
-    <path d="M${-R} ${D}A${R} ${RY} 0 0 0 ${R} ${D}" fill="none" stroke="url(#llRimMetal)" stroke-width="1.4"/>
-    <g class="ll-sels" clip-path="url(#llBand)">${sel}</g>
-    <g class="ll-hits ll-hits-band" clip-path="url(#llBand)">${hits}</g>
-    <ellipse cx="0" cy="0" rx="${R}" ry="${RY}" fill="url(#llDome)" stroke="rgba(255,255,255,.22)" stroke-width="1.2"/>
-    <ellipse cx="-10" cy="-12" rx="${R - 14}" ry="${RY - 12}" fill="url(#llLensHi)"/>
-    <path d="${lip}" fill="none" stroke="url(#llRim)" stroke-width="7" filter="url(#llBlurT)" style="opacity:calc(var(--side-op) * .75)"/>
-    <path d="M-80 -22A88 56 0 0 1 -26 -54" fill="none" stroke="#f8fafc" stroke-width="1.5" stroke-linecap="round" opacity=".5"/>
-    <path d="M52 -48A88 56 0 0 1 82 -28" fill="none" stroke="#f8fafc" stroke-width="1" stroke-linecap="round" opacity=".22"/>
-    <ellipse cx="0" cy="-6" rx="58" ry="37" fill="#090d14" stroke="rgba(255,255,255,.16)" stroke-width="1"/>
-    <ellipse cx="0" cy="-6" rx="53" ry="33.5" fill="none" stroke="rgba(255,255,255,.2)" stroke-width="2.4" stroke-dasharray="1.6 2.2"/>
-    <ellipse cx="0" cy="-6" rx="45" ry="28.5" fill="#05070b" stroke="url(#llRimMetal)" stroke-width="1.2"/>
-    <ellipse cx="0" cy="-6" rx="45" ry="28.5" style="fill:var(--rip-a);opacity:calc(var(--rip-op) * .55)"/>
-    <ellipse cx="0" cy="-6" rx="45" ry="28.5" fill="url(#llHex)"/>
-    <ellipse cx="0" cy="-6" rx="45" ry="28.5" fill="url(#llLensHi)"/>
-    <g class="ll-lbls">${lbls}</g>
-    <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="0" cy="-6" rx="58" ry="37"/>
+  <ellipse cx="160" cy="506" rx="72" ry="5" fill="#000" opacity=".4" filter="url(#llBlurT)"/>
+  <rect x="158.4" y="170" width="3.2" height="320" fill="url(#llPole)"/>
+  <rect x="159.4" y="170" width=".7" height="320" fill="#fff" opacity=".2"/>
+  <rect x="157.2" y="212" width="5.6" height="9.5" rx="2.8" fill="#1a1f28" stroke="rgba(255,255,255,.14)" stroke-width=".6"/>
+  <circle cx="160" cy="215.4" r=".9" fill="#fff" opacity=".45"/><circle cx="160" cy="218.4" r=".9" fill="#fff" opacity=".45"/>
+  <path d="M104 490A56 4.5 0 0 0 216 490V499A56 4.5 0 0 1 104 499Z" fill="#0b0e14"/>
+  <ellipse cx="160" cy="490" rx="56" ry="4.5" fill="url(#llShell)" stroke="rgba(255,255,255,.16)" stroke-width="1"/>
+  <ellipse cx="160" cy="489.7" rx="6" ry="1" fill="#0b1019" stroke="rgba(255,255,255,.14)" stroke-width=".7"/>
+  <rect x="155.5" y="164.5" width="9" height="8.5" rx="2" fill="#121720" stroke="rgba(255,255,255,.12)" stroke-width=".7"/>
+  <rect x="108" y="160" width="104" height="6" rx="2.6" fill="url(#llPlate)" stroke="rgba(255,255,255,.14)" stroke-width=".8"/>
+  <rect x="118" y="164.2" width="84" height="1.6" rx=".8" style="fill:var(--bot);opacity:var(--bot-op)"/>
+  <g class="ll-bandglow" filter="url(#llBlurB)" style="opacity:calc(var(--side-op) * .6)"><rect x="102" y="134" width="116" height="20" fill="url(#llRim)"/></g>
+  <path d="${body}" fill="url(#llShell)"/>
+  <g clip-path="url(#llBand)">
+    <g class="ll-segs" style="opacity:var(--side-op)">
+      <g filter="url(#llBlurT)" opacity=".3"><rect x="92" y="130" width="136" height="28" fill="url(#llRim)"/></g>
+      <g mask="url(#llBandMask)"><rect x="96" y="126" width="128" height="36" fill="url(#llRim)" filter="url(#llBlurS)"/></g>
+    </g>
+    <rect class="ll-sheen ll-sheen-h" x="${X0}" y="127" width="40" height="34" fill="url(#llSheenH)"/>
+    <rect x="92" y="124" width="136" height="40" fill="url(#llEdge)"/>
   </g>
-  <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="122" cy="84" rx="120" ry="72"/>
-  <rect class="ll-hit" data-act="zone" data-zone="bottom" x="50" y="296" width="240" height="128"/>
+  <path d="${body}" fill="none" stroke="rgba(255,255,255,.2)" stroke-width="1"/>
+  <path d="M106 140C109 134 120 129.8 136 128.6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" opacity=".62"/>
+  <path d="M176 127.6C192 128.4 206 132 214 138" fill="none" stroke="#fff" stroke-width="1.1" stroke-linecap="round" opacity=".26"/>
+  <path d="M110 151C118 157 132 159.6 148 160" fill="none" stroke="#fff" stroke-width=".9" stroke-linecap="round" opacity=".14"/>
+  <g class="ll-sels" clip-path="url(#llBand)">${sel}</g>
+  <g clip-path="url(#llDomeClip)">
+    <rect x="127" y="115" width="66" height="16" fill="#0a0d13"/>
+    <ellipse cx="160" cy="124.6" rx="25" ry="4.6" fill="#05070b"/>
+    <ellipse cx="160" cy="124.6" rx="25" ry="4.6" style="fill:var(--rip-a);opacity:calc(var(--rip-op) * .75)"/>
+    <path d="M140 124.6c4.5-3 7.5-3 10.5 0s7.5 3 10.5 0 7.5-3 10.5 0" fill="none" stroke="#fff" stroke-width="1" stroke-linecap="round" opacity=".4"/>
+    <path d="M144 122c4-2 7-2 10 0s7 2 10 0" fill="none" stroke="#fff" stroke-width=".8" stroke-linecap="round" opacity=".3"/>
+    <ellipse cx="160" cy="118.4" rx="20" ry="2.6" style="fill:var(--rip-a);opacity:calc(var(--rip-op) * .8)" filter="url(#llBlurS)"/>
+    <rect x="129" y="126" width="62" height="3.4" fill="#0a0d13"/>
+  </g>
+  <path d="${dome}" fill="url(#llDomeGl)" stroke="rgba(255,255,255,.38)" stroke-width="1"/>
+  <path d="M133 125C134 120.4 141 117.8 150 117" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round" opacity=".7"/>
+  <g class="ll-lbls">${lbls}</g>
+  <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="160" cy="119" rx="36" ry="6"/>
+  <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="160" cy="58" rx="150" ry="52"/>
+  <g class="ll-hits ll-hits-band">${hits}</g>
+  <rect class="ll-hit" data-act="zone" data-zone="bottom" x="50" y="168" width="220" height="320"/>
 </svg>`;
 }
 
@@ -976,6 +1004,7 @@ ha-card {
   .ll { padding: 18px; gap: 14px; }
   .ll-main { grid-template-columns: minmax(230px, 0.72fr) minmax(0, 1.28fr); gap: 20px; align-items: start; }
   .ll-art { height: 392px !important; }
+  .ll[data-model="h60b0"] .ll-art { height: 450px !important; }
   .ll-stage { min-height: 410px !important; }
   .ll-col-stage { position: sticky; top: calc(var(--header-height, 0px) + 8px); }
 }
@@ -1002,6 +1031,7 @@ ha-card {
   transition: background 400ms ease;
 }
 .ll-art { display: block; height: 290px; width: auto; max-width: 100%; overflow: visible; --aura: 0; --bar-op: 1; --rip-op: 0; --side-op: 0; --bot-op: 0; --rip-dur: 12s; --rip-play: running; }
+.ll[data-model="h60b0"]:not([data-tab="studio"]) .ll-art { height: 400px; }
 .ll-art text { font: 600 9.5px var(--ha-font-family-body, system-ui, sans-serif); }
 .ll-hit { fill: transparent; pointer-events: all; cursor: pointer; }
 .ll-hit:hover { fill: rgba(255,255,255,0.08); }
@@ -1305,6 +1335,27 @@ ha-card {
 .ll-toast { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; max-width: calc(100% - 28px); min-height: 44px; padding: 0 8px 0 16px; border-radius: 12px; background: color-mix(in srgb, var(--primary-text-color, #f1f2f8) 90%, var(--primary-background-color, #000)); color: var(--primary-background-color, #1d2030); font-size: 13.5px; border: 1px solid var(--ll-border); box-shadow: 0 6px 22px rgba(0,0,0,0.4); animation: ll-rise 240ms var(--ll-ease); pointer-events: auto; }
 .ll-toast button { min-height: 36px; padding: 0 12px; border-radius: 9px; color: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
 
+/* Preview bar: floats at the foot of the card like the toast; inside an open sheet it sits in the sheet instead */
+.ll-pv-wrap { position: sticky; bottom: 14px; z-index: 31; height: 0; pointer-events: none; }
+.ll-pv-wrap .ll-pvbar { position: absolute; left: 14px; right: 14px; bottom: 0; max-width: 560px; margin-inline: auto; box-shadow: 0 6px 22px rgba(0,0,0,0.35); animation: ll-rise 240ms var(--ll-ease); pointer-events: auto; }
+.ll-pvbar { display: flex; align-items: center; gap: 10px; min-height: 60px; padding: 8px 8px 8px 12px; border-radius: 16px; border: 1px solid var(--ll-border); background: color-mix(in srgb, var(--primary-text-color, #f1f2f8) 8%, var(--primary-background-color, #111)); color: var(--primary-text-color); }
+.ll-ringw { position: relative; flex: none; width: 36px; height: 36px; display: grid; place-items: center; }
+.ll-ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
+.ll-ring circle { fill: none; stroke-width: 3; }
+.ll-ring-bg { stroke: var(--ll-border); }
+.ll-ring-fg { stroke: var(--ll-accent); stroke-linecap: round; stroke-dasharray: 100 100; transition: stroke-dashoffset 260ms linear; }
+.ll-ring-n { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.ll-pvtx { display: grid; flex: 1; min-width: 0; gap: 1px; }
+.ll-pvtx small { font-size: 12px; color: var(--ll-fg2); }
+.ll-pvtx b { font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-pvbar .ll-btn { padding: 0 14px; }
+.ll-pv-slot:empty { display: none; }
+ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
+.ll-tile-over { position: absolute; left: 0; right: 0; top: 0; aspect-ratio: 16 / 10; display: flex; align-items: flex-end; justify-content: flex-end; padding: 6px; pointer-events: none; }
+.ll-tile-pv { position: relative; pointer-events: auto; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 11px 0 8px; border-radius: 999px; color: #fff; background: rgba(8,9,14,0.62); backdrop-filter: blur(4px); font-size: 12.5px; font-weight: 600; }
+.ll-tile-pv::after { content: ""; position: absolute; inset: -6px -4px; }
+.ll-tile-pv:hover { background: rgba(8,9,14,0.82); }
+
 /* Studio */
 .ll-editing { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--ll-accent-soft); border: 1px solid color-mix(in srgb, var(--ll-accent) 45%, transparent); font-size: 13.5px; }
 .ll-editing span { min-width: 0; overflow-wrap: anywhere; }
@@ -1383,7 +1434,7 @@ ha-card {
 .ll-theme-hero h3 { margin: 0; font-size: 22px; font-weight: 650; }
 .ll-theme-hero p { margin: 2px 0 0; font-size: 13px; }
 @media (prefers-reduced-motion: reduce) {
-  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-q-art { animation: none !important; }
+  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-pvbar, .ll-q-art { animation: none !important; }
   * { transition-duration: 0.01ms !important; }
   .ll-tile-hit:active { transform: none; }
   .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active { transform: none; }
@@ -1394,6 +1445,14 @@ ha-card {
 // ---------- the card ----------
 
 const SCENE_CHUNK = 40;
+const PREVIEW_SECONDS = 20;
+
+// The two side colours of a ripple, derived from its main colour (a hue shift, or lighter / darker for greys).
+function rippleTriad(base) {
+  const [h, s, val] = rgbToHsv(base);
+  if (s > 0.12) return [hsvToRgb(h + 38, Math.min(1, s + 0.05), val), hsvToRgb(h - 38, Math.min(1, s), Math.max(0.55, val - 0.1))];
+  return [base.map((c) => Math.round(c + (255 - c) * 0.4)), base.map((x) => Math.round(x * 0.72))];
+}
 // Palettes are free online colour libraries, fetched by the integration (never by the browser):
 //   {type: "librevee/palettes/search", source: "colorhunt"|"wled"|"lifx", sort, query, tag, page}
 //     -> {has_more: bool, items: [{id, title, colors: ["#rrggbb"], stops?: [{pos, hex}], tags, source, attribution, likes?}]}
@@ -1807,6 +1866,12 @@ class LibreveeLightCard extends HTMLElement {
     window.clearTimeout(this._ui.toastTimer);
     window.clearTimeout(this._pal.timer);
     this._palStop();
+    window.clearInterval(this._pvIv);
+    this._pvIv = 0;
+    this._animStop();
+    if (this._anim) this._anim.key = "";
+    this._io?.disconnect();
+    this._io = null;
     this._optTimer = null;
   }
 
@@ -2067,8 +2132,8 @@ class LibreveeLightCard extends HTMLElement {
                 <input type="file" accept="image/*" hidden data-r="photo">
                 <div class="ll-draft" data-r="draft" hidden>
                   <div class="ll-draft-top"><span class="ll-draft-sw" data-r="draftSw"></span><span class="ll-draft-tx"><span class="ll-draft-h"><b data-r="draftTitle"></b><span class="ll-made" data-r="draftTag"></span></span><small data-r="draftNote"></small></span></div>
-                  <div class="ll-save"><input type="text" data-r="draftName" placeholder="Name your look" aria-label="Look name" maxlength="40" autocomplete="off" enterkeyhint="done"><button type="button" class="ll-btn primary" data-act="draft-save">${icon("bookmark", 18)}Save</button></div>
-                  <div class="ll-draft-row"><button type="button" class="ll-btn" data-act="again" data-r="again">${icon("refresh", 16)}Try another</button><button type="button" class="ll-btn ghost" data-act="draft-undo">${icon("history", 16)}Undo</button></div>
+                  <div class="ll-save" data-r="draftSaveRow"><input type="text" data-r="draftName" placeholder="Name your look" aria-label="Look name" maxlength="40" autocomplete="off" enterkeyhint="done"><button type="button" class="ll-btn primary" data-act="draft-save">${icon("bookmark", 18)}Save</button></div>
+                  <div class="ll-draft-row"><button type="button" class="ll-btn" data-act="again" data-r="again">${icon("refresh", 16)}Try another</button><button type="button" class="ll-btn ghost" data-act="draft-undo" data-r="draftUndo">${icon("history", 16)}Undo</button></div>
                 </div>
               </section>
               <details class="ll-hand" data-r="hand"><summary>${icon("sliders", 18)}<span>Build it by hand</span>${icon("chevR", 16)}</summary><div class="ll-hand-body">
@@ -2137,6 +2202,7 @@ class LibreveeLightCard extends HTMLElement {
         </div>
       </div>
       <div data-r="sheet" hidden></div>
+      <div class="ll-pv-wrap" data-r="pv" hidden></div>
       <div class="ll-toast-wrap" data-r="toast"></div>
     </ha-card>`;
 
@@ -2186,6 +2252,9 @@ class LibreveeLightCard extends HTMLElement {
       srcBtns: [...root.querySelectorAll("[data-src]")],
       sheet: q('[data-r="sheet"]'),
       toast: q('[data-r="toast"]'),
+      pv: q('[data-r="pv"]'),
+      draftSaveRow: q('[data-r="draftSaveRow"]'),
+      draftUndo: q('[data-r="draftUndo"]'),
       musicBody: q('[data-r="musicBody"]'),
       themes: q('[data-r="themes"]'),
       searchRow: q(".ll-search"),
@@ -2408,6 +2477,7 @@ class LibreveeLightCard extends HTMLElement {
       : "";
     this.shadowRoot.querySelectorAll(".ll-pane").forEach((p) => p.classList.toggle("ll-locked", v.offline));
 
+    this._pvSync();
     this._paintStage(v);
     this._paintChips(v);
     this._paintTabs();
@@ -2416,6 +2486,7 @@ class LibreveeLightCard extends HTMLElement {
     if (this._tab === "studio") this._updateStudio(v);
     if (this._tab === "scenes") this._updateExplore(v, false);
     this._updateMusic(v);
+    this._animSync();
   }
 
   _paintTabs() {
@@ -2448,10 +2519,11 @@ class LibreveeLightCard extends HTMLElement {
   _paintStage(v) {
     const r = this._r;
     const art = r.art;
-    const lit = v.on;
+    this._paintArtView();
+    const lit = v.on || this._pvActive();
     art.dataset.lit = lit ? "1" : "0";
     art.classList.toggle("is-off-hw", v.offline);
-    art.classList.toggle("is-scene", Boolean(v.scene) && lit);
+    art.classList.toggle("is-scene", Boolean(v.scene) && lit && !this._anim?.data);
     const set = (k, val) => art.style.setProperty(k, val);
     let glowA = "transparent";
     let glowB = "transparent";
@@ -2471,10 +2543,7 @@ class LibreveeLightCard extends HTMLElement {
       const zb = v.zones.bottom;
       const ripOn = lit && zr.on;
       const ripBase = zr.display;
-      const [h, s, val] = rgbToHsv(ripBase);
-      const hasHue = s > 0.12;
-      const b = hasHue ? hsvToRgb(h + 38, Math.min(1, s + 0.05), val) : ripBase.map((c) => Math.round(c + (255 - c) * 0.4));
-      const c = hasHue ? hsvToRgb(h - 38, Math.min(1, s), Math.max(0.55, val - 0.1)) : ripBase.map((x) => Math.round(x * 0.72));
+      const [b, c] = rippleTriad(ripBase);
       set("--rip-a", cssRgb(ripBase));
       set("--rip-b", cssRgb(b));
       set("--rip-c", cssRgb(c));
@@ -2495,6 +2564,7 @@ class LibreveeLightCard extends HTMLElement {
     }
     r.stage.style.setProperty("--glow-a", glowA);
     r.stage.style.setProperty("--glow-b", glowB);
+    this._animApply();
     art.querySelectorAll(".ll-sel").forEach((n) => n.classList.toggle("is-on", this._sel.has(Number(n.dataset.sel))));
   }
 
@@ -2815,6 +2885,7 @@ class LibreveeLightCard extends HTMLElement {
     d.name = o.name;
     d.note = o.note;
     d.source = o.source;
+    if (res.spec && typeof res.spec === "object") d.spec = res.spec;
     if (MODELS[this._model].zones) {
       const base = this._defaultZones(d.stops?.[0] || d.segments.find(Boolean) || [255, 160, 60]);
       if (pv) {
@@ -2910,9 +2981,23 @@ class LibreveeLightCard extends HTMLElement {
       const d = await run(attempt);
       if (!d) return;
       const prev = this._draft?.prev || this._captureDraft();
-      this._draft = { ...d, prev, again: () => this._makeDraft(kind, run, { go: false }) };
+      const old = this._draft;
+      const draft = { ...d, prev, again: () => this._makeDraft(kind, run, { go: false }) };
+      this._draft = draft;
       this._ui.name = d.name || this._ui.name;
       if (opts.go) this._selectTab("studio");
+      if (opts.apply !== true && this._pvOk()) {
+        // preview first: nothing is kept until the person says Keep
+        draft.pending = true;
+        const res = await this._pvStart(this._pvItemFromDraft(d), d.name || "New look", { draft: true });
+        if (res === true) return;
+        if (res === false) {
+          this._draft = old;
+          return;
+        }
+        draft.pending = false;
+        this._draft = draft;
+      }
       this._applyDraft(d);
       if (kind === "surprise" && this._tab !== "studio") this._toast(`${d.name || "A new look"} is on`, { act: "draft-undo", label: "Undo" });
     } catch (err) {
@@ -3041,7 +3126,7 @@ class LibreveeLightCard extends HTMLElement {
     const st = this._st("scene");
     const cat = st ? this._catalogue(st) : null;
     const busy = this._ui.busy === "surprise";
-    const sig = [v.scene || "", busy, v.offline, cat?.id, this._store.fav.join("\u0001"), this._store.recent.join("\u0001")].join("|");
+    const sig = [v.scene || "", busy, v.offline, cat?.id, this._pvSupported, this._store.fav.join("\u0001"), this._store.recent.join("\u0001")].join("|");
     if (r.qRail.dataset.sig === sig) return;
     r.qRail.dataset.sig = sig;
     const keep = r.qRail.scrollLeft;
@@ -3097,7 +3182,7 @@ class LibreveeLightCard extends HTMLElement {
         .join("");
     }
     const d = this._draft;
-    const dsig = d ? `${d.name}|${d.note}|${busy}` : "";
+    const dsig = d ? `${d.name}|${d.note}|${busy}|${d.pending ? 1 : 0}` : "";
     if (r.draft.dataset.sig !== dsig) {
       r.draft.dataset.sig = dsig;
       r.draft.hidden = !d;
@@ -3106,7 +3191,9 @@ class LibreveeLightCard extends HTMLElement {
         r.draftSw.style.setProperty("--g", `linear-gradient(to right,${sw})`);
         r.draftTitle.textContent = d.name || "Your new look";
         r.draftTag.textContent = { ai: "AI", photo: "Photo" }[d.source] || "Built in";
-        r.draftNote.textContent = d.note || "On the lamp now. Tweak it below or save it.";
+        r.draftNote.textContent = d.pending ? "Previewing on the lamp. Keep it to use, save or edit it." : d.note || "On the lamp now. Tweak it below or save it.";
+        r.draftSaveRow.hidden = Boolean(d.pending);
+        r.draftUndo.hidden = Boolean(d.pending);
       }
       r.again.disabled = Boolean(busy);
     }
@@ -3334,10 +3421,15 @@ class LibreveeLightCard extends HTMLElement {
   _power() {
     const v = this._v;
     if (!v || v.offline) return;
-    const next = !v.on;
-    this._setOpt("power", next, v.main);
-    this._call("light", next ? "turn_on" : "turn_off", { entity_id: this._map.primary });
-    this._update();
+    // while previewing the lamp looks on: power then means stop the preview and switch off
+    const next = this._pv ? false : !v.on;
+    const go = () => {
+      this._setOpt("power", next, v.main);
+      this._call("light", next ? "turn_on" : "turn_off", { entity_id: this._map.primary });
+      this._update();
+    };
+    if (this._pv) this._pvStop().then(go);
+    else go();
   }
 
   _toggleZone(key) {
@@ -3376,7 +3468,10 @@ class LibreveeLightCard extends HTMLElement {
     const meta = it.meta
       ? `<span class="ll-tile-meta">${it.meta.map(([ic, t]) => `<span>${icon(ic, 13)}${esc(t)}</span>`).join("")}</span>`
       : `<span class="ll-tile-sub">${esc(it.sub || "")}</span>`;
-    return `<div class="ll-tile${it.active ? " is-active" : ""}"><button type="button" class="ll-tile-hit" ${attrs} aria-label="${esc(it.name)}${it.active ? ", running" : ""}"><span class="ll-tile-art" style="--ta:${esc(it.bg)}">${art}${badge}</span><span class="ll-tile-body"><span class="ll-tile-name">${esc(it.name)}</span>${meta}</span></button>${fab}</div>`;
+    const pv = !it.active && this._pvOk() && (it.src === "govee" || it.src === "looks")
+      ? `<span class="ll-tile-over"><button type="button" class="ll-tile-pv" data-act="pv-tile" data-src="${it.src}" data-kind="${it.kind || ""}" data-name="${esc(it.name)}" aria-label="Preview ${esc(it.name)} on the lamp">${icon("play", 14)}Preview</button></span>`
+      : "";
+    return `<div class="ll-tile${it.active ? " is-active" : ""}"><button type="button" class="ll-tile-hit" ${attrs} aria-label="${esc(it.name)}${it.active ? ", running" : ""}"><span class="ll-tile-art" style="--ta:${esc(it.bg)}">${art}${badge}</span><span class="ll-tile-body"><span class="ll-tile-name">${esc(it.name)}</span>${meta}</span></button>${fab}${pv}</div>`;
   }
 
   _stateHtml(ic, title, text, action) {
@@ -3712,6 +3807,7 @@ class LibreveeLightCard extends HTMLElement {
     this._r.sheet.querySelector("dialog")?.close();
     this._r.sheet.hidden = true;
     this._r.sheet.innerHTML = "";
+    this._pvPaint();
     const o = this._ui.opener;
     this._ui.opener = null;
     if (o && o.isConnected) o.focus();
@@ -3747,6 +3843,7 @@ class LibreveeLightCard extends HTMLElement {
           `<button type="button" class="ll-act ${extra}" data-act="${a}" ${dis ? "disabled" : ""}>${icon(ic, 20)}<span>${label}</span></button>`;
         body = `<div class="ll-acts">
           ${act("look-play", "play", "Play on the lamp", "primary")}
+          ${this._pvOk() ? act("look-preview", "play", `Preview for ${PREVIEW_SECONDS} seconds`) : ""}
           ${s.kind === "snap" ? act("look-edit", "brush", "Edit in Studio", "", !svc.save_look) : ""}
           ${s.kind === "snap" ? act("look-replace", "download", "Replace with what the lamp shows now", "", !svc.save_look) : ""}
           ${act("look-rename", "pencil", "Rename", "", !svc.rename_look)}
@@ -3768,8 +3865,9 @@ class LibreveeLightCard extends HTMLElement {
         <div class="ll-opts n5" role="group" aria-label="Motion">${PAL_MOTIONS.map(([k, l]) => opt("pal-motion", k, l, s.motion === k)).join("")}</div>
         <div data-r="palSpeed" hidden></div>
         <p class="ll-note" data-r="palMsg" hidden></p>
+        ${this._pvOk() ? `<button type="button" class="ll-btn primary wide" data-act="pal-preview">${icon("play", 16)}Preview on the lamp</button>` : ""}
         <label class="ll-field">Save as<input type="text" data-r="sheetName" value="${esc(it.title.slice(0, 40))}" maxlength="40" autocomplete="off"></label>
-        <div class="ll-row2"><button type="button" class="ll-btn" data-act="pal-done">Done</button><button type="button" class="ll-btn primary" data-act="pal-save">${icon("bookmark", 16)}Save as a look</button></div>
+        <div class="ll-row2"><button type="button" class="ll-btn" data-act="pal-done">Done</button><button type="button" class="ll-btn${this._pvOk() ? "" : " primary"}" data-act="pal-save">${icon("bookmark", 16)}Save as a look</button></div>
         <p class="ll-credit">${esc(it.attribution || PAL_SOURCES[it.source]?.credit || "")}</p>`;
     }
     const art = s.type === "palette" ? "" : `<div class="ll-tile-art" style="--ta:${esc(bg)}"></div>`;
@@ -3777,6 +3875,7 @@ class LibreveeLightCard extends HTMLElement {
     r.sheet.hidden = false;
     r.sheet.innerHTML = `<dialog class="ll-dlg${swap ? " is-swap" : ""}" data-act="sheet-bg" aria-label="${esc(title)}"><div class="ll-sheet">
       <div class="ll-sheet-head"><div><h3>${esc(title)}</h3><span class="ll-tile-sub">${esc(sub)}</span></div><button type="button" class="ll-sheet-x" data-act="sheet-close" aria-label="Close">${icon("close", 20)}</button></div>
+      <div class="ll-pv-slot" data-r="sheetPv"></div>
       ${art}
       ${body}</div></dialog>`;
     const dlg = r.sheet.querySelector("dialog");
@@ -3785,6 +3884,7 @@ class LibreveeLightCard extends HTMLElement {
       this._closeSheet();
     });
     dlg.showModal();
+    this._pvPaint();
     if (s.type === "palette") this._palStart();
     const input = s.type === "palette" ? null : r.sheet.querySelector("[data-r='sheetName']");
     (input || r.sheet.querySelector(".ll-act.primary") || r.sheet.querySelector(".ll-btn.primary") || r.sheet.querySelector(".ll-sheet-x"))?.focus();
@@ -3862,7 +3962,7 @@ class LibreveeLightCard extends HTMLElement {
     this._palPaintPv();
     window.clearInterval(this._palIv);
     if (!this._reduced) this._palIv = window.setInterval(() => this._palTick(), 900);
-    this._palTry();
+    if (!this._pvOk()) this._palTry();
   }
 
   _palStop() {
@@ -3932,6 +4032,11 @@ class LibreveeLightCard extends HTMLElement {
   async _palTry() {
     const s = this._ui.sheet;
     if (!s || s.type !== "palette") return;
+    if (this._pvOk()) {
+      // restart a running palette preview when its spread, motion or speed changes
+      if (this._pv?.key === "pal") this._palPreview();
+      return;
+    }
     const note = this._r.sheet.querySelector("[data-r='palMsg']");
     const say = (t) => {
       if (note) {
@@ -3948,7 +4053,7 @@ class LibreveeLightCard extends HTMLElement {
       return;
     }
     say("");
-    await this._makeDraft("palette", async () => this._palDraft(s), { go: false });
+    await this._makeDraft("palette", async () => this._palDraft(s), { go: false, apply: true });
     if (this._ui.sheet !== s || s.motion === "none") return;
     await this._segQueue;
     try {
@@ -3964,6 +4069,7 @@ class LibreveeLightCard extends HTMLElement {
     if (!s || s.type !== "palette") return;
     const name = (this._r.sheet.querySelector("[data-r='sheetName']")?.value || s.item.title).trim().slice(0, 40);
     if (!name) return;
+    if (this._pvOk()) await this._pvStop();
     let still = false;
     if (s.motion !== "none") {
       try {
@@ -3982,11 +4088,375 @@ class LibreveeLightCard extends HTMLElement {
         still = true;
       }
     }
+    if (this._pvOk()) {
+      // a still look is saved from what the lamp shows, so put it on the lamp for real first
+      await this._makeDraft("palette", async () => this._palDraft(s), { go: false, apply: true });
+      await this._segQueue;
+    }
     this._ui.name = name;
     s.saved = true;
     await this._saveLook(false);
     this._closeSheet();
     if (still) this._toast(`Saved “${name}” still. Motion needs a newer Librevee.`, { act: "go-looks", label: "View" });
+  }
+
+  // ----- preview: the lamp plays something for a short while, the integration puts it back -----
+
+  _pvOk() {
+    return this._pvSupported !== false && typeof this._hass?.callWS === "function";
+  }
+
+  _pvActive() {
+    return Boolean(this._pv && this._pv.until > Date.now());
+  }
+
+  _pvWs(cmd, extra) {
+    return this._hass.callWS({ type: `librevee/preview/${cmd}`, entity_id: this._map.primary, ...extra });
+  }
+
+  _pvUntil(u) {
+    if (typeof u === "number") return u > 1e12 ? u : u * 1000;
+    const t = Date.parse(u);
+    return Number.isFinite(t) ? t : null;
+  }
+
+  _pvItemFromDraft(d) {
+    if (d.spec && typeof d.spec === "object" && d.spec.palette) return { type: "spec", spec: d.spec };
+    const cols = (d.stops?.length ? d.stops : d.segments.filter(Boolean)).slice(0, 8).map(rgbToHex);
+    return { type: "palette", name: d.name || "", colors: cols, spread: "smooth" };
+  }
+
+  // Resolves true (previewing), false (failed, said so) or "unsupported" (the integration has no preview).
+  async _pvStart(item, name, o = {}) {
+    if (!this._pvOk() || !this._v || this._v.offline) return false;
+    const tok = (this._pvTok = (this._pvTok || 0) + 1);
+    const now = Date.now();
+    if (this._draft?.pending && !o.draft) {
+      this._draft = null;
+      this._r.draft.dataset.sig = "reset";
+    }
+    this._pv = { name, item, key: o.key || "", until: now + PREVIEW_SECONDS * 1000, total: PREVIEW_SECONDS * 1000, start: now, id: null, local: true };
+    this._pvSeen = false;
+    this._pvPaint();
+    this._update();
+    try {
+      const res = await this._pvWs("start", { item, seconds: PREVIEW_SECONDS });
+      if (tok !== this._pvTok || !this._pv) return true;
+      const until = this._pvUntil(res?.until);
+      this._pv.id = res?.preview_id || null;
+      if (until && until > Date.now()) {
+        this._pv.until = until;
+        this._pv.total = Math.max(until - this._pv.start, 1000);
+      }
+      this._pvPaint();
+      return true;
+    } catch (err) {
+      if (tok !== this._pvTok) return true;
+      this._pvDrop();
+      const old = err?.code === "unknown_command" || err?.code === "not_loaded";
+      if (old) {
+        this._pvSupported = false;
+        this._ui.sig = "";
+        this._refreshBusy();
+      } else {
+        this._toast("Could not start the preview. Try again.");
+      }
+      this._update();
+      return old ? "unsupported" : false;
+    }
+  }
+
+  _pvDrop() {
+    this._pvTok = (this._pvTok || 0) + 1;
+    this._pv = null;
+    if (this._draft?.pending) {
+      this._draft = null;
+      this._r.draft.dataset.sig = "reset";
+    }
+    window.clearInterval(this._pvIv);
+    this._pvIv = 0;
+    this._pvPaint();
+  }
+
+  async _pvKeep() {
+    const pv = this._pv;
+    if (!pv) return;
+    try {
+      await this._pvWs("keep");
+    } catch (_e) {
+      this._toast("Could not keep it. Try again.");
+      return;
+    }
+    if (this._pv !== pv) return;
+    this._pvMute = Date.now() + 2500;
+    if (this._draft?.pending) this._draft.pending = false;
+    const it = pv.item;
+    if (it?.type === "scene" && this._st("scene")) {
+      this._setOpt("scene", it.name, this._st("scene"));
+      this._store.recent = [it.name, ...this._store.recent.filter((n) => n !== it.name)].slice(0, 8);
+      this._saveStore();
+    } else if (it?.type === "look") {
+      const st = this._st(it.kind === "diy" ? "diy" : "looks");
+      if (st) this._setOpt(`look:${it.kind}`, it.name, st);
+    }
+    this._pvDrop();
+    this._toast(`Kept “${pv.name}”`);
+    this._update();
+  }
+
+  async _pvStop() {
+    if (!this._pv) return;
+    this._pvMute = Date.now() + 2500;
+    this._pvDrop();
+    this._update();
+    try {
+      await this._pvWs("stop");
+    } catch (_e) {
+      // the integration puts the lamp back on its own when the time is up
+    }
+  }
+
+  // Adopt or drop a preview that the light's attribute reports (started from another card or device).
+  _pvSync() {
+    const a = this._st("primary")?.attributes?.preview;
+    const now = Date.now();
+    const until = a && typeof a === "object" ? this._pvUntil(a.until) : null;
+    const live = Boolean(until && until > now);
+    const pv = this._pv;
+    if (live && now > (this._pvMute || 0)) {
+      if (!pv) {
+        this._pvSeen = true;
+        const item = a.item && typeof a.item === "object" ? a.item : null;
+        this._pv = { name: String(a.name || "Preview").slice(0, 60), item, key: "", until, total: Math.max(until - now, 1000), start: now, id: a.preview_id || null, local: false };
+        this._pvPaint();
+      } else if (pv.id || !pv.local) {
+        this._pvSeen = true;
+        if (Math.abs(until - pv.until) > 1500) {
+          pv.until = until;
+          pv.total = Math.max(until - pv.start, 1000);
+        }
+      }
+    } else if (pv && this._pvSeen && !live && now - pv.start > 4000) {
+      this._pvDrop();
+    }
+  }
+
+  _pvTick() {
+    const pv = this._pv;
+    if (!pv) {
+      window.clearInterval(this._pvIv);
+      this._pvIv = 0;
+      return;
+    }
+    if (Date.now() > pv.until + 800) {
+      this._pvDrop();
+      this._update();
+      return;
+    }
+    this._pvPaintTime();
+  }
+
+  _pvBarHtml() {
+    return `<div class="ll-pvbar" role="status"><span class="ll-ringw"><svg class="ll-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="ll-ring-bg" cx="18" cy="18" r="15"/><circle class="ll-ring-fg" cx="18" cy="18" r="15" pathLength="100"/></svg><b class="ll-ring-n" aria-hidden="true"></b></span><span class="ll-pvtx"><small>Previewing</small><b class="ll-pvname"></b></span><button type="button" class="ll-btn ghost" data-act="pv-stop">Stop</button><button type="button" class="ll-btn primary" data-act="pv-keep">Keep</button></div>`;
+  }
+
+  // The bar floats at the foot of the card; while a sheet is open (it covers the card) the same bar sits in the sheet.
+  _pvPaint() {
+    const r = this._r;
+    const pv = this._pv;
+    const slot = r.sheet.querySelector("[data-r='sheetPv']");
+    const global = Boolean(pv) && !slot;
+    this.shadowRoot.querySelector("ha-card")?.toggleAttribute("data-pv", global);
+    r.pv.hidden = !global;
+    if (!global) r.pv.innerHTML = "";
+    else if (!r.pv.firstChild) r.pv.innerHTML = this._pvBarHtml();
+    if (slot) {
+      if (!pv) slot.innerHTML = "";
+      else if (!slot.firstChild) slot.innerHTML = this._pvBarHtml();
+    }
+    if (!pv) return;
+    for (const n of this.shadowRoot.querySelectorAll(".ll-pvname")) n.textContent = pv.name;
+    this._pvPaintTime();
+    if (!this._pvIv) this._pvIv = window.setInterval(() => this._pvTick(), 250);
+  }
+
+  _pvPaintTime() {
+    const pv = this._pv;
+    if (!pv) return;
+    const left = Math.max(pv.until - Date.now(), 0);
+    const sec = String(Math.ceil(left / 1000));
+    const off = String(100 * (1 - Math.min(left / pv.total, 1)));
+    for (const bar of this.shadowRoot.querySelectorAll(".ll-pvbar")) {
+      const n = bar.querySelector(".ll-ring-n");
+      if (n.textContent !== sec) n.textContent = sec;
+      bar.querySelector(".ll-ring-fg").style.strokeDashoffset = off;
+    }
+  }
+
+  async _palPreview() {
+    const s = this._ui.sheet;
+    if (!s || s.type !== "palette") return;
+    const res = await this._pvStart({ type: "spec", spec: this._palSpec(s) }, s.item.title, { key: "pal" });
+    if (res === "unsupported" && this._ui.sheet === s) {
+      this._toast("Preview needs a newer Librevee. Showing it live instead.");
+      this._renderSheet();
+    }
+  }
+
+  // ----- live lamp: the drawing plays the real frames of what is running -----
+
+  _animTarget(v) {
+    const pv = this._pvActive() ? this._pv : null;
+    let item = null;
+    if (pv) item = pv.item;
+    else if (v.on && v.scene) item = { type: "scene", name: v.scene };
+    else if (v.on && v.look) item = { type: "look", name: v.look.name, kind: v.look.kind };
+    if (!item?.type) return null;
+    if (item.type === "scene") return { key: `scene:${item.name}`, params: { scene: item.name } };
+    if (item.type === "look") return { key: `look:${item.kind || ""}:${item.name}`, params: { look: item.name, ...(item.kind ? { kind: item.kind } : {}) } };
+    if (item.type === "spec" && item.spec) return { key: `spec:${JSON.stringify(item.spec)}`, params: { spec: item.spec } };
+    if (item.type === "palette") return { key: `palette:${JSON.stringify(item)}`, params: { palette: item } };
+    return null;
+  }
+
+  _animSync() {
+    const a = (this._anim ||= { key: "", data: null, last: -1, raf: 0, vis: true, t0: 0, cache: new Map() });
+    const v = this._v;
+    const tgt = this._framesOk === false || !v || v.offline || typeof this._hass?.callWS !== "function" ? null : this._animTarget(v);
+    const key = tgt ? tgt.key : "";
+    if (key === a.key) return;
+    this._animStop();
+    a.key = key;
+    if (!tgt) {
+      if (v) this._paintStage(v);
+      return;
+    }
+    this._framesGet(tgt).then((data) => {
+      if (a.key !== key) return;
+      a.data = data;
+      if (data) this._animStart();
+      if (this._v) this._paintStage(this._v);
+    });
+  }
+
+  _framesGet(tgt) {
+    const cache = this._anim.cache;
+    let p = cache.get(tgt.key);
+    if (!p) {
+      p = this._hass
+        .callWS({ type: "librevee/effects/frames", entity_id: this._map.primary, ...tgt.params })
+        .then((res) => this._framesNorm(res))
+        .catch((err) => {
+          if (err?.code === "unknown_command" || err?.code === "not_loaded") this._framesOk = false;
+          cache.delete(tgt.key);
+          return null;
+        });
+      if (cache.size >= 24) cache.delete(cache.keys().next().value);
+      cache.set(tgt.key, p);
+    }
+    return p;
+  }
+
+  _framesNorm(res) {
+    const rgb = (f) => (Array.isArray(f) ? f.map((c) => (typeof c === "string" ? hexToRgb(c) : readRgbList(c)) || [0, 0, 0]) : null);
+    const list = (x) => (Array.isArray(x) ? x.slice(0, 600).map(rgb).filter((f) => f && f.length) : []);
+    const frames = list(res?.frames);
+    if (!frames.length) return null;
+    const ripple = list(res?.ripple);
+    const fps = clamp(Number(res.fps) || 10, 1, 60);
+    const loop = Number(res.loop_ms) > 0 ? Number(res.loop_ms) : (frames.length / fps) * 1000;
+    return { frames, ripple: ripple.length ? ripple : null, loop, approximate: Boolean(res.approximate) };
+  }
+
+  _animStart() {
+    const a = this._anim;
+    if (!a?.data) return;
+    a.last = -1;
+    this._animFrame(0);
+    if (a.data.frames.length < 2 || this._reduced) return;
+    if (!this._io && typeof IntersectionObserver === "function") {
+      this._io = new IntersectionObserver((es) => {
+        a.vis = es[es.length - 1].isIntersecting;
+        if (a.vis) this._animLoop();
+        else this._animHalt();
+      });
+      this._io.observe(this._r.stage);
+    }
+    this._animLoop();
+  }
+
+  _animLoop() {
+    const a = this._anim;
+    if (a.raf || !a.data || !a.vis || this._reduced || a.data.frames.length < 2) return;
+    let lastT = 0;
+    const step = (t) => {
+      a.raf = requestAnimationFrame(step);
+      if (t - lastT < 33) return;
+      lastT = t;
+      const d = a.data;
+      if (!d) return;
+      const k = Math.floor(((Math.max(t - a.t0, 0) % d.loop) / d.loop) * d.frames.length);
+      if (k !== a.last) this._animFrame(k);
+    };
+    a.t0 = performance.now();
+    a.raf = requestAnimationFrame(step);
+  }
+
+  _animHalt() {
+    const a = this._anim;
+    if (a?.raf) cancelAnimationFrame(a.raf);
+    if (a) a.raf = 0;
+  }
+
+  _animStop() {
+    const a = this._anim;
+    if (!a) return;
+    this._animHalt();
+    a.data = null;
+    a.last = -1;
+  }
+
+  _animApply() {
+    const a = this._anim;
+    if (a?.data && a.key) this._animFrame(Math.max(a.last, 0));
+  }
+
+  // Paint one frame on the drawing: segment colours, the ripple colours and the room glow.
+  _animFrame(k) {
+    const a = this._anim;
+    const d = a?.data;
+    const v = this._v;
+    if (!d || !v) return;
+    a.last = k;
+    const art = this._r.art;
+    const set = (key, val) => art.style.setProperty(key, val);
+    const f = d.frames[k % d.frames.length];
+    const n = this._segN;
+    for (let i = 0; i < n; i++) set(`--c${i}`, cssRgb(f[Math.min(f.length - 1, Math.floor((i * f.length) / n))]));
+    const st = glowStrength(v.bri);
+    const avg = [0, 1, 2].map((ch) => Math.round(f.reduce((s, c) => s + c[ch], 0) / f.length));
+    let glowA = "transparent";
+    let glowB;
+    if (this._model === "h6072") {
+      set("--bar-op", String(st));
+      set("--aura", String(0.6 * st));
+      glowA = cssRgb(avg, 0.3 * st);
+      glowB = cssRgb(avg, 0.34 * st);
+    } else {
+      set("--side-op", String(st));
+      if (d.ripple) {
+        const rf = d.ripple[k % d.ripple.length];
+        const [b, c] = rf.length > 2 ? [rf[1], rf[2]] : rippleTriad(rf[0]);
+        set("--rip-a", cssRgb(rf[0]));
+        set("--rip-b", cssRgb(b));
+        set("--rip-c", cssRgb(c));
+        set("--rip-op", String(st));
+        glowA = cssRgb(rf[0], 0.3 * st);
+      }
+      glowB = cssRgb(avg, 0.26 * st);
+    }
+    this._r.stage.style.setProperty("--glow-a", glowA);
+    this._r.stage.style.setProperty("--glow-b", glowB);
   }
 
   _editLook(kind, name) {
@@ -3999,9 +4469,15 @@ class LibreveeLightCard extends HTMLElement {
     this._update();
   }
 
+  // The Uplighter drawing is cropped to its head and projection in Studio, where the stage is short.
+  _paintArtView() {
+    if (this._model === "h60b0" && this._r?.art) this._r.art.setAttribute("viewBox", this._tab === "studio" ? "30 4 260 190" : "0 0 320 520");
+  }
+
   _selectTab(key) {
     this._tab = key;
     this._paintTabs();
+    this._paintArtView();
     if (this._v) {
       if (key === "studio") this._updateStudio(this._v);
       else if (key === "scenes") this._updateExplore(this._v, false);
@@ -4037,6 +4513,27 @@ class LibreveeLightCard extends HTMLElement {
         break;
       case "idea-theme":
         this._pickTheme(t.dataset.theme);
+        break;
+      case "pv-tile": {
+        const name = t.dataset.name;
+        const item = t.dataset.src === "govee" ? { type: "scene", name } : { type: "look", name, kind: t.dataset.kind };
+        this._pvStart(item, name).then((res) => {
+          if (res === "unsupported") this._toast("Preview needs a newer Librevee");
+        });
+        break;
+      }
+      case "pv-keep":
+        this._pvKeep();
+        break;
+      case "pv-stop":
+        this._pvStop();
+        break;
+      case "pal-preview":
+        this._palPreview();
+        break;
+      case "look-preview":
+        this._closeSheet();
+        this._pvStart({ type: "look", name: sheet.name, kind: sheet.kind }, sheet.name);
         break;
       case "again":
         this._draft?.again?.();
