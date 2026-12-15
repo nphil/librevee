@@ -2,6 +2,8 @@
 
 This guide walks through compiling [`esphome/librevee-h7131.yaml`](../esphome/librevee-h7131.yaml) in **ESPHome Device Builder**, packaging the compiled binary with [`tools/prepare_esphome_ota.py`](../tools/prepare_esphome_ota.py), flashing your Govee H7131 **wirelessly with zero disassembly**, and keeping it updated over Wi-Fi afterwards.
 
+> The H6072 Lyra lamp has its own ESPHome build, [`esphome/librevee-h6072.yaml`](../esphome/librevee-h6072.yaml) with the `librevee_lamp` component. It uses the same packager and flash-slot rules as below but is built and packaged only, not installed: see [H6072 build](devices/esphome-lamps.md#h6072-build) for files, first-boot checklist and return to stock.
+
 ---
 
 ## 1. Compile in ESPHome Device Builder

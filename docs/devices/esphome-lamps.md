@@ -1,6 +1,6 @@
 # ESPHome on the lamp Wi-Fi module
 
-**Design only. Keep both lamps stock for now.** A lamp has two computers. Replace only the Realtek network module; leave the light controller in charge of LEDs, motor, physical controls, Bluetooth, saved settings and effect playback. This is not a replacement for every stock service. If vendor cloud, an existing Matter pairing or a Realtek Bluetooth gateway must keep working, do not migrate.
+**Keep both lamps stock until a spare has passed the gates below.** The H6072 firmware is built and packaged but not installed anywhere: see [H6072 build](#h6072-build). The H60B0 is design only. A lamp has two computers. Replace only the Realtek network module; leave the light controller in charge of LEDs, motor, physical controls, Bluetooth, saved settings and effect playback. This is not a replacement for every stock service. If vendor cloud, an existing Matter pairing or a Realtek Bluetooth gateway must keep working, do not migrate.
 
 | Board | Evidence | Decision |
 |---|---|---|
@@ -99,3 +99,115 @@ All items are **planned**, not results. Automated tests use only a simulator or 
 3. **Compatibility on loopback:** use the existing `tests/fake_lamp.py` / `tests/lamp_harness.py` client scenarios against the proposed UDP adapter. Verify identity, 4002 routing, no write replies, all ordinary commands, unchanged `assumed_state`, 12-frame snapshot, split 18-frame scene, queue supersession and simultaneous native/manual stop. Test malformed or unsupported input, queue/RAM exhaustion, absent controller and loss of clock.
 4. **Player and updater simulation:** measure scheduled versus emitted frames at 30/45/50 Hz with jitter, missing packets, variable wake and competing polls. Verify bounded memory, no catch-up and prompt exit/off. On synthetic flash maps simulate interrupted erase/write/header commit and bad updates in both slot directions; assert no protected-byte changes. Reject the generic CM layout explicitly.
 5. **Separate future bench approval:** passively record both UART directions and candidate wake at stock boot, physical input, BLE, schedules, stream entry/exit and controller restart. Correlate UDP arrival, handler time, UART start/end, controller reply and visible output. Redact captures before making fixtures. Only after the recovery gates, compare on a spare with the same AP and client: cached poll p50/p90/p99, loss, frame gaps and visible smoothness, then controller-native effects, power restoration and actual stock rollback. No claim of feature parity until these checks pass per model.
+
+## H6072 build
+
+**Built and packaged. Not installed on any lamp.** The design above stays binding: installing still needs the [installation gates](#installation-gates-and-rollback) (spare lamp, independent recovery route, two matching flash reads). The build only gives you something concrete to carry through them.
+
+### Files
+
+| File | Purpose |
+|---|---|
+| [`esphome/librevee-h6072.yaml`](../../esphome/librevee-h6072.yaml) | Copy-paste ESPHome config like the heater's. `!secret` placeholders only: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `h6072_backup_token` (16–64 characters of `A-Za-z0-9_-`). Board `generic-rtl8720cf-2mb-896k`, UART0 on PA14 TX / PA13 RX at 115200 8N1, `wifi: power_save_mode: none`, encrypted API and OTA, `logger: baud_rate: 0`, web server off. |
+| `components/librevee_lamp/lamp_core.h` | Portable core, no ESPHome dependency: frame codec and parser, `C0`/`C1`/`C2`/`C3`/`CF` decoders, base64, the strict LAN JSON reader, LAN-to-controller translation. Host-tested. |
+| `components/librevee_lamp/librevee_lamp.{h,cpp}` | ESPHome adapter: UART link, boot handshake, replies, LAN sockets, diagnostics. |
+| `components/librevee_lamp/flash_backup.{h,cpp}` | Read-only flash backup over HTTP. |
+| `components/librevee_lamp/{__init__,binary_sensor,text_sensor,button}.py` | YAML schema and entities. |
+| `tests/test_lamp_core.py`, `tests/firmware/sim_lamp_core.cpp` | Builds `lamp_core.h` for the host and checks framing, resynchronisation, decoders and every LAN write against frames `custom_components/librevee/frames.py` and `lan.py` really produce. |
+
+**Inferred, not observed on this lamp:** the `ota1`/`ota2` addresses (copied from the heater's map), UART0 on PA14/PA13 (taken from the stock firmware's code, wiring not checked), and that the controller tolerates the replacement Wi-Fi software string (`wifi_version_soft`, default `9.00.01`).
+
+### Flash map choices
+
+- `ota1 0x00C000+0xE0000`, `ota2 0x0EC000+0xE0000`: as the heater, same size as the stock slot ceiling.
+- **`kvs 0x1F8000+0x7000`** instead of LibreTiny's default `0x1F8000+0x8000`. The default would also take `0x1FF000`, where the stock SDK keeps its Wi-Fi restore data. ESPHome's preferences store formats its whole area on first boot, so what stock keeps in `0x1F8000–0x1FEFFF` is **unknown and will be erased**: take the flash backup before first use, and check that range in it. If it holds anything, stop and move the store.
+- **`tail 0x1FF000+0x1000`** is declared only so LibreTiny's root partition spans the whole 2 MB (`FLASH_ROOT_LENGTH=0x200000`; without it, `lt_flash_read` stops at `0x1FF000` and the backup would miss that sector). Nothing writes it.
+
+### Build and package
+
+```bash
+cp esphome/librevee-h6072.yaml /tmp/h6072/ && cd /tmp/h6072      # plus a secrets.yaml with the four keys above
+esphome compile librevee-h6072.yaml                              # ~2 min with a warm toolchain
+python3 tools/prepare_esphome_ota.py \
+  .esphome/build/librevee-h6072/.pioenvs/librevee-h6072/image_firmware_is.0x00C000.bin \
+  --out firmware/librevee-h6072-esphome.ota.bin --serial 20700
+```
+
+For a local component checkout, replace the `external_components` block with `type: local`, `path: <repo>/components`. Result of the 2026-12-15 build (ESPHome 2026.11.3, LibreTiny 1.14.0):
+
+| | Bytes | vs slot `0x0E0000` (917,504) |
+|---|---|---|
+| ESPHome H6072 image, packaged (`--serial 20700`) | **578,692** (`0x08D484`) | 338,812 free; all sub-image hashes, `ota_signature` and trailing sum32 OK |
+| Stock 2.06.02 image, for comparison | 770,500 | 147,004 free |
+
+Static RAM 13,417 of 262,144 bytes. `firmware/*.bin` is git-ignored. The packaged serial (`20700`) is above the stock `20602`; later ESPHome builds carry a LibreTiny timestamp serial that is far larger, so an update never needs repackaging.
+
+### What stage 1 does (default)
+
+Passive and bounded. It parses every controller frame (`55 01 len cmd payload sum8`, length ≥ 1016 refused before copying, 500 ms frame timeout, resynchronises inside corrupt data) and counts bad length, bad checksum, timeouts, junk bytes, unknown and ignored commands. Payloads are never logged unless `log_payloads: true` (private bench captures).
+
+- **Boot handshake** (`boot_handshake: true`, the documented observed boot order, not a proven requirement): `A8` versions + Wi-Fi MAC after 1 s; `81` identity request every 2 s from 2 s until `C0` arrives (then every 30 s after 15 tries); one `82` state read once identity is known, repeated at 500 ms ×3 then 10 s / 60 s while no `C1` has arrived. Reads only.
+- **Answers** (`answer_requests: true`): `CE`→`AE 01`; `C8`→`A8`; `CC`→`AC 00` (no cloud); supported `CF` (4/6/7-byte versions 1/2/3)→`AF 01`; `CA`→`AA` and `13`→`23` only when `time_id` has a valid clock; link-change pushes `AC 00/01` only if `CF` asked for them.
+- **Never done:** driving any GPIO (a `CF` wake request is logged, counted and **not acknowledged**); acknowledging or emulating provisioning, reset, base URL, GID, Matter, HTTP upload (`C4 C5 C6 CB D0 D1 F1`); retrying or replaying a write; unsolicited writes. `boot_handshake: false` with `answer_requests: false` sends nothing at all.
+- **Controller link ok:** true after a valid frame has arrived and no read of ours has stayed unanswered for `link_timeout` (30 s). Silence alone does not drop it (no periodic ping exists on the stock side); set `state_poll_interval` (≥ 5 s) to poll with `82` if the first-boot checks show the controller does not push state.
+- **Entities:** binary sensor `Controller Link OK`; diagnostic text sensors `Controller Version` (`H6072 BLE hw … sw …`), `Device ID` (disabled by default), `Reported Light State`, `Controller Link Stats`, `Flash Backup Status`; button `Start Flash Backup`.
+
+### What stage 2 does (`lan_api: true`, default off)
+
+Needs `boot_handshake: true`. UDP 4001 (also joined to multicast `239.255.255.250`, re-joined after reconnect) and 4003; replies go to the sender's IP on port 4002. Datagram ≤ 1024 bytes, whole document must be valid JSON of the `msg.cmd`/`msg.data` shape; duplicate `cmd`/`value`/colour keys, truncation, trailing bytes, `\u` escapes, float or string numbers where an integer is required are refused.
+
+| LAN message | Reply | Controller frame |
+|---|---|---|
+| `scan` | `ip`, `device`, `sku`, `bleVersionHard/Soft`, `wifiVersionHard/Soft` (needs a valid, SKU-matching identity) | none |
+| `devStatus` / `status` / `online` | last valid snapshot (`status.pt` = cached `03` blob, else `uwEAsgAI`); nothing until identity, state and link are all good | none |
+| `turn.value` 0/1 | none | `86` |
+| `brightness.value` 1..100 | none | `87` |
+| `colorwc` | none | `88 R G B Khi Klo`; RGB 0..255 **or** Kelvin 2000..9000, never both, never all zero |
+| `ptReal.command[]` | none | one `83`: each entry exactly 20 bytes, inner XOR valid, first byte `33`, `A3` or `AA` (other families refused), ≤ 50 entries |
+| `razer.pt` | none | `30` after `BB len op data xor` validation (ops `B0`, `B1`, `B3`); an unsent `B0` is replaced by a newer one; a stream that goes quiet for `razer_idle_timeout` (10 s) gets one exit packet |
+
+Writes are refused (and counted) until identity, a `C1` state and the link are good. Frames go out through a bounded queue (16 items / 4 KB) with 20 ms spacing, never retried. `package_test*` is not implemented. The Librevee integration's 150 ms pacing stays the client's job. Allow only your Home Assistant host at the network boundary: the LAN API has no authentication.
+
+### Flash backup helper
+
+Configure `flash_backup:` (token, port 8099, window 10 min), press **Start Flash Backup** (or enable the button's entity in Home Assistant). For the window the lamp serves `GET /flash.bin?token=…` (or `Authorization: Bearer …`), streams all 2 MB with `lt_flash_read` in 1 KB chunks, supports `Range: bytes=N-` to resume, closes after five bad tokens, and publishes the CRC32 and SHA-256 of a complete transfer in `Flash Backup Status`. Read-only. Download twice and compare the two files and both hashes.
+
+```bash
+curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
+curl -o b.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
+cmp a.bin b.bin && sha256sum a.bin      # must match the SHA-256 in Flash Backup Status
+```
+
+### First-boot checklist
+
+Do these in order on the spare; stop at the first failure.
+
+1. Boots, joins Wi-Fi, ESPHome API connects. (The stock controller keeps working on its own: check the physical lamp controls and Bluetooth.)
+2. **Flash backup saved:** run the helper twice, `cmp` the files, hashes match, keep `a.bin` offline. Check `0x1F8000–0x1FEFFF` in it before trusting the relocated preferences store, and read the real partition table / active slot from it to confirm the inferred `ota1`/`ota2` map.
+3. `Controller Link OK` turns on within about a minute (otherwise: UART pins, baud rate or controller behaviour; see open questions).
+4. `Controller Version` reads `H6072 BLE hw <x> sw <y>` with the lamp's own controller versions. A different SKU keeps the LAN API off by design.
+5. `Controller Link Stats`: `badsum`, `badlen`, `tmo`, `junk`, `unk` stay near zero; `ign` and `wake` show what the controller asks for that is not supported.
+6. `Reported Light State` follows the physical lamp when it is switched on, dimmed or recoloured. If it does not change until a read, set `state_poll_interval`.
+7. Only now set `lan_api: true`, compare a private stock `scan` reply with this firmware's (`device` string and separators must match byte for byte), then run the Librevee integration against it.
+
+### Return to stock
+
+The stock image repackaged with a serial above anything installed goes back through ESPHome's own OTA, like any other update:
+
+```bash
+python3 tools/prepare_esphome_ota.py firmware/H6072_RTL8720CF_HW1.02.00_SW2.06.02_OTA.bin \
+  --out firmware/H6072_stock_for_esphome_ota.bin --serial 99999999
+# then upload it with ESPHome (esphome upload <yaml> --device <ip> --file <that file>) or Device Builder's file upload
+```
+
+The repackaged file was checked offline (770,500 bytes, all hashes OK, serial 99999999); **uploading it through ESPHome's OTA has not been tried**. It restores the stock *application* only. `0x1F8000–0x1FEFFF` stays as ESPHome formatted it; restoring that range, or anything else, from the backup needs the wired route.
+
+### Open questions (need the lamp)
+
+- Controller behaviour with replacement versions (`A8`, `9.00.01`) or without `AC`/`A8`; whether it needs `AC`/`AF` at all.
+- Whether `C1` is pushed on local changes or only in answer to `82`.
+- Whether the controller sends `CF` with wake enabled and on which pin (never driven; request unacknowledged, effect unknown).
+- Real flash map and active slot; contents of `0x1F8000–0x1FEFFF`; real UART pins on the board.
+- Whether unanswered `64`→`84` upload results make the controller loop.
+- Multicast join and scan reply timing on the RTL8720CF driver; whether `power_save_mode: none` is honoured.
+- Whether the `device` string produced from `C0` equals the stock scan's.
