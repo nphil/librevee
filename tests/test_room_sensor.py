@@ -9,7 +9,12 @@ from types import SimpleNamespace
 from typing import Any
 import unittest
 
-from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, STATE_UNAVAILABLE, UnitOfTemperature
+from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
+    EVENT_HOMEASSISTANT_STARTED,
+    STATE_UNAVAILABLE,
+    UnitOfTemperature,
+)
 from homeassistant.core import CoreState, HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -139,6 +144,22 @@ class RoomSensorTest(unittest.IsolatedAsyncioTestCase):
         reloaded = RoomSensorLinks(self.hass)
         await reloaded.async_load()
         self.assertEqual(reloaded.get(CLIMATE)["sensor_entity_id"], "sensor.plant_room_temperature")
+
+    async def test_link_loaded_during_startup_is_sent_once_started(self) -> None:
+        await self.links.async_set(CLIMATE, ROOM)
+        await self._settle()
+        count = len(self.sent)
+        self.hass.set_state(CoreState.starting)
+        booting = RoomSensorLinks(self.hass)
+        await booting.async_load()
+        await self._settle()
+        self.assertEqual(len(self.sent), count)  # nothing before Home Assistant has started
+
+        self.hass.set_state(CoreState.running)
+        self.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await self._settle()
+        self.assertEqual(len(self.sent), count + 1)
+        self.assertAlmostEqual(self.sent[-1], 19.0, places=3)
 
     def test_unusable_readings_become_nan(self) -> None:
         def state(value: str, attrs: dict[str, Any]) -> Any:

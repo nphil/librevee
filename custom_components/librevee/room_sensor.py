@@ -83,7 +83,8 @@ class RoomSensorLinks:
         if self.hass.state is CoreState.running:
             self._push_all()
         else:
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, lambda _e: self._push_all())
+            # A plain lambda would run in a worker thread; _push_all must run on the event loop.
+            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, callback(lambda _e: self._push_all()))
 
         @callback
         def _registry_updated(event: Event[er.EventEntityRegistryUpdatedData]) -> None:

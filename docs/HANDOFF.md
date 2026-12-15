@@ -19,6 +19,7 @@ On the original checkout, also read `captures/HANDOFF.md` (private, intentionall
 - **v0.4.0** (`9d92aa1`): first lamp integration, card, AI looks, palettes, temporary previews and native effects.
 - **v0.4.1** (`a6b63a1`): Uplighter redraw, zone-state and card/backend corrections. The card uses the integration version in its resource URL. Check the loaded integration, downloaded package and browser resource separately.
 - **v0.4.2**: sticky preview and selection-glow styling (`339079a`) and experimental H6095 support with its basic card (`c42deca`, `a1f051b`). Firmware research is separate from HA releases.
+- **v0.4.3**: card titles carry the room, an off lamp's brightness reads "Off", the docked mini preview survives the card being re-attached, and the heater room-sensor push at Home Assistant start runs on the event loop (it raised a thread-safety error on every restart before).
 - **Firmware checkpoints**: Lyra component and simulator `a75b5b3`, `83e5cb7`; initial Uplighter build and Matter study `b10e093`; offline stock re-install study `067ff39`; controller simulator milestones `65ccc41`, `a4c9a95`, `2f771ac`; Uplighter Wi-Fi profile (zones, own boot order, `E3`-gated direct frames and microphone) `085af48`. The packaged Uplighter image was built from the local checkout before that commit; rebuild from `085af48` before comparing.
 
 ## Working behaviour to preserve

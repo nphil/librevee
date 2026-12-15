@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.2.1";
+const CARD_VERSION = "0.2.2";
 const CARD_TAG = "librevee-light-card";
 
 const MODELS = {
@@ -487,6 +487,15 @@ function pickPrimary(hass, config) {
   if (withScenes.length) return withScenes[0];
   const own = lights.filter((eid) => reg[eid]?.platform === "librevee" && !/_(ripple|side|bottom)$/.test(eid));
   return own[0] || "";
+}
+
+// Home Assistant shows a device as "Floor Lamp" when its room is implied; two lamp cards on one view
+// would then carry the same title. Put the room first unless the name already starts with it.
+function lampTitle(hass, eid, name) {
+  if (!name) return name;
+  const ent = hass?.entities?.[eid];
+  const area = hass?.areas?.[ent?.area_id || hass?.devices?.[ent?.device_id]?.area_id]?.name;
+  return area && !name.toLowerCase().startsWith(area.toLowerCase()) ? `${area} ${name}` : name;
 }
 
 // Map every role to an entity id. Siblings come from exact `<lamp>_<suffix>` ids first, then from the
@@ -2216,6 +2225,12 @@ class LibreveeLightCard extends HTMLElement {
     this._render(false);
   }
 
+  // Home Assistant detaches and re-attaches cards (view switch, layout change). disconnectedCallback
+  // drops the observers and timers; nothing would bring them back until the lamp's state next changes.
+  connectedCallback() {
+    if (this._built) this._render(true);
+  }
+
   disconnectedCallback() {
     window.clearTimeout(this._optTimer);
     window.clearTimeout(this._ui.toastTimer);
@@ -2425,7 +2440,7 @@ class LibreveeLightCard extends HTMLElement {
       label: "Brightness",
       min: 1,
       max: 100,
-      format: (v) => `${Math.round(v)}%`,
+      format: (v) => this._briText(v),
       onInput: (v) => this._setBrightness(v),
       onChange: (v) => this._setBrightness(v),
     });
@@ -2460,8 +2475,14 @@ class LibreveeLightCard extends HTMLElement {
     r.glow.style.setProperty("--bg", lit ? cssRgb(v.rgb, 0.35 + 0.65 * (v.bri / 100)) : "transparent");
     r.glow.style.setProperty("--glow", lit ? cssRgb(v.rgb, 0.55 * (v.bri / 100)) : "transparent");
     r.glow.classList.toggle("is-off", !lit);
+    this._briOff = !v.bri;
     this._briLight.set(v.bri || 1);
     this._pickLight.sync({ mode: "color", rgb: v.rgb, kelvin: null, range: MODELS[this._model].kelvin, allowColor: true, allowWhite: false });
+  }
+
+  // An off lamp has no brightness to show; the slider rests at its lowest step and says "Off".
+  _briText(v) {
+    return this._briOff && v <= 1 ? "Off" : `${Math.round(v)}%`;
   }
 
   _tabsAvailable() {
@@ -2767,7 +2788,7 @@ class LibreveeLightCard extends HTMLElement {
       label: "Brightness",
       min: 1,
       max: 100,
-      format: (v) => `${Math.round(v)}%`,
+      format: (v) => this._briText(v),
       onInput: (v) => this._setBrightness(v),
       onChange: (v) => this._setBrightness(v),
     });
@@ -2934,7 +2955,8 @@ class LibreveeLightCard extends HTMLElement {
       const c = o || real;
       cols.push({ rgb: c || fallback, known: Boolean(c) });
     }
-    return { main, offline, on, bri, kelvin, mode, rgb, zones, scene, cols, fallback, name: this._config.name || a.friendly_name || MODELS[this._model].title };
+    const name = this._config.name || lampTitle(this._hass, this._map.primary, a.friendly_name) || MODELS[this._model].title;
+    return { main, offline, on, bri, kelvin, mode, rgb, zones, scene, cols, fallback, name };
   }
 
   // ----- update -----
@@ -3141,6 +3163,7 @@ class LibreveeLightCard extends HTMLElement {
       const off = !tv.on;
       r.target.innerHTML = `<span>${off ? `${ZONES.find((z) => z.key === t).label} is off. Changing it switches it on.` : `Changing <b>${ZONES.find((z) => z.key === t).label.toLowerCase()}</b> only`}</span><button type="button" class="ll-btn" data-act="zone-all">Whole lamp</button>`;
     }
+    this._briOff = !tv.bri;
     this._briLight.set(tv.bri || 1);
     const range = M.kelvin;
     const allowColor = t === "all" || ZONES.find((z) => z.key === t).rgb;
