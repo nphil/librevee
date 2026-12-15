@@ -12,11 +12,13 @@
  *   - Hero: a hardware-authentic SVG of the real lamp that mirrors live state (per-segment colours,
  *     ripple animation at the set speed, downlight beam). It sits on a night-room stage so light reads
  *     the same in light and dark themes. Tapping the drawing selects zones and segments.
- *   - One accent (soft indigo) for selection and primary actions; all other colour comes from the lamp.
+ *   - One accent (the HA theme's primary colour, with a contrast-picked ink) for selection and primary actions; all other colour comes from the lamp. Surfaces, text, borders, radii and blur come from HA theme variables; the card adds no border or shadow of its own.
  *   - Four tabs keep a phone calm: Light, Explore, Studio, Music. Wide cards put the drawing beside them.
+ *     Light reads in the order people use it: brightness, a Scenes rail (Surprise me first, then the
+ *     running scene, favourites, recent, a few more; "See all" opens Explore), zones, then colour.
  *   - Explore is a gallery with sources: Govee scenes (catalogue categories, pictures when the
- *     integration provides them), My looks (saved, with rename, replace, delete) and Community
- *     (shared effects; a ready slot with sign-in and empty states). Tap a tile to play it on the lamp.
+ *     integration provides them), My looks (saved, with rename, replace, delete) and Palettes
+ *     (free online colour palettes and gradients, tried live on the lamp with a motion choice, saved as a look).
  *   - Studio is the creator. Every change plays on the lamp at once (the lamp is the preview). H60B0:
  *     pick a layer (ripple, side ring, bottom), colour it, set ripple speed, paint ring segments.
  *     Both lamps: gradients, palette ideas made from your colour, reverse and shift. Then name it
@@ -24,7 +26,7 @@
  *   - Two paths into Studio. Simple: "Start here" has Surprise me, a mood field, ideas that fit the
  *     day (a holiday that is close, the hour, the season) and colours from a photo. A result lands in
  *     the editor below, already on the lamp, with Save, Try another and Undo. Deep: the manual
- *     editor. Themes (moods, seasons, holidays) are a rail in Explore with matching Govee scenes,
+ *     editor, folded behind "Build it by hand" (it opens when a segment or zone is tapped in the drawing). Themes (moods, seasons, holidays) are a rail in Explore with matching Govee scenes,
  *     ready-made palettes and "Make me one".
  *   - AI is optional. The card asks the integration over WebSocket `librevee/ai/generate` (see
  *     docs/ai-effects.md) with apply: false, mode surprise|theme|prompt, and plays the answer itself
@@ -42,8 +44,8 @@
  * role can be pinned with `entities:` in the card config.
  * Services used: light.turn_on/turn_off, switch.turn_on/turn_off, select.select_option,
  * number.set_value, button.press, librevee.set_segments, librevee.save_look (from_current),
- * librevee.rename_look, librevee.delete_look. Community uses the optional WebSocket commands
- * librevee/community/search and librevee/community/save (see COMMUNITY below), and `librevee/ai/generate`.
+ * librevee.rename_look, librevee.delete_look. Palettes use the optional WebSocket command
+ * librevee/palettes/search (see PALETTES below) plus librevee/ai/apply and librevee/ai/save for motion, and `librevee/ai/generate`.
  * Attributes read: scene select `categories` ({category: [scene names]}) and optional `icons`
  * ({scene name: image url}); look selects optional `previews` ({look name: [[r,g,b], ...]}); the
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
@@ -147,6 +149,7 @@ const ICONS = {
   bookmark: '<path d="M7 4h10v16l-5-3.6L7 20z"/>',
   image: '<rect x="4" y="5" width="16" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4.5 17l4.5-4 3.5 3 3-2.5 4.5 3.5"/>',
   chevL: '<path d="M14.5 5.5L8 12l6.5 6.5"/>',
+  chevR: '<path d="M9.5 5.5L16 12l-6.5 6.5"/>',
   sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   bars: '<path d="M6 5h12v3H6zM6 10.5h12v3H6zM6 16h12v3H6z"/>',
   history: '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
@@ -165,6 +168,7 @@ const ICONS = {
   rotate: '<path d="M19 12a7 7 0 1 1-2.2-5.1M19 4v4h-4"/>',
   flip: '<path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4"/>',
   globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>',
+  palette: '<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.2 0 1.9-.9 1.9-1.8 0-.5-.2-.9-.5-1.3-.3-.4-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16.5a4 4 0 0 0 4-4c0-4-3.8-7.2-8.5-7.2z"/><path d="M7.6 11.5h.01M10 7.8h.01M14.4 7.8h.01"/>',
   user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/>',
   play: '<path d="M8 5.5v13l11-6.5z"/>',
   heart: '<path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.5 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z"/>',
@@ -282,12 +286,99 @@ function hsvToRgb(h, s, v) {
   return [r + m, g + m, b + m].map((n) => Math.round(clamp(n, 0, 1) * 255));
 }
 
+// Colours blend in OKLab so a magenta-to-teal gradient does not go muddy in the middle.
+function toLab([r, g, b]) {
+  const f = (c) => {
+    c /= 255;
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  [r, g, b] = [f(r), f(g), f(b)];
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
+}
+
+function fromLab([L, a, b]) {
+  const l = Math.pow(L + 0.3963377774 * a + 0.2158037573 * b, 3);
+  const m = Math.pow(L - 0.1055613458 * a - 0.0638541728 * b, 3);
+  const s = Math.pow(L - 0.0894841775 * a - 1.291485548 * b, 3);
+  const lin = [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s];
+  return lin.map((c) => {
+    c = clamp(c, 0, 1);
+    return Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055));
+  });
+}
+
+function mixRgb(a, b, f) {
+  const A = toLab(a);
+  const B = toLab(b);
+  return fromLab(A.map((c, k) => c + (B[k] - c) * f));
+}
+
+// Evenly spaced stops, t from 0 to 1.
 function sampleStops(stops, t) {
   if (stops.length === 1) return stops[0];
   const x = clamp(t, 0, 1) * (stops.length - 1);
   const i = Math.min(stops.length - 2, Math.floor(x));
-  const f = x - i;
-  return stops[i].map((c, k) => Math.round(c + (stops[i + 1][k] - c) * f));
+  return mixRgb(stops[i], stops[i + 1], x - i);
+}
+
+// Stops with positions: [{p: 0..1, rgb}].
+function sampleAt(pts, t) {
+  if (t <= pts[0].p) return pts[0].rgb;
+  for (let i = 1; i < pts.length; i++) {
+    if (t <= pts[i].p) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      return b.p === a.p ? b.rgb : mixRgb(a.rgb, b.rgb, (t - a.p) / (b.p - a.p));
+    }
+  }
+  return pts[pts.length - 1].rgb;
+}
+
+// One palette from the integration, whatever the source: {id, title, source, tags, attribution, likes, kind, stops, colors}.
+// "gradient" items carry positioned stops; "swatches" are a few flat colours.
+function palNorm(it) {
+  if (!it || it.id == null) return null;
+  const toRgb = (c) => (typeof c === "string" ? hexToRgb(c) : readRgbList(c));
+  let stops = (Array.isArray(it.stops) ? it.stops : [])
+    .map((s) => (Array.isArray(s) ? { p: Number(s[0]), rgb: toRgb(s[1]) } : { p: Number(s?.pos ?? s?.p), rgb: toRgb(s?.hex ?? s?.color) }))
+    .filter((s) => s.rgb && Number.isFinite(s.p))
+    .sort((a, b) => a.p - b.p);
+  const colors = (Array.isArray(it.colors) ? it.colors : []).map(toRgb).filter(Boolean);
+  let kind = "gradient";
+  if (stops.length > 1) {
+    const lo = stops[0].p;
+    const hi = stops[stops.length - 1].p;
+    stops = stops.map((s) => ({ p: hi > lo ? (s.p - lo) / (hi - lo) : 0, rgb: s.rgb }));
+  } else if (colors.length) {
+    kind = "swatches";
+    stops = [];
+  } else return null;
+  return {
+    id: String(it.id),
+    title: String(it.title || it.name || "Palette").slice(0, 60),
+    source: String(it.source || ""),
+    tags: (Array.isArray(it.tags) ? it.tags : []).map(String).slice(0, 4),
+    attribution: String(it.attribution || ""),
+    likes: it.likes != null ? Number(it.likes) : null,
+    kind,
+    stops,
+    colors: kind === "gradient" ? Array.from({ length: 5 }, (_, i) => sampleAt(stops, i / 4)) : colors.slice(0, 8),
+  };
+}
+
+// The flat colours the lamp is given: a gradient is cut into 8 even stops, swatches stay as they are.
+function palStops(p) {
+  return p.kind === "gradient" ? Array.from({ length: 8 }, (_, i) => sampleAt(p.stops, i / 7)) : p.colors;
+}
+
+// CSS for a tile: a smooth strip for gradients, flat bands for swatches.
+function palCss(p) {
+  if (p.kind === "gradient") return `linear-gradient(90deg, ${p.stops.map((s) => `${cssRgb(s.rgb)} ${(s.p * 100).toFixed(1)}%`).join(", ")})`;
+  const n = p.colors.length;
+  return `linear-gradient(90deg, ${p.colors.map((c, i) => `${cssRgb(c)} ${((i / n) * 100).toFixed(2)}% ${(((i + 1) / n) * 100).toFixed(2)}%`).join(", ")})`;
 }
 
 function cssRgb(rgb, alpha) {
@@ -428,140 +519,181 @@ function throttle(fn, ms) {
 // Colours reach the drawings through CSS variables on the <svg> (--c0.., --rip-a, --bot ...), so a
 // state change never rebuilds the markup.
 
-// H6072 Lyra: white cylinder base, slim aluminium pole that is the light bar itself.
-// `order` "bottom" means segment 1 is at the bottom of the bar.
+// H6072 Lyra: a very slim black pole with the light strip in a narrow channel, on a round puck base.
+// The strip itself is a thin bright line; most of the colour is the soft glow it throws on the wall
+// behind. The 8 segments run as one smooth vertical gradient along the line and in the glow.
+// `order` "bottom" means segment 1 is at the bottom.
 function heroLyra(n, order) {
-  const y0 = 28;
-  const y1 = 336;
+  const y0 = 30;
+  const y1 = 352;
   const h = (y1 - y0) / n;
-  const gap = n > 12 ? 0.8 : 1.4;
-  let segs = "";
-  let glow = "";
+  let stops = "";
   let hits = "";
   let sel = "";
   let lbls = "";
-  for (let i = 0; i < n; i++) {
-    const pos = order === "top" ? i : n - 1 - i;
+  for (let pos = 0; pos < n; pos++) {
+    const i = order === "top" ? pos : n - 1 - pos;
     const y = y0 + pos * h;
-    segs += `<rect x="104" y="${(y + gap / 2).toFixed(2)}" width="12" height="${(h - gap).toFixed(2)}" style="fill:var(--c${i})"/>`;
-    glow += `<rect x="70" y="${y.toFixed(2)}" width="80" height="${h.toFixed(2)}" style="fill:var(--c${i})"/>`;
-    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="56" y="${y.toFixed(2)}" width="108" height="${h.toFixed(2)}"/>`;
-    sel += `<rect class="ll-sel" data-sel="${i}" x="96" y="${(y + 1).toFixed(2)}" width="28" height="${(h - 2).toFixed(2)}" rx="5"/>`;
-    lbls += `<text class="ll-lbl" x="132" y="${(y + h / 2 + 3.5).toFixed(2)}">${i + 1}</text>`;
+    stops += `<stop offset="${(((pos + 0.5) / n) * 100).toFixed(2)}%" style="stop-color:var(--c${i})"/>`;
+    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="40" y="${y.toFixed(2)}" width="140" height="${h.toFixed(2)}"/>`;
+    sel += `<rect class="ll-sel" data-sel="${i}" x="98" y="${(y + 1).toFixed(2)}" width="24" height="${(h - 2).toFixed(2)}" rx="4"/>`;
+    lbls += `<text class="ll-lbl" x="130" y="${(y + h / 2 + 3.5).toFixed(2)}">${i + 1}</text>`;
   }
   const floorSeg = order === "top" ? n - 1 : 0;
   return `<svg class="ll-art" viewBox="0 0 220 420" role="img" aria-label="Lyra floor lamp">
   <defs>
-    <filter id="llBlur" x="-50%" y="-10%" width="200%" height="120%"><feGaussianBlur stdDeviation="11"/></filter>
-    <filter id="llBlurS" x="-50%" y="-100%" width="200%" height="300%"><feGaussianBlur stdDeviation="6"/></filter>
-    <clipPath id="llBar"><rect x="104" y="28" width="12" height="308" rx="6"/></clipPath>
-    <linearGradient id="llAlu" x1="0" x2="1"><stop offset="0" stop-color="#e9ecf0"/><stop offset=".5" stop-color="#a9afb9"/><stop offset="1" stop-color="#7c828d"/></linearGradient>
-    <linearGradient id="llBase" x1="0" x2="1"><stop offset="0" stop-color="#ffffff"/><stop offset=".55" stop-color="#e4e7ec"/><stop offset="1" stop-color="#b9bec8"/></linearGradient>
+    <filter id="llBlur" x="-30%" y="-10%" width="160%" height="120%"><feGaussianBlur stdDeviation="13"/></filter>
+    <filter id="llBlurS" x="-80%" y="-10%" width="260%" height="120%"><feGaussianBlur stdDeviation="5"/></filter>
+    <linearGradient id="llLine" gradientUnits="userSpaceOnUse" x1="0" y1="${y0}" x2="0" y2="${y1}">${stops}</linearGradient>
+    <linearGradient id="llWallX" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".3" stop-color="#fff" stop-opacity=".22"/><stop offset=".5" stop-color="#fff"/><stop offset=".7" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <mask id="llWallFade"><rect x="0" y="0" width="220" height="420" fill="url(#llWallX)"/></mask>
+    <clipPath id="llChan"><rect x="108.4" y="${y0 - 1}" width="3.2" height="${y1 - y0 + 2}" rx="1.6"/></clipPath>
+    <linearGradient id="llPoleG" x1="0" x2="1"><stop offset="0" stop-color="#2d333d"/><stop offset=".4" stop-color="#171b22"/><stop offset="1" stop-color="#0a0c10"/></linearGradient>
+    <linearGradient id="llPuck" x1="0" x2="1"><stop offset="0" stop-color="#2a303a"/><stop offset=".45" stop-color="#151920"/><stop offset="1" stop-color="#0a0c10"/></linearGradient>
     <linearGradient id="llSheenG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".75"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
   </defs>
-  <ellipse cx="110" cy="397" rx="64" ry="9" style="fill:var(--c${floorSeg});opacity:calc(var(--aura) * .55)" filter="url(#llBlurS)"/>
-  <ellipse cx="110" cy="396" rx="42" ry="5" fill="rgba(0,0,0,.45)"/>
-  <g class="ll-aura" filter="url(#llBlur)" style="opacity:var(--aura)">${glow}</g>
-  <rect x="101" y="26" width="18" height="312" rx="9" fill="url(#llAlu)"/>
-  <g clip-path="url(#llBar)">
-    <rect x="104" y="28" width="12" height="308" fill="#2a2d36"/>
-    <g class="ll-segs" style="opacity:var(--bar-op)">${segs}</g>
-    <rect x="106" y="28" width="2.4" height="308" fill="#fff" opacity=".28"/>
-    <rect class="ll-sheen" x="104" y="28" width="12" height="70" fill="url(#llSheenG)"/>
+  <g class="ll-room" fill="none" stroke="rgba(255,255,255,.1)" stroke-width="1">
+    <path d="M110 0V374"/>
+    <path d="M110 374L0 404M110 374L220 404"/>
   </g>
-  <rect x="105" y="336" width="10" height="14" fill="#b4bac4"/>
-  <rect x="84" y="347" width="52" height="42" rx="9" fill="url(#llBase)"/>
-  <ellipse cx="110" cy="348" rx="26" ry="4.5" fill="#fff" opacity=".9"/>
-  <path d="M84 380h52v1a8 8 0 0 1-8 8H92a8 8 0 0 1-8-8z" fill="url(#llAlu)"/>
+  <ellipse cx="110" cy="384" rx="70" ry="9" style="fill:var(--c${floorSeg});opacity:calc(var(--aura) * .45)" filter="url(#llBlurS)"/>
+  <ellipse cx="110" cy="383" rx="42" ry="6" fill="rgba(0,0,0,.5)"/>
+  <g class="ll-aura" style="opacity:var(--aura)">
+    <g mask="url(#llWallFade)"><rect x="6" y="${y0 - 6}" width="208" height="${y1 - y0 + 12}" fill="url(#llLine)" filter="url(#llBlur)"/></g>
+    <rect x="95" y="${y0 - 2}" width="30" height="${y1 - y0 + 4}" rx="15" fill="url(#llLine)" filter="url(#llBlurS)"/>
+  </g>
+  <rect x="105.5" y="22" width="9" height="362" rx="4.5" fill="url(#llPoleG)" stroke="rgba(255,255,255,.12)" stroke-width=".8"/>
+  <rect x="108" y="${y0 - 2}" width="4" height="${y1 - y0 + 4}" rx="2" fill="#07080b"/>
+  <g clip-path="url(#llChan)">
+    <g class="ll-segs" style="opacity:var(--bar-op)"><rect x="108" y="${y0 - 2}" width="4" height="${y1 - y0 + 4}" fill="url(#llLine)"/></g>
+    <rect class="ll-sheen" x="108" y="${y0}" width="4" height="70" fill="url(#llSheenG)"/>
+  </g>
+  <path d="M80 366A30 6 0 0 0 140 366V380A30 6 0 0 1 80 380Z" fill="url(#llPuck)" stroke="rgba(255,255,255,.1)" stroke-width=".8"/>
+  <ellipse cx="110" cy="366" rx="30" ry="6" fill="#1b2029" stroke="rgba(255,255,255,.16)" stroke-width=".8"/>
+  <ellipse cx="110" cy="366" rx="9" ry="2" fill="#0a0c10"/>
   <g class="ll-sels">${sel}</g>
   <g class="ll-lbls">${lbls}</g>
   <g class="ll-hits">${hits}</g>
 </svg>`;
 }
 
-// H60B0 Uplighter: black pole, flat round head. The top lens throws a moving ripple on the ceiling,
-// the side ring is a band of 8 segments, a white downlight sits on the underside.
-function heroUplighter() {
-  const slice = 25;
-  const x0 = 60;
-  let segs = "";
-  let glow = "";
-  let sel = "";
-  let lbls = "";
-  let hits = "";
-  let dividers = "";
-  for (let i = 0; i < 8; i++) {
-    const x = x0 + i * slice;
-    segs += `<rect x="${x}" y="226" width="${slice + 0.5}" height="70" style="fill:var(--c${i})"/>`;
-    glow += `<rect x="${x}" y="246" width="${slice}" height="26" style="fill:var(--c${i})"/>`;
-    sel += `<rect class="ll-sel ll-sel-band" data-sel="${i}" x="${x}" y="226" width="${slice}" height="70"/>`;
-    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="${x}" y="226" width="${slice}" height="70"/>`;
-    lbls += `<text class="ll-lbl ll-lbl-c" x="${x + slice / 2}" y="304">${i + 1}</text>`;
-    if (i) dividers += `<path d="M${x} 226V296"/>`;
+// A few soft diagonal caustic streaks for the ripple projection, spread around (cx, cy).
+function causticStreaks(seed, count, len, cx, cy, rx, ry) {
+  let d = "";
+  for (let k = 0; k < count; k++) {
+    const t = (k + seed) * 2.399;
+    const r = Math.sqrt((k + 0.6) / count);
+    const x = cx + Math.cos(t) * r * rx;
+    const y = cy + Math.sin(t) * r * ry;
+    const a = (-28 + Math.sin(t * 1.7) * 9) * (Math.PI / 180);
+    const l = len * (0.7 + 0.5 * Math.abs(Math.cos(t * 0.9)));
+    const dx = Math.cos(a) * l;
+    const dy = Math.sin(a) * l;
+    const bend = Math.sin(t * 2.3) * l * 0.18;
+    d += `M${(x - dx).toFixed(1)} ${(y - dy).toFixed(1)}Q${(x + Math.sin(a) * bend).toFixed(1)} ${(y - Math.cos(a) * bend).toFixed(1)} ${(x + dx).toFixed(1)} ${(y + dy).toFixed(1)}`;
   }
-  const wave = (y, a) => {
-    let d = `M-80 ${y} Q-60 ${y - a} -40 ${y}`;
-    for (let x = 0; x <= 400; x += 40) d += ` T${x} ${y}`;
-    return d;
-  };
-  return `<svg class="ll-art" viewBox="0 0 320 436" role="img" aria-label="Uplighter floor lamp">
+  return d;
+}
+
+// H60B0 Uplighter: a shallow glass bowl tilted toward the room on a thin straight pole with a small
+// round base. The ripple lens sits in the middle of the bowl's top face; the side light is the
+// glowing wall of the bowl, one continuous band (the 8 segments blend around the front half of
+// the rim, with invisible tap areas over each arc); the white light shines down from under the bowl.
+// The head is drawn flat in its own frame and tilted as a group.
+function heroUplighter() {
+  const R = 96;
+  const RY = 58;
+  const D = 22;
+  const w = (2 * R) / 8;
+  let stops = "";
+  let sel = "";
+  let hits = "";
+  let lbls = "";
+  for (let i = 0; i < 8; i++) {
+    const x = -R + i * w;
+    stops += `<stop offset="${(((i + 0.5) / 8) * 100).toFixed(1)}%" style="stop-color:var(--c${i})"/>`;
+    sel += `<rect class="ll-sel ll-sel-band" data-sel="${i}" x="${x}" y="-6" width="${w}" height="${RY + D + 14}"/>`;
+    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="${x}" y="-10" width="${w}" height="${RY + D + 18}"/>`;
+    const cx = x + w / 2;
+    const cy = RY * Math.sqrt(1 - (cx / R) ** 2) + D / 2;
+    lbls += `<text class="ll-lbl ll-lbl-c" transform="rotate(28 ${cx.toFixed(1)} ${cy.toFixed(1)})" x="${cx.toFixed(1)}" y="${(cy + 3.3).toFixed(1)}">${i + 1}</text>`;
+  }
+  const band = `M${-R} 0A${R} ${RY} 0 0 0 ${R} 0V${D}A${R} ${RY} 0 0 1 ${-R} ${D}Z`;
+  const lip = `M${-R} 0A${R} ${RY} 0 0 0 ${R} 0`;
+  return `<svg class="ll-art" viewBox="0 0 320 440" role="img" aria-label="Uplighter floor lamp">
   <defs>
     <filter id="llBlurB" x="-40%" y="-80%" width="180%" height="260%"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="llBlurT" x="-20%" y="-80%" width="140%" height="260%"><feGaussianBlur stdDeviation="3.2"/></filter>
+    <filter id="llBlurW" x="-10%" y="-30%" width="120%" height="160%"><feGaussianBlur stdDeviation="2.2"/></filter>
     <radialGradient id="llFade" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <mask id="llProjMask"><ellipse cx="160" cy="84" rx="146" ry="68" fill="url(#llFade)"/></mask>
+    <mask id="llProjMask"><ellipse cx="122" cy="78" rx="124" ry="68" fill="url(#llFade)"/></mask>
     <radialGradient id="llBlobA"><stop offset="0" style="stop-color:var(--rip-a)" stop-opacity=".95"/><stop offset="1" style="stop-color:var(--rip-a)" stop-opacity="0"/></radialGradient>
     <radialGradient id="llBlobB"><stop offset="0" style="stop-color:var(--rip-b)" stop-opacity=".9"/><stop offset="1" style="stop-color:var(--rip-b)" stop-opacity="0"/></radialGradient>
     <radialGradient id="llBlobC"><stop offset="0" style="stop-color:var(--rip-c)" stop-opacity=".85"/><stop offset="1" style="stop-color:var(--rip-c)" stop-opacity="0"/></radialGradient>
     <linearGradient id="llBeamUp" x1="0" y1="1" x2="0" y2="0"><stop offset="0" style="stop-color:var(--rip-a)" stop-opacity=".5"/><stop offset="1" style="stop-color:var(--rip-a)" stop-opacity="0"/></linearGradient>
-    <linearGradient id="llBeamDown" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--bot)" stop-opacity=".7"/><stop offset="1" style="stop-color:var(--bot)" stop-opacity="0"/></linearGradient>
+    <linearGradient id="llBeamDown" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--bot)" stop-opacity=".62"/><stop offset="1" style="stop-color:var(--bot)" stop-opacity="0"/></linearGradient>
     <linearGradient id="llSheenH" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
-    <linearGradient id="llHead" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2d303a"/><stop offset=".5" stop-color="#171921"/><stop offset="1" stop-color="#0c0d11"/></linearGradient>
-    <linearGradient id="llPole" x1="0" x2="1"><stop offset="0" stop-color="#2a2c35"/><stop offset=".45" stop-color="#14151b"/><stop offset="1" stop-color="#0b0b0f"/></linearGradient>
-    <pattern id="llHex" width="9" height="7.8" patternUnits="userSpaceOnUse"><path d="M0 3.9h2.25l2.25-3.9 2.25 3.9H9M2.25 3.9L4.5 7.8l2.25-3.9" fill="none" stroke="rgba(255,255,255,.26)" stroke-width=".7"/></pattern>
-    <clipPath id="llBand"><path d="M60 236Q160 262 260 236L260 258Q160 290 60 258Z"/></clipPath>
-    <clipPath id="llProj"><ellipse cx="160" cy="84" rx="146" ry="68"/></clipPath>
+    <linearGradient id="llRim" gradientUnits="userSpaceOnUse" x1="${-R}" y1="0" x2="${R}" y2="0">${stops}</linearGradient>
+    <linearGradient id="llRingGloss" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".36"/><stop offset=".3" stop-color="#fff" stop-opacity=".05"/><stop offset=".8" stop-color="#000" stop-opacity=".1"/><stop offset="1" stop-color="#000" stop-opacity=".32"/></linearGradient>
+    <linearGradient id="llShell" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2c3747"/><stop offset=".55" stop-color="#1b2330"/><stop offset="1" stop-color="#111722"/></linearGradient>
+    <linearGradient id="llDome" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8a98ad" stop-opacity=".6"/><stop offset=".45" stop-color="#344052" stop-opacity=".7"/><stop offset="1" stop-color="#141a25" stop-opacity=".9"/></linearGradient>
+    <linearGradient id="llRimMetal" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#94a3b8" stop-opacity=".6"/><stop offset=".5" stop-color="#f8fafc" stop-opacity=".32"/><stop offset="1" stop-color="#475569" stop-opacity=".5"/></linearGradient>
+    <linearGradient id="llPole" x1="0" x2="1"><stop offset="0" stop-color="#3a4556"/><stop offset=".4" stop-color="#1a212d"/><stop offset="1" stop-color="#0d121a"/></linearGradient>
+    <radialGradient id="llLensHi" cx="32%" cy="28%" r="70%"><stop offset="0" stop-color="#fff" stop-opacity=".42"/><stop offset=".5" stop-color="#fff" stop-opacity=".06"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <pattern id="llHex" width="8" height="6.93" patternUnits="userSpaceOnUse"><path d="M0 3.46h2l2-3.46 2 3.46H8M2 3.46L4 6.93l2-3.47" fill="none" stroke="rgba(255,255,255,.3)" stroke-width=".6"/></pattern>
+    <clipPath id="llBand"><path d="${band}"/></clipPath>
   </defs>
   <path class="ll-ceil" d="M16 12H304"/>
   <g class="ll-ripple" style="opacity:var(--rip-op)">
-    <polygon points="122,200 198,200 270,100 50,100" fill="url(#llBeamUp)"/>
+    <polygon points="116,176 200,204 226,108 14,62" fill="url(#llBeamUp)"/>
     <g mask="url(#llProjMask)">
-      <ellipse cx="160" cy="84" rx="146" ry="68" style="fill:var(--rip-a)" opacity=".34"/>
-      <circle class="ll-blob b1" cx="118" cy="84" r="62" fill="url(#llBlobA)"/>
-      <circle class="ll-blob b2" cx="198" cy="76" r="58" fill="url(#llBlobB)"/>
-      <circle class="ll-blob b3" cx="160" cy="98" r="54" fill="url(#llBlobC)"/>
-      <g class="ll-waves" clip-path="url(#llProj)">
-        <path class="ll-wave w1" d="${wave(66, 14)}"/>
-        <path class="ll-wave w2" d="${wave(92, 12)}"/>
-        <path class="ll-wave w3" d="${wave(112, 9)}"/>
+      <ellipse cx="122" cy="78" rx="124" ry="68" style="fill:var(--rip-a)" opacity=".3"/>
+      <circle class="ll-blob b1" cx="82" cy="78" r="58" fill="url(#llBlobA)"/>
+      <circle class="ll-blob b2" cx="160" cy="68" r="54" fill="url(#llBlobB)"/>
+      <circle class="ll-blob b3" cx="122" cy="92" r="50" fill="url(#llBlobC)"/>
+      <g class="ll-waves" filter="url(#llBlurW)">
+        <path class="ll-wave w1" stroke-width="2.2" d="${causticStreaks(1, 4, 40, 122, 78, 92, 40)}"/>
+        <path class="ll-wave w2" stroke-width="3.6" d="${causticStreaks(4, 3, 52, 122, 80, 84, 38)}"/>
+        <path class="ll-wave w3" stroke-width="5.4" d="${causticStreaks(9, 3, 64, 122, 82, 78, 36)}"/>
       </g>
     </g>
   </g>
   <g style="opacity:var(--bot-op)">
-    <polygon points="132,280 188,280 258,424 62,424" fill="url(#llBeamDown)"/>
-    <ellipse cx="160" cy="424" rx="96" ry="10" style="fill:var(--bot)" opacity=".5" filter="url(#llBlurB)"/>
+    <polygon points="136,262 204,282 266,424 66,424" fill="url(#llBeamDown)" filter="url(#llBlurT)"/>
+    <ellipse cx="170" cy="424" rx="100" ry="10" style="fill:var(--bot)" opacity=".5" filter="url(#llBlurB)"/>
+    <ellipse cx="166" cy="268" rx="46" ry="7" style="fill:var(--bot)" opacity=".7" filter="url(#llBlurT)"/>
   </g>
-  <rect x="156" y="276" width="8" height="148" fill="url(#llPole)"/>
-  <ellipse cx="160" cy="426" rx="58" ry="7" fill="#15161b"/>
-  <ellipse cx="160" cy="424.5" rx="56" ry="5.5" fill="#23252d"/>
-  <path d="M50 236C50 214 96 194 160 194C224 194 270 214 270 236C270 262 222 284 160 284C98 284 50 262 50 236Z" fill="url(#llHead)" stroke="rgba(255,255,255,.14)" stroke-width="1"/>
-  <path d="M58 230C62 212 104 198 160 198C216 198 258 212 262 230C238 220 200 216 160 216C120 216 82 220 58 230Z" fill="rgba(255,255,255,.07)"/>
-  <g class="ll-bandglow" filter="url(#llBlurB)" style="opacity:var(--side-op)">${glow}</g>
-  <g clip-path="url(#llBand)">
-    <rect x="60" y="226" width="200" height="70" fill="#20222b"/>
-    <g style="opacity:var(--side-op)">${segs}</g>
-    <g class="ll-dividers">${dividers}</g>
-    <rect class="ll-sheen ll-sheen-h" x="60" y="226" width="60" height="70" fill="url(#llSheenH)"/>
-    <g class="ll-sels">${sel}</g>
-    <g class="ll-hits ll-hits-band">${hits}</g>
+  <ellipse cx="170" cy="428" rx="62" ry="6" fill="#000" opacity=".4" filter="url(#llBlurT)"/>
+  <rect x="166.5" y="226" width="7" height="190" fill="url(#llPole)"/>
+  <rect x="168.2" y="226" width="1.5" height="190" fill="#fff" opacity=".2"/>
+  <path d="M130 414A40 6 0 0 0 210 414V419A40 6 0 0 1 130 419Z" fill="#0d121a"/>
+  <ellipse cx="170" cy="414" rx="40" ry="6" fill="url(#llShell)" stroke="rgba(255,255,255,.16)" stroke-width="1.1"/>
+  <ellipse cx="170" cy="413.5" rx="9" ry="1.6" fill="#0b1019" stroke="rgba(255,255,255,.14)" stroke-width=".8"/>
+  <g transform="translate(160 190) rotate(-28)">
+    <g class="ll-bandglow" filter="url(#llBlurB)" style="opacity:var(--side-op)"><path d="${band}" fill="url(#llRim)"/></g>
+    <path d="${band}" fill="#141a24"/>
+    <g class="ll-segs" style="opacity:var(--side-op)"><path d="${band}" fill="url(#llRim)"/></g>
+    <rect class="ll-sheen ll-sheen-h" x="${-R}" y="0" width="50" height="${D + 4}" fill="url(#llSheenH)" clip-path="url(#llBand)"/>
+    <path d="${band}" fill="url(#llRingGloss)" stroke="rgba(255,255,255,.16)" stroke-width="1"/>
+    <path d="M${-R} ${D}A${R} ${RY} 0 0 0 ${R} ${D}" fill="none" stroke="url(#llRimMetal)" stroke-width="1.4"/>
+    <g class="ll-sels" clip-path="url(#llBand)">${sel}</g>
+    <g class="ll-hits ll-hits-band" clip-path="url(#llBand)">${hits}</g>
+    <ellipse cx="0" cy="0" rx="${R}" ry="${RY}" fill="url(#llDome)" stroke="rgba(255,255,255,.22)" stroke-width="1.2"/>
+    <ellipse cx="-10" cy="-12" rx="${R - 14}" ry="${RY - 12}" fill="url(#llLensHi)"/>
+    <path d="${lip}" fill="none" stroke="url(#llRim)" stroke-width="7" filter="url(#llBlurT)" style="opacity:calc(var(--side-op) * .75)"/>
+    <path d="M-80 -22A88 56 0 0 1 -26 -54" fill="none" stroke="#f8fafc" stroke-width="1.5" stroke-linecap="round" opacity=".5"/>
+    <path d="M52 -48A88 56 0 0 1 82 -28" fill="none" stroke="#f8fafc" stroke-width="1" stroke-linecap="round" opacity=".22"/>
+    <ellipse cx="0" cy="-6" rx="58" ry="37" fill="#090d14" stroke="rgba(255,255,255,.16)" stroke-width="1"/>
+    <ellipse cx="0" cy="-6" rx="53" ry="33.5" fill="none" stroke="rgba(255,255,255,.2)" stroke-width="2.4" stroke-dasharray="1.6 2.2"/>
+    <ellipse cx="0" cy="-6" rx="45" ry="28.5" fill="#05070b" stroke="url(#llRimMetal)" stroke-width="1.2"/>
+    <ellipse cx="0" cy="-6" rx="45" ry="28.5" style="fill:var(--rip-a);opacity:calc(var(--rip-op) * .55)"/>
+    <ellipse cx="0" cy="-6" rx="45" ry="28.5" fill="url(#llHex)"/>
+    <ellipse cx="0" cy="-6" rx="45" ry="28.5" fill="url(#llLensHi)"/>
+    <g class="ll-lbls">${lbls}</g>
+    <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="0" cy="-6" rx="58" ry="37"/>
   </g>
-  <ellipse cx="160" cy="201" rx="55" ry="11.5" fill="#0b0c10" stroke="rgba(255,255,255,.18)" stroke-width="1"/>
-  <ellipse cx="160" cy="201" rx="47" ry="8.8" style="fill:var(--rip-a);opacity:calc(var(--rip-op) * .55)"/>
-  <ellipse cx="160" cy="201" rx="47" ry="8.8" fill="url(#llHex)"/>
-  <ellipse cx="160" cy="280" rx="27" ry="4.4" fill="#08080b"/>
-  <ellipse cx="160" cy="280" rx="22" ry="3" style="fill:var(--bot);opacity:calc(.25 + var(--bot-op) * .75)"/>
-  <g class="ll-lbls">${lbls}</g>
-  <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="160" cy="104" rx="150" ry="104"/>
-  <rect class="ll-hit" data-act="zone" data-zone="bottom" x="60" y="298" width="200" height="132"/>
+  <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="122" cy="84" rx="120" ry="72"/>
+  <rect class="ll-hit" data-act="zone" data-zone="bottom" x="50" y="296" width="240" height="128"/>
 </svg>`;
 }
 
@@ -781,24 +913,23 @@ const STYLES = `
 :host {
   display: block;
   container-type: inline-size;
-  --ll-accent: #9a9bff;
-  --ll-accent-ink: #10112b;
-  --ll-accent-soft: color-mix(in srgb, var(--ll-accent) 20%, transparent);
+  --ll-accent: var(--primary-color, #03a9f4);
+  --ll-accent-ink: #fff;
+  --ll-accent-soft: color-mix(in srgb, var(--ll-accent) 18%, transparent);
   --ll-surface: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 5%, transparent);
   --ll-surface-2: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 9%, transparent);
   --ll-border: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 13%, transparent);
   --ll-track: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 20%, transparent);
   --ll-fg2: var(--secondary-text-color, #9ca3af);
-  --ll-warn: var(--warning-color, #f59e0b);
-  --ll-fault: var(--error-color, #ef4444);
-  --ll-radius: var(--ha-card-border-radius, 14px);
+  --ll-warn: color-mix(in srgb, var(--warning-color, #f59e0b) 72%, var(--primary-text-color, #e5e7eb));
+  --ll-fault: color-mix(in srgb, var(--error-color, #ef4444) 82%, var(--primary-text-color, #e5e7eb));
+  --ll-radius: var(--ha-card-border-radius, 12px);
+  --ll-r-in: min(var(--ll-radius), 16px);
+  --ll-gapc: var(--card-background-color, #1c1c1e);
+  --ll-stage-tint: color-mix(in srgb, color-mix(in srgb, var(--primary-color, #03a9f4) 9%, #05060b) 60%, transparent);
   --ll-ease: cubic-bezier(0.16, 1, 0.3, 1);
 }
-:host([data-theme="light"]) {
-  --ll-accent: #4f46e5;
-  --ll-accent-ink: #ffffff;
-  --ll-warn: #b45309;
-}
+:host([data-theme="light"]) { --ll-stage-tint: color-mix(in srgb, color-mix(in srgb, var(--primary-color, #03a9f4) 9%, #05060b) 80%, transparent); }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
@@ -812,7 +943,6 @@ ha-card {
   overflow: clip;
   border-radius: var(--ll-radius);
   font-family: var(--ha-font-family-body, var(--paper-font-body1_-_font-family, Roboto, system-ui, sans-serif));
-  background: var(--ha-card-background, var(--card-background-color, #1c1c1e));
   color: var(--primary-text-color);
   max-width: 100%;
 }
@@ -835,6 +965,8 @@ ha-card {
   transition: background 200ms var(--ll-ease), color 200ms var(--ll-ease), border-color 200ms;
 }
 .ll-power:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-power { transition: background 200ms ease, color 200ms ease, border-color 200ms ease, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.ll-power:active:not(:disabled) { transform: scale(0.94); }
 .ll-power[aria-pressed="true"] { background: var(--ll-accent); color: var(--ll-accent-ink); border-color: var(--ll-accent); }
 .ll-power:disabled { opacity: 0.45; }
 .ll-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
@@ -848,7 +980,7 @@ ha-card {
   .ll-col-stage { position: sticky; top: calc(var(--header-height, 0px) + 8px); }
 }
 @container (max-width: 639px) {
-  .ll[data-tab="studio"] .ll-col-stage { position: sticky; top: var(--header-height, 0px); z-index: 6; margin: 0 -14px; padding: 4px 14px 8px; background: var(--ha-card-background, var(--card-background-color, #1c1c1e)); }
+  .ll[data-tab="studio"] .ll-col-stage { position: sticky; top: var(--header-height, 0px); z-index: 6; margin: 0 -14px; padding: 4px 14px 8px; background: var(--ha-card-background, var(--card-background-color, #1c1c1e)); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
   .ll[data-tab="studio"] .ll-stage { min-height: 0; padding-top: 6px; }
   .ll[data-tab="studio"] .ll-art { height: 168px; }
   .ll[data-tab="studio"] .ll-assumed { display: none; }
@@ -860,25 +992,26 @@ ha-card {
 /* Stage */
 .ll-stage {
   position: relative; display: flex; align-items: flex-end; justify-content: center;
-  min-height: 292px; padding: 14px 8px 0; overflow: hidden; border-radius: 14px;
+  min-height: 292px; padding: 14px 8px 0; overflow: hidden; border-radius: var(--ll-r-in);
   border: 1px solid var(--ll-border);
+  /* a dim room laid over whatever the theme paints (flat, glass or raised): the lamp glows best on dark */
   background:
     radial-gradient(ellipse 70% 52% at 50% 36%, var(--glow-a, transparent), transparent 74%),
     radial-gradient(ellipse 80% 26% at 50% 100%, var(--glow-b, transparent), transparent 76%),
-    #0b0d14;
+    linear-gradient(var(--ll-stage-tint), var(--ll-stage-tint));
   transition: background 400ms ease;
 }
 .ll-art { display: block; height: 290px; width: auto; max-width: 100%; overflow: visible; --aura: 0; --bar-op: 1; --rip-op: 0; --side-op: 0; --bot-op: 0; --rip-dur: 12s; --rip-play: running; }
 .ll-art text { font: 600 9.5px var(--ha-font-family-body, system-ui, sans-serif); }
 .ll-hit { fill: transparent; pointer-events: all; cursor: pointer; }
 .ll-hit:hover { fill: rgba(255,255,255,0.08); }
-.ll-sel { fill: rgba(154,155,255,0.35); stroke: #c9caff; stroke-width: 1.6; display: none; pointer-events: none; }
+.ll-sel { fill: rgba(255,255,255,0.16); stroke: rgba(255,255,255,0.92); stroke-width: 1.6; display: none; pointer-events: none; }
 .ll-sel.is-on { display: block; }
 .ll-lbl { fill: #fff; stroke: rgba(8,9,14,0.85); stroke-width: 2.4px; paint-order: stroke; display: none; pointer-events: none; }
 .ll-lbl-c { text-anchor: middle; }
 .ll-art.show-labels .ll-lbl { display: block; }
 .ll-ceil { stroke: rgba(255,255,255,0.12); stroke-width: 1; stroke-dasharray: 3 5; fill: none; }
-.ll-dividers path { stroke: rgba(8,9,14,0.55); stroke-width: 1; }
+.ll-dividers path { stroke: rgba(8,9,14,0.28); stroke-width: 1; }
 .ll-art[data-lit="0"] .ll-segs, .ll-art[data-lit="0"] .ll-aura { opacity: 0 !important; }
 .ll-art[data-lit="0"] .ll-segs { display: none; }
 .ll-art.is-off-hw { filter: saturate(0.2) brightness(0.8); }
@@ -886,14 +1019,14 @@ ha-card {
 .ll-blob { transform-box: fill-box; transform-origin: center; animation: ll-drift var(--rip-dur) ease-in-out infinite alternate; animation-play-state: var(--rip-play); }
 .ll-blob.b2 { animation-name: ll-drift-2; animation-duration: calc(var(--rip-dur) * 1.3); }
 .ll-blob.b3 { animation-name: ll-drift-3; animation-duration: calc(var(--rip-dur) * 0.8); }
-.ll-wave { fill: none; stroke-width: 1.6; stroke-linecap: round; animation: ll-wave calc(var(--rip-dur) * 1.1) linear infinite; animation-play-state: var(--rip-play); }
-.ll-wave.w1 { stroke: rgba(255,255,255,0.55); }
-.ll-wave.w2 { stroke: rgba(255,255,255,0.4); animation-duration: calc(var(--rip-dur) * 1.5); animation-direction: reverse; }
-.ll-wave.w3 { stroke: rgba(255,255,255,0.3); animation-duration: calc(var(--rip-dur) * 0.9); }
+.ll-wave { fill: none; stroke-linecap: round; animation: ll-wave calc(var(--rip-dur) * 0.9) ease-in-out infinite alternate; animation-play-state: var(--rip-play); }
+.ll-wave.w1 { stroke: rgba(255,255,255,0.38); }
+.ll-wave.w2 { stroke: rgba(255,255,255,0.26); animation-duration: calc(var(--rip-dur) * 1.5); animation-direction: reverse; }
+.ll-wave.w3 { stroke: rgba(255,255,255,0.2); animation-duration: calc(var(--rip-dur) * 0.9); }
 @keyframes ll-drift { 0% { transform: translate(-30px, 8px) scale(1); } 50% { transform: translate(22px, -10px) scale(1.28); } 100% { transform: translate(-6px, 12px) scale(0.9); } }
 @keyframes ll-drift-2 { 0% { transform: translate(26px, -6px) scale(1.1); } 50% { transform: translate(-24px, 10px) scale(0.85); } 100% { transform: translate(14px, 4px) scale(1.25); } }
 @keyframes ll-drift-3 { 0% { transform: translate(0, 12px) scale(0.9); } 50% { transform: translate(-16px, -12px) scale(1.2); } 100% { transform: translate(18px, 2px) scale(1); } }
-@keyframes ll-wave { to { transform: translateX(-80px); } }
+@keyframes ll-wave { from { transform: translate(-16px, 7px); } to { transform: translate(16px, -7px); } }
 .ll-sheen { opacity: 0; }
 .ll-art.is-scene .ll-sheen { opacity: 0.55; animation: ll-sheen-v 3.2s linear infinite; }
 .ll-art.is-scene .ll-sheen-h { animation-name: ll-sheen-h; }
@@ -910,7 +1043,7 @@ ha-card {
 .ll-chip-stage button:hover { background: rgba(255,255,255,0.14); }
 .ll-chip-stage.is-bad { background: rgba(239,68,68,0.28); }
 .ll-tag .ll-live { background: currentColor; }
-.ll-live { width: 7px; height: 7px; border-radius: 50%; background: #9a9bff; animation: ll-pulse 1.8s ease-in-out infinite; flex: none; }
+.ll-live { width: 7px; height: 7px; border-radius: 50%; background: var(--ll-accent); animation: ll-pulse 1.8s ease-in-out infinite; flex: none; }
 @keyframes ll-pulse { 50% { opacity: 0.35; transform: scale(0.8); } }
 .ll-assumed { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; line-height: 1.4; color: var(--ll-fg2); }
 .ll-assumed .ll-i { margin-top: 1px; }
@@ -978,7 +1111,7 @@ ha-card {
 .ll-pmode { display: grid; gap: 6px; min-width: 0; }
 .ll-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); gap: 8px; margin-top: 2px; }
 .ll-sw { position: relative; height: 40px; min-width: 0; border-radius: 12px; background: var(--sw, #fff); border: 1px solid color-mix(in srgb, var(--primary-text-color) 22%, transparent); display: grid; place-items: center; cursor: pointer; }
-.ll-sw.is-on { box-shadow: 0 0 0 2px var(--ha-card-background, var(--card-background-color, #1c1c1e)), 0 0 0 4px var(--ll-accent); }
+.ll-sw.is-on { box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 4px var(--ll-accent); }
 .ll-sw-custom { background: conic-gradient(#f33, #fc3, #3d6, #3cf, #63f, #f3c, #f33); color: #fff; }
 .ll-sw-custom .ll-i { filter: drop-shadow(0 0 2px rgba(0,0,0,0.7)); }
 .ll-sw-custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
@@ -1009,7 +1142,7 @@ ha-card {
 .ll-strip { display: grid; grid-template-columns: repeat(var(--cols, 8), minmax(0, 1fr)); gap: 6px; }
 .ll-cell { position: relative; height: 48px; min-width: 0; border-radius: 10px; background: var(--c, #666); color: var(--ink, #fff); font-size: 13px; font-weight: 700; display: grid; place-items: center; border: 1px solid color-mix(in srgb, var(--primary-text-color) 20%, transparent); }
 .ll-cell.is-unset { border: 1.5px dashed color-mix(in srgb, var(--primary-text-color) 45%, transparent); }
-.ll-cell.is-sel { box-shadow: 0 0 0 2px var(--ha-card-background, var(--card-background-color, #1c1c1e)), 0 0 0 4px var(--ll-accent); }
+.ll-cell.is-sel { box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 4px var(--ll-accent); }
 .ll-cell.is-sel::after { content: ""; position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--ll-accent); border: 1.5px solid #fff; }
 .ll-strip-ends { display: flex; justify-content: space-between; font-size: 12px; color: var(--ll-fg2); }
 .ll-palettes { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 8px; }
@@ -1053,6 +1186,12 @@ ha-card {
 .ll-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; padding: 4px 4px 4px 14px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); }
 .ll-toggle-row b { font-weight: 600; font-size: 14.5px; }
 .ll-toggle-row small { display: block; color: var(--ll-fg2); font-size: 12.5px; }
+.ll-styles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.ll-style { display: grid; align-content: center; gap: 2px; min-height: 64px; padding: 10px 14px; text-align: left; border-radius: var(--ll-r-in); border: 1px solid var(--ll-border); background: var(--ll-surface); transition: background 160ms, border-color 160ms, transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.ll-style:active { transform: scale(0.98); }
+.ll-style b { font-size: 14px; font-weight: 600; }
+.ll-style small { font-size: 12px; line-height: 1.35; color: var(--ll-fg2); }
+.ll-style.is-on { background: var(--ll-accent-soft); border-color: color-mix(in srgb, var(--ll-accent) 65%, transparent); }
 .ll-toggle { width: 56px; height: 44px; display: grid; place-items: center; flex: none; }
 .ll-toggle i { position: relative; width: 44px; height: 26px; border-radius: 13px; background: var(--ll-track); transition: background 200ms var(--ll-ease); }
 .ll-toggle i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.4); transition: transform 200ms var(--ll-ease); }
@@ -1102,7 +1241,7 @@ ha-card {
 .ll-dlg { border: 0; padding: 0; margin: 0; width: 100%; height: 100%; max-width: none; max-height: none; background: transparent; color: var(--primary-text-color); font-family: inherit; }
 .ll-dlg[open] { display: grid; align-items: end; }
 .ll-dlg::backdrop { background: rgba(6,7,12,0.72); animation: ll-fade 160ms ease-out; }
-.ll-sheet { display: grid; gap: 14px; max-height: 88dvh; overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px 24px; border-radius: 16px 16px 0 0; background: var(--ha-card-background, var(--card-background-color, #1c1c1e)); border-top: 1px solid var(--ll-border); animation: ll-rise 240ms var(--ll-ease); }
+.ll-sheet { display: grid; gap: 14px; max-height: 88dvh; overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px 24px; border-radius: 16px 16px 0 0; background: var(--ha-dialog-surface-background, var(--card-background-color, #1c1c1e)); border-top: 1px solid var(--ll-border); animation: ll-rise 240ms var(--ll-ease); }
 .ll-dlg.is-swap .ll-sheet { animation: none; }
 @media (min-width: 640px) {
   .ll-dlg[open] { align-items: center; justify-items: center; }
@@ -1126,9 +1265,45 @@ ha-card {
 .ll-field input, .ll-field-in { width: 100%; min-height: 46px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; }
 .ll-field input:focus { outline: 2px solid var(--ll-accent); outline-offset: 0; border-color: transparent; }
 .ll-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ll-psrc { margin-top: -4px; }
+.ll-chip-sep { flex: none; width: 1px; height: 22px; align-self: center; margin: 0 2px; background: var(--ll-border); }
+.ll-ptiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px 10px; }
+.ll-pt { display: grid; align-content: start; gap: 6px; min-width: 0; padding: 0; text-align: left; border-radius: 12px; transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.ll-pt:active { transform: scale(0.97); }
+.ll-pt-art { display: block; height: 64px; border-radius: 12px; background: var(--pg); border: 1px solid var(--ll-border); transition: border-color 160ms; }
+.ll-pt:hover .ll-pt-art { border-color: color-mix(in srgb, var(--primary-text-color) 38%, transparent); }
+.ll-pt-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 600; }
+.ll-pt-sub { display: flex; align-items: center; gap: 4px; min-height: 16px; font-size: 12px; color: var(--ll-fg2); }
+.ll-pt-sub span { display: inline-flex; align-items: center; gap: 4px; }
+.ll-credit { margin: 14px 0 0; font-size: 12px; line-height: 1.45; color: var(--ll-fg2); text-align: center; }
+.ll-state-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.ll-flab { margin-bottom: -6px; font-size: 12.5px; font-weight: 500; color: var(--ll-fg2); }
+.ll-opts { display: grid; gap: 6px; }
+.ll-opts.n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ll-opts.n5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.ll-opt { min-height: 44px; padding: 0 2px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); font-size: 13px; transition: background 160ms, border-color 160ms; }
+.ll-opt:hover { background: var(--ll-surface-2); }
+.ll-opt[aria-pressed="true"] { background: var(--ll-accent-soft); border-color: color-mix(in srgb, var(--ll-accent) 65%, transparent); font-weight: 600; }
+.ll-pv { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; height: 64px; overflow: hidden; border-radius: 12px; border: 1px solid var(--ll-border); }
+.ll-pv i { background: var(--c, #444); transition: background-color 0.8s linear, opacity 0.6s ease; }
+.ll-pv[data-motion="breathe"] { animation: ll-breathe 5s ease-in-out infinite; }
+@keyframes ll-breathe { 50% { opacity: 0.4; } }
+.ll-qrail { gap: 12px; padding: 4px 2px 8px; scroll-snap-type: x proximity; }
+.ll-q { flex: none; display: grid; justify-items: center; align-content: start; gap: 7px; width: 76px; text-align: center; border-radius: 14px; scroll-snap-align: start; transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.ll-q:active:not(:disabled) { transform: scale(0.95); }
+.ll-q:disabled { opacity: 0.5; }
+.ll-q-art { position: relative; display: grid; place-items: center; width: 64px; height: 64px; overflow: hidden; border-radius: 18px; background: var(--ta, var(--ll-surface)); border: 1px solid var(--ll-border); transition: box-shadow 200ms; }
+.ll-q-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ll-q.is-active .ll-q-art { border-color: transparent; box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 4px var(--ll-accent); }
+.ll-q-new .ll-q-art { background: var(--ll-accent); color: var(--ll-accent-ink); border-color: transparent; }
+.ll-q-new.is-busy .ll-q-art { animation: ll-pulse 1s ease-in-out infinite; }
+.ll-q-name { display: -webkit-box; max-width: 100%; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 12px; line-height: 1.25; }
+.ll-link { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; margin: -14px -8px; padding: 0 8px; font-size: 13px; font-weight: 600; color: color-mix(in srgb, var(--ll-accent) 70%, var(--primary-text-color)); }
+.ll-pane:not([hidden]) { animation: ll-pane-in 280ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+@keyframes ll-pane-in { from { opacity: 0; transform: translateY(8px); } }
 .ll-toast-wrap { position: sticky; bottom: 14px; z-index: 30; height: 0; pointer-events: none; }
-.ll-toast { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; max-width: calc(100% - 28px); min-height: 44px; padding: 0 8px 0 16px; border-radius: 12px; background: #1d2030; color: #f1f2f8; font-size: 13.5px; border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 6px 22px rgba(0,0,0,0.4); animation: ll-rise 240ms var(--ll-ease); pointer-events: auto; }
-.ll-toast button { min-height: 36px; padding: 0 12px; border-radius: 9px; color: #c9caff; font-weight: 600; }
+.ll-toast { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; max-width: calc(100% - 28px); min-height: 44px; padding: 0 8px 0 16px; border-radius: 12px; background: color-mix(in srgb, var(--primary-text-color, #f1f2f8) 90%, var(--primary-background-color, #000)); color: var(--primary-background-color, #1d2030); font-size: 13.5px; border: 1px solid var(--ll-border); box-shadow: 0 6px 22px rgba(0,0,0,0.4); animation: ll-rise 240ms var(--ll-ease); pointer-events: auto; }
+.ll-toast button { min-height: 36px; padding: 0 12px; border-radius: 9px; color: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
 
 /* Studio */
 .ll-editing { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--ll-accent-soft); border: 1px solid color-mix(in srgb, var(--ll-accent) 45%, transparent); font-size: 13.5px; }
@@ -1141,6 +1316,7 @@ ha-card {
 .ll-layer.is-off .ll-layer-dot { background: transparent; border-style: solid; border-color: var(--ll-track); }
 .ll-layer-name { font-size: 14px; font-weight: 600; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ll-layer-state { font-size: 12.5px; color: var(--ll-fg2); }
+@container (max-width: 480px) { .ll-layer-top { flex-direction: column; align-items: flex-start; gap: 6px; } }
 .ll-layer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-height: 44px; }
 .ll-layer-bar > div { min-width: 0; font-size: 13.5px; }
 .ll-layer-bar small { display: block; font-size: 12px; color: var(--ll-warn); }
@@ -1182,8 +1358,13 @@ ha-card {
 .ll-made { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--ll-border); font-size: 11.5px; color: var(--ll-fg2); }
 .ll-draft-tx small { font-size: 12.5px; color: var(--ll-fg2); line-height: 1.4; }
 .ll-draft-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.ll-or { display: flex; align-items: center; gap: 10px; color: var(--ll-fg2); font-size: 12.5px; }
-.ll-or::before, .ll-or::after { content: ""; flex: 1; height: 1px; background: var(--ll-border); }
+.ll-hand { border-radius: var(--ll-r-in); border: 1px solid var(--ll-border); background: var(--ll-surface); }
+.ll-hand > summary { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 14px; list-style: none; cursor: pointer; font-size: 14px; font-weight: 600; border-radius: inherit; }
+.ll-hand > summary::-webkit-details-marker { display: none; }
+.ll-hand > summary > svg:last-child { margin-left: auto; color: var(--ll-fg2); transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.ll-hand[open] > summary > svg:last-child { transform: rotate(90deg); }
+.ll-hand-body { display: grid; gap: 18px; padding: 4px 14px 16px; }
+.ll-hand-body .ll-savebar { padding: 0; border: 0; background: none; }
 
 /* Themes */
 .ll-themes { display: grid; min-width: 0; }
@@ -1202,9 +1383,10 @@ ha-card {
 .ll-theme-hero h3 { margin: 0; font-size: 22px; font-weight: 650; }
 .ll-theme-hero p { margin: 2px 0 0; font-size: 13px; }
 @media (prefers-reduced-motion: reduce) {
-  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic { animation: none !important; }
+  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-q-art { animation: none !important; }
   * { transition-duration: 0.01ms !important; }
   .ll-tile-hit:active { transform: none; }
+  .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active { transform: none; }
   .ll-theme:active, .ll-surprise:active { transform: none; }
 }
 `;
@@ -1212,17 +1394,30 @@ ha-card {
 // ---------- the card ----------
 
 const SCENE_CHUNK = 40;
-const COMMUNITY_SORTS = [
-  ["popular", "Popular"],
-  ["new", "New"],
+// Palettes are free online colour libraries, fetched by the integration (never by the browser):
+//   {type: "librevee/palettes/search", source: "colorhunt"|"wled"|"lifx", sort, query, tag, page}
+//     -> {has_more: bool, items: [{id, title, colors: ["#rrggbb"], stops?: [{pos, hex}], tags, source, attribution, likes?}]}
+// Items with stops are smooth gradients; items with only colours are flat swatches. A motion other than "still" is
+// played through librevee/ai/apply (spec docs/ai-effects.md section 5) and saved with librevee/ai/save; when the
+// integration lacks them the lamp shows the palette still and the card says so.
+const PAL_SOURCES = {
+  colorhunt: {
+    label: "Color Hunt",
+    sorts: [["popular", "Popular"], ["new", "New"]],
+    tags: ["pastel", "neon", "sunset", "night", "warm", "cool", "nature"],
+    credit: "Palettes from Color Hunt. Each one belongs to everyone.",
+  },
+  wled: { label: "Gradients", sorts: [], tags: ["colorful", "gradient", "pastel", "monochrome", "striped", "thematic"], credit: "Gradients from cpt-city, collected by the WLED project." },
+  lifx: { label: "Moods", sorts: [], tags: [], credit: "Mood palettes from LIFX, MIT licence." },
+};
+const MUSIC_HINTS = { rhythm: "Pulses with the beat", spectrum: "Colours follow the pitch", energic: "Fast, bright bursts", rolling: "Slow waves that roll through" };
+const PAL_MOTIONS = [
+  ["none", "Still"],
+  ["flow", "Flow"],
+  ["breathe", "Breathe"],
+  ["twinkle", "Twinkle"],
+  ["chase", "Chase"],
 ];
-
-// Community effects are optional and come from two WebSocket commands the integration can offer:
-//   {type: "librevee/community/search", entity_id, sort: "popular"|"new", query, page}
-//     -> {signed_in: bool, has_more: bool, items: [{id, title, author, likes, downloads, image, colors}]}
-//   {type: "librevee/community/save", entity_id, id, name?, play?: bool}
-//     -> saves the effect into My looks (kind "diy"), optionally plays it.
-// An unknown command shows "needs a newer Librevee"; signed_in false shows the sign-in slot.
 
 // Deterministic picture for items without an image: two hues from the name, or the look's own colours.
 function tileArt(name, colors) {
@@ -1544,7 +1739,7 @@ class LibreveeLightCard extends HTMLElement {
       theme: "",
       busy: "",
     };
-    this._community = { status: "idle", items: [], sort: "popular", q: "", page: 1, more: false, req: 0, timer: null };
+    this._pal = { status: "idle", items: [], source: "colorhunt", sort: "popular", tag: "", page: 1, more: false, req: 0, timer: null };
     this._editing = null;
     this._store = { fav: [], recent: [] };
     this._catMemo = null;
@@ -1610,7 +1805,8 @@ class LibreveeLightCard extends HTMLElement {
   disconnectedCallback() {
     window.clearTimeout(this._optTimer);
     window.clearTimeout(this._ui.toastTimer);
-    window.clearTimeout(this._community.timer);
+    window.clearTimeout(this._pal.timer);
+    this._palStop();
     this._optTimer = null;
   }
 
@@ -1620,13 +1816,43 @@ class LibreveeLightCard extends HTMLElement {
     return eid ? this._hass?.states?.[eid] : undefined;
   }
 
+  // Any CSS colour a theme might use (hex, rgb, hsl, color-mix ...) as [r, g, b], or null.
+  _cssRgb(value) {
+    const v = String(value || "").trim();
+    if (!v) return null;
+    const ctx = (this._cv ||= document.createElement("canvas").getContext("2d", { willReadFrequently: true }));
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = "#010203";
+    ctx.fillStyle = v;
+    ctx.fillRect(0, 0, 1, 1);
+    const d = ctx.getImageData(0, 0, 1, 1).data;
+    return d[3] ? [d[0], d[1], d[2]] : null;
+  }
+
   _isDark() {
     const dm = this._hass?.themes?.darkMode;
     if (typeof dm === "boolean") return dm;
-    const bg = getComputedStyle(this).getPropertyValue("--primary-background-color").trim();
-    const rgb = /^#/.test(bg) ? hexToRgb(bg) : (bg.match(/\d+/g) || []).slice(0, 3).map(Number);
-    if (rgb.length < 3) return true;
-    return (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000 < 140;
+    const cs = getComputedStyle(this);
+    const fg = this._cssRgb(cs.getPropertyValue("--primary-text-color"));
+    if (fg) return (fg[0] * 299 + fg[1] * 587 + fg[2] * 114) / 1000 > 128;
+    const bg = this._cssRgb(cs.getPropertyValue("--primary-background-color"));
+    return bg ? (bg[0] * 299 + bg[1] * 587 + bg[2] * 114) / 1000 < 140 : true;
+  }
+
+  // Text on the accent colour: a theme's --text-primary-color is not always readable on its own
+  // --primary-color, so pick black or white by contrast. Redone only when the theme changes.
+  _syncTheme() {
+    const t = this._hass?.themes;
+    const key = `${t?.theme}|${t?.darkMode}`;
+    if (key === this._themeKey) return;
+    this._themeKey = key;
+    const rgb = this._cssRgb(getComputedStyle(this).getPropertyValue("--primary-color")) || [3, 169, 244];
+    const lin = rgb.map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    const L = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    this.style.setProperty("--ll-accent-ink", 1.05 / (L + 0.05) >= (L + 0.05) / 0.05 ? "#fff" : "#0b0d12");
   }
 
   _setOpt(key, value, ref, ms = 3000) {
@@ -1681,6 +1907,7 @@ class LibreveeLightCard extends HTMLElement {
     }
     const dark = this._isDark();
     if (this.dataset.theme !== (dark ? "dark" : "light")) this.dataset.theme = dark ? "dark" : "light";
+    this._syncTheme();
     if (!this._map.primary || !hass.states[this._map.primary]) {
       this._renderEmpty();
       return;
@@ -1777,7 +2004,7 @@ class LibreveeLightCard extends HTMLElement {
               <div class="ll-stage-top"><div data-r="chipL"></div><div data-r="chipR"></div></div>
               ${art}
             </div>
-            <div class="ll-assumed">${icon("history", 15)}<span>Zones, segments and scenes show what was last set. The lamp cannot report them.</span></div>
+            <div class="ll-assumed" title="The lamp cannot report its scene, zones or segments, so these show what was last set.">${icon("history", 15)}<span>Scenes and zones show what was last set.</span></div>
           </div>
           <div class="ll-side">
             <div data-r="offline"></div>
@@ -1786,6 +2013,15 @@ class LibreveeLightCard extends HTMLElement {
             </div>
 
             <div class="ll-pane" data-pane="light" role="tabpanel" aria-labelledby="llt-light">
+              <section class="ll-section">
+                <div class="ll-section-head"><h3 data-r="lightTitle">Light</h3></div>
+                <div class="ll-target" data-r="target" hidden></div>
+                <div data-r="briSlot"></div>
+              </section>
+              <section class="ll-section">
+                <div class="ll-section-head"><h3>Scenes</h3><button type="button" class="ll-link" data-act="tab" data-tab="scenes" data-r="qMore">See all${icon("chevR", 16)}</button></div>
+                <div class="ll-rail ll-qrail" data-r="qRail" role="group" aria-label="Quick scenes"></div>
+              </section>
               ${
                 M.zones
                   ? `<section class="ll-section">
@@ -1797,17 +2033,16 @@ class LibreveeLightCard extends HTMLElement {
                   : ""
               }
               <section class="ll-section">
-                <div class="ll-section-head"><h3 data-r="lightTitle">Light</h3></div>
-                <div class="ll-target" data-r="target" hidden></div>
-                <div data-r="briSlot"></div>
+                <div class="ll-section-head"><h3>Colour</h3></div>
                 <div data-r="pickSlot"></div>
               </section>
             </div>
 
             <div class="ll-pane" data-pane="scenes" role="tabpanel" aria-labelledby="llt-scenes" hidden>
               <div class="ll-src" role="tablist" aria-label="Where to look">
-                ${srcBtn("govee", "sparkle", "Govee")}${srcBtn("looks", "bookmark", "My looks")}${srcBtn("community", "globe", "Community")}
+                ${srcBtn("govee", "sparkle", "Govee")}${srcBtn("looks", "bookmark", "My looks")}${srcBtn("palettes", "palette", "Palettes")}
               </div>
+              <div class="ll-src ll-psrc" data-r="palSrc" role="group" aria-label="Palette source" hidden></div>
               <div class="ll-section">
                 <div class="ll-search">${icon("search", 20)}<input type="search" data-r="q" placeholder="Search scenes" aria-label="Search" autocomplete="off" enterkeyhint="search"><button type="button" data-act="qclear" aria-label="Clear search" hidden>${icon("close", 18)}</button></div>
                 <div class="ll-themes" data-r="themes" hidden></div>
@@ -1836,7 +2071,7 @@ class LibreveeLightCard extends HTMLElement {
                   <div class="ll-draft-row"><button type="button" class="ll-btn" data-act="again" data-r="again">${icon("refresh", 16)}Try another</button><button type="button" class="ll-btn ghost" data-act="draft-undo">${icon("history", 16)}Undo</button></div>
                 </div>
               </section>
-              <div class="ll-or"><span>or build it by hand</span></div>
+              <details class="ll-hand" data-r="hand"><summary>${icon("sliders", 18)}<span>Build it by hand</span>${icon("chevR", 16)}</summary><div class="ll-hand-body">
               ${
                 M.zones
                   ? `<section class="ll-section">
@@ -1868,7 +2103,7 @@ class LibreveeLightCard extends HTMLElement {
                   <div data-r="segPickSlot"></div>
                 </section>
                 <section class="ll-section">
-                  <div class="ll-section-head"><h3>Palettes</h3></div>
+                  <div class="ll-section-head"><h3>Ready-made colours</h3></div>
                   <div class="ll-switch" role="group" aria-label="How colours are spread">
                     <button type="button" data-act="grad-mode" data-mode="blend" class="is-on" aria-pressed="true">Blend</button>
                     <button type="button" data-act="grad-mode" data-mode="steps" aria-pressed="false">Steps</button>
@@ -1892,6 +2127,7 @@ class LibreveeLightCard extends HTMLElement {
                   <button type="button" class="ll-btn primary" data-act="save-look" data-r="saveBtn">${icon("bookmark", 18)}Save look</button>
                 </div>
               </section>
+              </div></details>
             </div>
 
             <div class="ll-pane" data-pane="music" role="tabpanel" aria-labelledby="llt-music" hidden>
@@ -1921,6 +2157,10 @@ class LibreveeLightCard extends HTMLElement {
       rule: q('[data-r="rule"]'),
       target: q('[data-r="target"]'),
       lightTitle: q('[data-r="lightTitle"]'),
+      hand: q('[data-r="hand"]'),
+      palSrc: q('[data-r="palSrc"]'),
+      qRail: q('[data-r="qRail"]'),
+      qMore: q('[data-r="qMore"]'),
       strip: q('[data-r="strip"]'),
       segHelp: q('[data-r="segHelp"]'),
       segTitle: q('[data-r="segTitle"]'),
@@ -2056,7 +2296,7 @@ class LibreveeLightCard extends HTMLElement {
     this._r.q.addEventListener("input", () => {
       this._ui.q = this._r.q.value;
       this._ui.limit = SCENE_CHUNK;
-      if (this._ui.src === "community") this._queueCommunity();
+      if (this._ui.src === "palettes") this._queuePalettes();
       else this._updateExplore(this._v, true);
     });
     this._r.lookName.addEventListener("input", () => {
@@ -2164,7 +2404,7 @@ class LibreveeLightCard extends HTMLElement {
     r.power.disabled = v.offline;
 
     r.offline.innerHTML = v.offline
-      ? `<div class="ll-offline">${icon("offline", 20)}<span>The lamp is not answering on your network. Controls are paused and the picture shows the last known state.</span></div>`
+      ? `<div class="ll-offline">${icon("offline", 20)}<span>The lamp is not answering. Controls are paused until it is back.</span></div>`
       : "";
     this.shadowRoot.querySelectorAll(".ll-pane").forEach((p) => p.classList.toggle("ll-locked", v.offline));
 
@@ -2172,6 +2412,7 @@ class LibreveeLightCard extends HTMLElement {
     this._paintChips(v);
     this._paintTabs();
     this._updateLight(v);
+    this._updateQuickScenes(v);
     if (this._tab === "studio") this._updateStudio(v);
     if (this._tab === "scenes") this._updateExplore(v, false);
     this._updateMusic(v);
@@ -2339,6 +2580,7 @@ class LibreveeLightCard extends HTMLElement {
       const sig = `${this._editing.name}`;
       if (r.editing.dataset.sig !== sig) {
         r.editing.dataset.sig = sig;
+        r.hand.open = true;
         r.editing.innerHTML = `<span>Editing <b>${esc(this._editing.name)}</b>. Changes show on the lamp as you make them.</span><button type="button" class="ll-btn sm" data-act="stop-edit">Done</button>`;
       }
     } else {
@@ -2672,6 +2914,7 @@ class LibreveeLightCard extends HTMLElement {
       this._ui.name = d.name || this._ui.name;
       if (opts.go) this._selectTab("studio");
       this._applyDraft(d);
+      if (kind === "surprise" && this._tab !== "studio") this._toast(`${d.name || "A new look"} is on`, { act: "draft-undo", label: "Undo" });
     } catch (err) {
       this._toast(`The assistant did not answer${err?.message ? `: ${err.message}` : ""}`);
     } finally {
@@ -2684,6 +2927,7 @@ class LibreveeLightCard extends HTMLElement {
 
   _refreshBusy() {
     if (this._v) {
+      this._updateQuickScenes(this._v);
       this._updateQuick(this._v);
       if (this._tab === "scenes") this._updateExplore(this._v, true);
     }
@@ -2788,6 +3032,42 @@ class LibreveeLightCard extends HTMLElement {
       return this._draftFromStops(stops, { name: "From your photo", note: "Colours picked from your photo. Try another to start the blend somewhere else.", speed: 30, source: "photo" });
     });
     this._r.photo.value = "";
+  }
+
+  // Light tab: one rail with the things people reach for most. Surprise me first, then the running scene,
+  // favourites, recent scenes and a spread of the catalogue.
+  _updateQuickScenes(v) {
+    const r = this._r;
+    const st = this._st("scene");
+    const cat = st ? this._catalogue(st) : null;
+    const busy = this._ui.busy === "surprise";
+    const sig = [v.scene || "", busy, v.offline, cat?.id, this._store.fav.join("\u0001"), this._store.recent.join("\u0001")].join("|");
+    if (r.qRail.dataset.sig === sig) return;
+    r.qRail.dataset.sig = sig;
+    const keep = r.qRail.scrollLeft;
+    const names = [];
+    const add = (n) => {
+      if (n && cat && cat.catOf.has(n) && !names.includes(n)) names.push(n);
+    };
+    add(v.scene);
+    this._store.fav.forEach(add);
+    this._store.recent.forEach(add);
+    if (cat && names.length < 8) {
+      const step = Math.max(1, Math.floor(cat.all.length / 8));
+      for (let i = 0; i < cat.all.length && names.length < 8; i += step) add(cat.all[i]);
+    }
+    const icons = st?.attributes?.icons && typeof st.attributes.icons === "object" ? st.attributes.icons : {};
+    const lead = `<button type="button" class="ll-q ll-q-new${busy ? " is-busy" : ""}" data-act="surprise" ${busy || v.offline ? "disabled" : ""} aria-busy="${busy}"><span class="ll-q-art">${icon("sparkle", 26)}</span><span class="ll-q-name">${busy ? "Working on it" : "Surprise me"}</span></button>`;
+    const tiles = names
+      .map((n) => {
+        const on = n === v.scene;
+        const img = icons[n] ? `<img src="${esc(icons[n])}" alt="" loading="lazy" decoding="async" draggable="false">` : "";
+        return `<button type="button" class="ll-q${on ? " is-active" : ""}" data-act="tile" data-src="govee" data-name="${esc(n)}" aria-pressed="${on}" aria-label="${esc(n)}${on ? ", running" : ""}"><span class="ll-q-art" style="--ta:${esc(tileArt(n))}">${img}</span><span class="ll-q-name">${esc(n)}</span></button>`;
+      })
+      .join("");
+    r.qRail.innerHTML = lead + tiles;
+    r.qRail.scrollLeft = keep;
+    r.qMore.hidden = !cat;
   }
 
   _updateQuick(v) {
@@ -2988,7 +3268,7 @@ class LibreveeLightCard extends HTMLElement {
       r.musicBody.innerHTML = `
         <div class="ll-section-head"><h3>Music mode</h3><span class="ll-last" title="The lamp cannot report its music mode">${icon("history", 14)}Last set</span></div>
         ${sw ? `<div class="ll-toggle-row"><div><b>Lights follow the sound</b><small>${on ? "Music mode is on" : "Music mode is off"}</small></div><button type="button" class="ll-toggle" data-act="music-toggle" aria-pressed="${on}" aria-label="Music mode"><i></i></button></div>` : ""}
-        ${opts.length ? `<div class="ll-section-head"><h3>Style</h3></div><div class="ll-chips" role="group" aria-label="Music style">${opts.map((o) => `<button type="button" class="ll-chip${o === cur ? " is-on" : ""}" data-act="music-mode" data-name="${esc(o)}" aria-pressed="${o === cur}">${esc(o)}</button>`).join("")}</div>` : ""}
+        ${opts.length ? `<div class="ll-section-head"><h3>Style</h3></div><div class="ll-styles" role="group" aria-label="Music style">${opts.map((o) => `<button type="button" class="ll-style${o === cur ? " is-on" : ""}" data-act="music-mode" data-name="${esc(o)}" aria-pressed="${o === cur}"><b>${esc(o)}</b>${MUSIC_HINTS[o.toLowerCase()] ? `<small>${MUSIC_HINTS[o.toLowerCase()]}</small>` : ""}</button>`).join("")}</div>` : ""}
         ${sens ? `<div data-r="sensSlot"></div>` : ""}`;
       if (sens) {
         this._musicSens = makeSlider({
@@ -3121,13 +3401,14 @@ class LibreveeLightCard extends HTMLElement {
     const r = this._r;
     const ui = this._ui;
     for (const b of r.srcBtns) b.setAttribute("aria-selected", b.dataset.src === ui.src ? "true" : "false");
-    r.q.placeholder = ui.src === "govee" ? "Search Govee scenes" : ui.src === "looks" ? "Search your looks" : "Search community effects";
+    r.q.placeholder = ui.src === "govee" ? "Search Govee scenes" : ui.src === "looks" ? "Search your looks" : "Search palettes";
     r.qclear.hidden = !ui.q;
-    if (ui.src === "community" && this._community.status === "idle") {
-      this._fetchCommunity(false);
+    r.palSrc.hidden = ui.src !== "palettes";
+    if (ui.src === "palettes" && this._pal.status === "idle") {
+      this._fetchPalettes(false);
       return;
     }
-    const c = this._community;
+    const c = this._pal;
     const st = this._st("scene");
     const sceneCat = st ? this._catalogue(st) : null;
     const look = v.look ? `${v.look.kind}:${v.look.name}` : "";
@@ -3143,7 +3424,7 @@ class LibreveeLightCard extends HTMLElement {
       sceneCat?.id,
       this._lookNames("snap").join("\u0001"),
       this._lookNames("diy").join("\u0001"),
-      ui.src === "community" ? [c.status, c.items.length, c.sort, c.more].join("|") : "",
+      ui.src === "palettes" ? [c.status, c.items.length, c.source, c.sort, c.tag, c.more].join("|") : "",
       ui.refreshUntil > Date.now() ? 1 : 0,
       ui.theme,
       ui.busy,
@@ -3154,7 +3435,7 @@ class LibreveeLightCard extends HTMLElement {
     r.searchRow.hidden = false;
     if (ui.src === "govee") this._exploreGovee(v, st, sceneCat);
     else if (ui.src === "looks") this._exploreLooks(v);
-    else this._exploreCommunity();
+    else this._explorePalettes();
   }
 
   _exploreGovee(v, st, cat) {
@@ -3338,46 +3619,38 @@ class LibreveeLightCard extends HTMLElement {
     r.gridFoot.innerHTML = items.length > ui.limit ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show more <small>(${items.length - ui.limit} left)</small></button>` : "";
   }
 
-  _exploreCommunity() {
+  _explorePalettes() {
     const r = this._r;
-    const c = this._community;
-    r.chips.innerHTML = COMMUNITY_SORTS.map(
-      ([k, l]) => `<button type="button" class="ll-chip${c.sort === k ? " is-on" : ""}" data-act="csort" data-sort="${k}" aria-pressed="${c.sort === k}">${l}</button>`
-    ).join("");
+    const c = this._pal;
+    const cfg = PAL_SOURCES[c.source];
+    const chip = (act, v, label, on) => `<button type="button" class="ll-chip${on ? " is-on" : ""}" data-act="${act}" data-v="${esc(v)}" aria-pressed="${on}">${esc(label)}</button>`;
+    r.palSrc.innerHTML = Object.entries(PAL_SOURCES)
+      .map(([k, s]) => `<button type="button" role="tab" data-act="psrc" data-psrc="${k}" aria-selected="${c.source === k}">${esc(s.label)}</button>`)
+      .join("");
+    const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+    r.chips.innerHTML = [
+      ...cfg.sorts.map(([k, l]) => chip("psort", k, l, c.sort === k)),
+      ...(cfg.sorts.length && cfg.tags.length ? ['<span class="ll-chip-sep" aria-hidden="true"></span>'] : []),
+      ...(cfg.tags.length ? [chip("ptag", "", "All", !c.tag), ...cfg.tags.map((t) => chip("ptag", t, cap(t), c.tag === t))] : []),
+    ].join("");
     r.gridFoot.innerHTML = "";
     if (c.status === "loading") {
-      r.grid.innerHTML = this._skeleton();
+      r.grid.innerHTML = this._skeleton(8);
     } else if (c.status === "unsupported") {
-      r.grid.innerHTML = this._stateHtml("globe", "Community needs a newer Librevee", "Update the Librevee integration to browse effects other people shared in the Govee app.");
-    } else if (c.status === "unsigned") {
-      r.grid.innerHTML = this._stateHtml(
-        "user",
-        "Sign in to browse the community",
-        "Add your Govee account in the Librevee integration settings. It only reads shared effects. Nothing is posted.",
-        `<button type="button" class="ll-btn" data-act="comm-retry">${icon("refresh", 16)}I have signed in</button>`
-      );
+      r.grid.innerHTML = this._stateHtml("palette", "Palettes need a newer Librevee", "Update the Librevee integration to browse free colour palettes and gradients.");
     } else if (c.status === "error") {
-      r.grid.innerHTML = this._stateHtml("offline", "Could not reach the community", "Check your connection and try again.", `<button type="button" class="ll-btn" data-act="comm-retry">${icon("refresh", 16)}Try again</button>`);
+      const alt = c.source === "lifx" ? "" : `<button type="button" class="ll-btn" data-act="psrc" data-psrc="lifx">${icon("palette", 16)}Show moods</button>`;
+      r.grid.innerHTML = this._stateHtml("offline", "Could not load palettes", "Check the connection and try again. Moods work without internet.", `<div class="ll-state-acts"><button type="button" class="ll-btn" data-act="pal-retry">${icon("refresh", 16)}Try again</button>${alt}</div>`);
     } else if (!c.items.length) {
-      r.grid.innerHTML = this._stateHtml("search", "No effects found", this._ui.q.trim() ? `Nothing for “${this._ui.q.trim()}”.` : "Nothing shared yet.");
+      r.grid.innerHTML = this._stateHtml("search", "No palettes found", this._ui.q.trim() ? `Nothing for “${this._ui.q.trim()}”.` : c.tag ? "Nothing with that tag yet." : "Nothing here yet.");
     } else {
-      r.grid.innerHTML = `<div class="ll-tiles">${c.items
-        .map((it) =>
-          this._tileHtml({
-            src: "community",
-            id: it.id,
-            name: it.title || "Untitled",
-            img: it.image || "",
-            bg: tileArt(it.title || String(it.id), it.colors),
-            meta: [
-              ...(it.likes != null ? [["heart", this._short(it.likes)]] : []),
-              ...(it.downloads != null ? [["download", this._short(it.downloads)]] : []),
-            ],
-            sub: it.author ? `by ${it.author}` : "",
-          })
-        )
+      r.grid.innerHTML = `<div class="ll-ptiles">${c.items
+        .map((p) => {
+          const sub = p.likes != null ? `<span>${icon("heart", 13)}${this._short(p.likes)}</span>` : p.tags[0] ? `<span>${esc(cap(p.tags[0]))}</span>` : "";
+          return `<button type="button" class="ll-pt" data-act="pal" data-id="${esc(p.id)}" aria-label="${esc(p.title)}"><span class="ll-pt-art" style="--pg:${esc(palCss(p))}"></span><span class="ll-pt-name">${esc(p.title)}</span><span class="ll-pt-sub">${sub}</span></button>`;
+        })
         .join("")}</div>`;
-      r.gridFoot.innerHTML = c.more ? `<button type="button" class="ll-btn wide ll-more" data-act="comm-more">Show more</button>` : "";
+      r.gridFoot.innerHTML = `${c.more ? `<button type="button" class="ll-btn wide ll-more" data-act="pal-more">Show more</button>` : ""}<p class="ll-credit">${esc(cfg.credit)}</p>`;
     }
   }
 
@@ -3386,15 +3659,15 @@ class LibreveeLightCard extends HTMLElement {
     return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
   }
 
-  _queueCommunity() {
-    const c = this._community;
+  _queuePalettes() {
+    const c = this._pal;
     window.clearTimeout(c.timer);
-    c.timer = window.setTimeout(() => this._fetchCommunity(false), 350);
+    c.timer = window.setTimeout(() => this._fetchPalettes(false), 350);
     this._r.qclear.hidden = !this._ui.q;
   }
 
-  async _fetchCommunity(append) {
-    const c = this._community;
+  async _fetchPalettes(append) {
+    const c = this._pal;
     if (!this._hass || !this._map) return;
     if (typeof this._hass.callWS !== "function") {
       c.status = "unsupported";
@@ -3408,23 +3681,12 @@ class LibreveeLightCard extends HTMLElement {
     }
     this._updateExplore(this._v, true);
     try {
-      const res = await this._hass.callWS({
-        type: "librevee/community/search",
-        entity_id: this._map.primary,
-        sort: c.sort,
-        query: this._ui.q.trim(),
-        page: c.page,
-      });
+      const res = await this._hass.callWS({ type: "librevee/palettes/search", source: c.source, sort: c.sort, query: this._ui.q.trim(), tag: c.tag, page: c.page });
       if (req !== c.req) return;
-      if (res && res.signed_in === false) {
-        c.status = "unsigned";
-        c.items = [];
-      } else {
-        const items = Array.isArray(res?.items) ? res.items : [];
-        c.items = append ? c.items.concat(items) : items;
-        c.more = Boolean(res?.has_more);
-        c.status = "ready";
-      }
+      const items = (Array.isArray(res?.items) ? res.items : []).map(palNorm).filter(Boolean);
+      c.items = append ? c.items.concat(items) : items;
+      c.more = Boolean(res?.has_more);
+      c.status = "ready";
     } catch (err) {
       if (req !== c.req) return;
       c.status = err?.code === "unknown_command" ? "unsupported" : "error";
@@ -3441,6 +3703,11 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _closeSheet() {
+    const s = this._ui.sheet;
+    if (s?.type === "palette") {
+      this._palStop();
+      if (!s.saved && this._draft) this._toast(`“${s.item.title}” is on the lamp`, { act: "draft-undo", label: "Undo" });
+    }
     this._ui.sheet = null;
     this._r.sheet.querySelector("dialog")?.close();
     this._r.sheet.hidden = true;
@@ -3488,26 +3755,29 @@ class LibreveeLightCard extends HTMLElement {
       }
     } else {
       const it = s.item;
-      title = it.title || "Untitled";
-      sub = it.author ? `Shared by ${it.author}` : "Shared in the Govee community";
-      bg = tileArt(title, it.colors);
-      body = `${
-        it.likes != null || it.downloads != null
-          ? `<div class="ll-tile-meta">${it.likes != null ? `<span>${icon("heart", 14)}${this._short(it.likes)} likes</span>` : ""}${it.downloads != null ? `<span>${icon("download", 14)}${this._short(it.downloads)} saves</span>` : ""}</div>`
-          : ""
-      }
-        <label class="ll-field">Save as<input type="text" data-r="sheetName" value="${esc(title.slice(0, 40))}" maxlength="40" autocomplete="off"></label>
-        <div class="ll-acts">
-          <button type="button" class="ll-act primary" data-act="comm-save" data-play="1">${icon("play", 20)}<span>Save and play</span></button>
-          <button type="button" class="ll-act" data-act="comm-save" data-play="0">${icon("bookmark", 20)}<span>Save to My looks</span></button>
-        </div>`;
+      title = it.title;
+      sub = PAL_SOURCES[it.source]?.label || PAL_SOURCES[this._pal.source].label;
+      const opt = (act, v, label, on) => `<button type="button" class="ll-opt" data-act="${act}" data-v="${v}" aria-pressed="${on}">${label}</button>`;
+      body = `<div class="ll-pv" data-r="pv" data-motion="none" aria-hidden="true">${"<i></i>".repeat(this._segN)}</div>
+        ${
+          it.kind === "swatches" && it.colors.length > 1
+            ? `<div class="ll-flab">Spread</div><div class="ll-opts n2" role="group" aria-label="Spread">${opt("pal-spread", "bands", "Bands", s.spread === "bands")}${opt("pal-spread", "smooth", "Smooth", s.spread === "smooth")}</div>`
+            : ""
+        }
+        <div class="ll-flab">Motion</div>
+        <div class="ll-opts n5" role="group" aria-label="Motion">${PAL_MOTIONS.map(([k, l]) => opt("pal-motion", k, l, s.motion === k)).join("")}</div>
+        <div data-r="palSpeed" hidden></div>
+        <p class="ll-note" data-r="palMsg" hidden></p>
+        <label class="ll-field">Save as<input type="text" data-r="sheetName" value="${esc(it.title.slice(0, 40))}" maxlength="40" autocomplete="off"></label>
+        <div class="ll-row2"><button type="button" class="ll-btn" data-act="pal-done">Done</button><button type="button" class="ll-btn primary" data-act="pal-save">${icon("bookmark", 16)}Save as a look</button></div>
+        <p class="ll-credit">${esc(it.attribution || PAL_SOURCES[it.source]?.credit || "")}</p>`;
     }
-    const img = s.type === "community" && s.item.image ? `<img src="${esc(s.item.image)}" alt="" decoding="async">` : "";
+    const art = s.type === "palette" ? "" : `<div class="ll-tile-art" style="--ta:${esc(bg)}"></div>`;
     const swap = Boolean(r.sheet.querySelector("dialog[open]"));
     r.sheet.hidden = false;
     r.sheet.innerHTML = `<dialog class="ll-dlg${swap ? " is-swap" : ""}" data-act="sheet-bg" aria-label="${esc(title)}"><div class="ll-sheet">
       <div class="ll-sheet-head"><div><h3>${esc(title)}</h3><span class="ll-tile-sub">${esc(sub)}</span></div><button type="button" class="ll-sheet-x" data-act="sheet-close" aria-label="Close">${icon("close", 20)}</button></div>
-      <div class="ll-tile-art" style="--ta:${esc(bg)}">${img}</div>
+      ${art}
       ${body}</div></dialog>`;
     const dlg = r.sheet.querySelector("dialog");
     dlg.addEventListener("cancel", (e) => {
@@ -3515,13 +3785,14 @@ class LibreveeLightCard extends HTMLElement {
       this._closeSheet();
     });
     dlg.showModal();
-    const input = r.sheet.querySelector("[data-r='sheetName']");
+    if (s.type === "palette") this._palStart();
+    const input = s.type === "palette" ? null : r.sheet.querySelector("[data-r='sheetName']");
     (input || r.sheet.querySelector(".ll-act.primary") || r.sheet.querySelector(".ll-btn.primary") || r.sheet.querySelector(".ll-sheet-x"))?.focus();
     if (input) input.select();
     r.sheet.querySelector("[data-r='sheetName']")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        r.sheet.querySelector("[data-act='look-rename-do'], [data-act='comm-save'][data-play='1']")?.click();
+        r.sheet.querySelector("[data-act='look-rename-do'], [data-act='pal-save']")?.click();
       }
     });
   }
@@ -3565,21 +3836,157 @@ class LibreveeLightCard extends HTMLElement {
     return true;
   }
 
-  async _communitySave(play) {
+  // ----- palette preview: the lamp shows the palette live while the sheet is open -----
+
+  _palDraft(s) {
+    const it = s.item;
+    return this._draftFromStops(palStops(it), { name: it.title, arrange: it.kind === "swatches" && s.spread === "bands" ? "steps" : undefined });
+  }
+
+  _palStart() {
     const s = this._ui.sheet;
-    if (!s || s.type !== "community") return;
-    const name = (this._r.sheet.querySelector("[data-r='sheetName']")?.value || s.item.title || "").trim().slice(0, 40);
-    if (!name) return;
-    try {
-      await this._hass.callWS({ type: "librevee/community/save", entity_id: this._map.primary, id: s.item.id, name, play });
-    } catch (err) {
-      this.dispatchEvent(new CustomEvent("hass-notification", { detail: { message: `Could not save that effect: ${err?.message || err}` }, bubbles: true, composed: true }));
+    const slot = this._r.sheet.querySelector("[data-r='palSpeed']");
+    s.speedUi = makeSlider({
+      label: "Speed",
+      min: 5,
+      max: 100,
+      format: (v) => `${Math.round(v)}%`,
+      onChange: (v) => {
+        s.speed = v;
+        this._palQueue();
+      },
+    });
+    s.speedUi.set(s.speed);
+    slot.appendChild(s.speedUi.el);
+    slot.hidden = s.motion === "none";
+    this._palPaintPv();
+    window.clearInterval(this._palIv);
+    if (!this._reduced) this._palIv = window.setInterval(() => this._palTick(), 900);
+    this._palTry();
+  }
+
+  _palStop() {
+    window.clearInterval(this._palIv);
+    window.clearTimeout(this._palT);
+    this._palIv = 0;
+  }
+
+  _palQueue() {
+    window.clearTimeout(this._palT);
+    this._palT = window.setTimeout(() => this._palTry(), 260);
+  }
+
+  // The strip in the sheet shows what the segments get; motion is acted out by a slow tick.
+  _palPaintPv() {
+    const s = this._ui.sheet;
+    const pv = this._r.sheet.querySelector("[data-r='pv']");
+    if (!pv || s?.type !== "palette") return;
+    this._palCols = this._palDraft(s).segments;
+    pv.dataset.motion = s.motion;
+    [...pv.children].forEach((el, i) => {
+      el.style.setProperty("--c", cssRgb(this._palCols[i] || [0, 0, 0]));
+      el.style.opacity = "";
+    });
+    this._palPh = 0;
+  }
+
+  _palTick() {
+    const s = this._ui.sheet;
+    const pv = this._r.sheet.querySelector("[data-r='pv']");
+    if (!pv || s?.type !== "palette" || s.motion === "none" || s.motion === "breathe" || !this._palCols) return;
+    const cols = this._palCols;
+    const n = cols.length;
+    const ph = ++this._palPh;
+    [...pv.children].forEach((el, i) => {
+      let c = cols[i];
+      if (s.motion === "flow") c = cols[(i + ph) % n];
+      else if (s.motion === "twinkle" && Math.random() < 0.35) c = cols[Math.floor(Math.random() * n)];
+      el.style.setProperty("--c", cssRgb(c));
+      if (s.motion === "chase") el.style.opacity = i === ph % n ? "1" : "0.35";
+    });
+  }
+
+  _palSpec(s) {
+    const it = s.item;
+    const cols = it.kind === "gradient" ? Array.from({ length: 5 }, (_, i) => sampleAt(it.stops, i / 4)) : it.colors.slice(0, 6);
+    const roles = ["base", "mid", "accent", "highlight", "accent", "mid"];
+    const palette = cols.map((c, i) => ({ hex: rgbToHex(c), role: roles[i] || "mid" }));
+    let accent = 0;
+    cols.forEach((c, i) => {
+      if (rgbToHsv(c)[1] > rgbToHsv(cols[accent])[1]) accent = i;
+    });
+    const parts = {
+      body: {
+        on: true,
+        look: { type: it.kind === "swatches" && s.spread === "bands" ? "bands" : "gradient", colors: cols.map((_, i) => i), spread: "along" },
+        motion: s.motion === "none" ? { type: "none" } : { type: s.motion, speed: Math.round(s.speed), dir: "fwd", depth: 60 },
+      },
+    };
+    if (MODELS[this._model].zones) {
+      parts.projector = { on: true, look: { type: "solid", colors: [accent] }, motion: { type: "ripple", speed: Math.round(s.speed) } };
+      parts.base = { on: false };
+    }
+    return { v: 1, name: it.title.slice(0, 40), tags: ["palette"], palette, brightness_pct: clamp(Math.round(this._v?.bri || 80), 5, 100), parts, stages: null };
+  }
+
+  async _palTry() {
+    const s = this._ui.sheet;
+    if (!s || s.type !== "palette") return;
+    const note = this._r.sheet.querySelector("[data-r='palMsg']");
+    const say = (t) => {
+      if (note) {
+        note.textContent = t;
+        note.hidden = !t;
+      }
+    };
+    if (!this._v || this._v.offline) {
+      say("The lamp is offline, so this is only a preview.");
       return;
     }
+    if (this._ui.busy) {
+      this._palQueue();
+      return;
+    }
+    say("");
+    await this._makeDraft("palette", async () => this._palDraft(s), { go: false });
+    if (this._ui.sheet !== s || s.motion === "none") return;
+    await this._segQueue;
+    try {
+      const res = await this._hass.callWS({ type: "librevee/ai/apply", entity_id: this._map.primary, spec: this._palSpec(s) });
+      if (res?.report?.[this._map.primary]?.engine === "static") say("This lamp can only hold the colours still for now.");
+    } catch (err) {
+      say(err?.code === "unknown_command" ? "Motion needs a newer Librevee. The lamp shows the colours still." : "Could not start the motion. The lamp shows the colours still.");
+    }
+  }
+
+  async _palSave() {
+    const s = this._ui.sheet;
+    if (!s || s.type !== "palette") return;
+    const name = (this._r.sheet.querySelector("[data-r='sheetName']")?.value || s.item.title).trim().slice(0, 40);
+    if (!name) return;
+    let still = false;
+    if (s.motion !== "none") {
+      try {
+        await this._hass.callWS({ type: "librevee/ai/save", entity_id: this._map.primary, name, spec: { ...this._palSpec(s), name } });
+        s.saved = true;
+        this._closeSheet();
+        this._toast(`Saved “${name}” to My looks`, { act: "go-looks", label: "View" });
+        this._ui.sig = "";
+        this._update();
+        return;
+      } catch (err) {
+        if (err?.code !== "unknown_command") {
+          this._toast("Could not save that look. Try again.");
+          return;
+        }
+        still = true;
+      }
+    }
+    this._ui.name = name;
+    s.saved = true;
+    await this._saveLook(false);
     this._closeSheet();
-    this._toast(play ? `Saved “${name}” and playing it` : `Saved “${name}” to My looks`, { act: "go-looks", label: "View" });
-    this._ui.sig = "";
-    this._update();
+    if (still) this._toast(`Saved “${name}” still. Motion needs a newer Librevee.`, { act: "go-looks", label: "View" });
   }
 
   _editLook(kind, name) {
@@ -3616,6 +4023,7 @@ class LibreveeLightCard extends HTMLElement {
     const t = e.target.closest("[data-act]");
     if (!t || !this._v) return;
     const act = t.dataset.act;
+    if (act === "seg" || act === "layer" || (act === "zone" && t.closest(".ll-art"))) this._r.hand.open = true;
     const sheet = this._ui.sheet;
     switch (act) {
       case "surprise":
@@ -3730,11 +4138,11 @@ class LibreveeLightCard extends HTMLElement {
         if (this._ui.src !== t.dataset.src) {
           this._ui.src = t.dataset.src;
           this._ui.theme = "";
-          this._ui.chip = this._ui.src === "community" ? "popular" : "all";
+          this._ui.chip = "all";
           this._ui.limit = SCENE_CHUNK;
           this._ui.q = "";
           this._r.q.value = "";
-          if (this._ui.src === "community") this._community.status = "idle";
+          if (this._ui.src === "palettes") this._pal.status = "idle";
           this._updateExplore(this._v, true);
         }
         break;
@@ -3743,22 +4151,59 @@ class LibreveeLightCard extends HTMLElement {
         this._ui.limit = SCENE_CHUNK;
         this._updateExplore(this._v, true);
         break;
-      case "csort":
-        this._community.sort = t.dataset.sort;
-        this._fetchCommunity(false);
+      case "psrc": {
+        const c = this._pal;
+        c.source = t.dataset.psrc;
+        c.sort = PAL_SOURCES[c.source].sorts[0]?.[0] || "az";
+        c.tag = "";
+        this._ui.q = "";
+        this._r.q.value = "";
+        this._fetchPalettes(false);
         break;
-      case "comm-retry":
-        this._fetchCommunity(false);
+      }
+      case "psort":
+        this._pal.sort = t.dataset.v;
+        this._fetchPalettes(false);
         break;
-      case "comm-more":
-        this._community.page += 1;
-        this._fetchCommunity(true);
+      case "ptag":
+        this._pal.tag = t.dataset.v;
+        this._fetchPalettes(false);
+        break;
+      case "pal-retry":
+        this._fetchPalettes(false);
+        break;
+      case "pal-more":
+        this._pal.page += 1;
+        this._fetchPalettes(true);
+        break;
+      case "pal": {
+        const item = this._pal.items.find((x) => x.id === t.dataset.id);
+        if (item) this._openSheet({ type: "palette", item, motion: "none", speed: 40, spread: item.kind === "swatches" && item.colors.length <= 4 ? "bands" : "smooth", saved: false });
+        break;
+      }
+      case "pal-motion":
+      case "pal-spread": {
+        const s = this._ui.sheet;
+        if (s?.type !== "palette") break;
+        const key = act === "pal-motion" ? "motion" : "spread";
+        s[key] = t.dataset.v;
+        for (const b of this._r.sheet.querySelectorAll(`[data-act='${act}']`)) b.setAttribute("aria-pressed", String(b.dataset.v === s[key]));
+        this._r.sheet.querySelector("[data-r='palSpeed']").hidden = s.motion === "none";
+        this._palPaintPv();
+        this._palQueue();
+        break;
+      }
+      case "pal-save":
+        this._palSave();
+        break;
+      case "pal-done":
+        this._closeSheet();
         break;
       case "qclear":
         this._ui.q = "";
         this._r.q.value = "";
         this._ui.limit = SCENE_CHUNK;
-        if (this._ui.src === "community") this._fetchCommunity(false);
+        if (this._ui.src === "palettes") this._fetchPalettes(false);
         else this._updateExplore(this._v, true);
         this._r.q.focus();
         break;
@@ -3770,10 +4215,6 @@ class LibreveeLightCard extends HTMLElement {
         const src = t.dataset.src;
         if (src === "govee") this._selectScene(t.dataset.name);
         else if (src === "looks") this._playLook(t.dataset.kind, t.dataset.name);
-        else {
-          const item = this._community.items.find((x) => String(x.id) === t.dataset.id);
-          if (item) this._openSheet({ type: "community", item });
-        }
         break;
       }
       case "fav": {
@@ -3829,9 +4270,6 @@ class LibreveeLightCard extends HTMLElement {
         this._lookCommand("delete_look", { name, kind: kind === "diy" ? "diy" : "snapshot" }, `Deleted “${name}”`);
         break;
       }
-      case "comm-save":
-        this._communitySave(t.dataset.play === "1");
-        break;
       case "sheet-close":
         this._closeSheet();
         break;
