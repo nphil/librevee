@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 *.pem
 .DS_Store
+# Raw device/app captures: private (account data), never committed
+captures/
