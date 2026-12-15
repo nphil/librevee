@@ -93,7 +93,7 @@ Verified on real lamps (2026-12-14, LAN `ptReal`): scene stream on both lamps (t
 
 **Not verified on hardware (check before relying on them):**
 
-- **Native motions.** The effect bytes `effects/encoder.py` builds for `flow`, `breathe`, `twinkle`, `chase` and `step` follow the firmware reading; how they look on the lamps (speed, depth, chase direction) is not yet checked.
+- **Native motions.** `flow` (H6072) and `breathe` (H60B0) are verified on the lamps. The bytes `effects/encoder.py` builds for `twinkle`, `chase`, `step` and the other lamp/motion pairs follow the firmware reading but are not yet checked (speed, depth, chase direction).
 - **Music mode.** The frame `33 05 13 <mode> <sensitivity>` is a guess and is built in one function (`frames.music`). The mode codes are the Developer API's option positions, not proven protocol values.
 - **Which zone the H60B0 drops** when a third is switched on (the model follows `models.ZONE_ON_TURNS_OFF`).
 - **H6072 segment count** (8 vs 10), the H6072 segment brightness frame (`33 05 15 02`), and the whole-lamp colour frame `33 05 15 01` used with all-segments mask for colour temperature.

@@ -46,7 +46,7 @@ def _ramp_ticks(ramp: int, diff: int) -> int:
         return 0
     if ramp >= 0xC9:
         return ceil(diff / (ramp - 199))
-    return min(_MAX_RAMP, diff * max(1, 200 - ramp))
+    return min(_MAX_RAMP, diff * max(1, 201 - ramp))
 
 
 def _timeline(entries: list[bytes]) -> list[tuple[int, int, int]]:
