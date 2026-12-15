@@ -345,7 +345,9 @@ class SetupAndFlowTest(PlatformTestCase):
             },
         )
         forward = AsyncMock()
+        card = AsyncMock()
         with (
+            patch.object(integration, "_async_register_card", card),
             patch.object(self.hass.config_entries, "async_forward_entry_setups", forward),
             patch.object(
                 self.hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
@@ -359,6 +361,7 @@ class SetupAndFlowTest(PlatformTestCase):
             self.assertEqual((device.name, device.area_id), ("Dining Floor Lamp", dining.id))
             self.assertTrue(lamp.state.migrated)
             self.assertEqual(forward.await_args.args[1], integration.LAMP_PLATFORMS)
+            card.assert_awaited_once_with(self.hass, integration.CARD_LIGHT_URL)
             self.assertEqual(fake.actuations(), [])  # setting up never actuates
             self.assertTrue(await integration.async_unload_entry(self.hass, entry))
 

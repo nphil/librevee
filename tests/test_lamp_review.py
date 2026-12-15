@@ -285,7 +285,7 @@ class SegmentSnapshotTest(LampTestCase):
         await lamp.async_set_segments([0], rgb=(255, 0, 0))
         await lamp.async_set_segments([1], kelvin=2700, brightness_pct=30)
         got = hexes(lamp.snapshot_frames())
-        base = lamp._h6072_color_frame(lamp.state.rgb, lamp.state.kelvin, lamp.all_segments_mask).hex()
+        base = lamp.h6072_color_frame(lamp.state.rgb, lamp.state.kelvin, lamp.all_segments_mask).hex()
         self.assertEqual(got[1], base)
         self.assertIn(fr.segments_color((255, 0, 0), None, (0, 0, 0), 0x80).hex(), got)
         self.assertIn(fr.segments_brightness(30, 0x40).hex(), got)

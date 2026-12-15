@@ -38,6 +38,7 @@ from .lan import (
 from .looks import KIND_SNAPSHOT, KINDS, LooksStore
 from .models import MODELS, ZONE_IDS, ZONE_ON_TURNS_OFF, ZONES, LampModel
 from .scenes import SceneCatalogue
+from .preview import LampPreview
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -204,6 +205,7 @@ class LibreveeLamp:
             hass, STORE_VERSION, f"librevee.lamp_{device_id.replace(':', '').lower()}"
         )
         self.reported: dict[str, Any] = {}
+        self.preview = LampPreview(self)
         self.signal = f"{SIGNAL_LAMP_UPDATE}_{device_id}"
         self._lan = LanLamp(
             client,
@@ -235,6 +237,7 @@ class LibreveeLamp:
             self._spawn(self._async_fetch_quietly())
 
     async def async_stop(self) -> None:
+        await self.preview.async_shutdown()  # put the lamp back before the link goes away
         for task in list(self._bg):
             task.cancel()
         if self._rediscover_task is not None:
@@ -315,6 +318,7 @@ class LibreveeLamp:
                 s.power = bool(data["onOff"])
         else:
             if "onOff" in data:
+                self.preview.lamp_reported_power(bool(data["onOff"]))
                 s.power = bool(data["onOff"])
             if data.get("brightness"):
                 s.brightness = max(1, min(100, int(data["brightness"])))
@@ -394,6 +398,7 @@ class LibreveeLamp:
         kelvin: int | None = None,
     ) -> None:
         s = self.state
+        self._user_action()
         if kelvin is not None:
             kelvin = self._clamp_kelvin(kelvin)
             rgb = None
@@ -405,6 +410,7 @@ class LibreveeLamp:
             if brightness_pct is not None:
                 s.brightness = max(1, min(100, int(brightness_pct)))
                 self._lan.send_message(msg_brightness(s.brightness), key="brightness")
+                s.active = None  # a manual edit: what is on is no longer the named look
                 self._leave_music()
             if rgb is not None or kelvin is not None:
                 s.rgb, s.kelvin = (rgb, None) if rgb is not None else (s.rgb, kelvin)
@@ -415,6 +421,7 @@ class LibreveeLamp:
         self.commit()
 
     async def async_turn_off(self) -> None:
+        self._user_action()
         self._lan.send_message(msg_turn(False), key="turn")
         self.state.power = False
         self.commit()
@@ -451,22 +458,67 @@ class LibreveeLamp:
             raise ServiceValidationError(f"Scene {name!r} cannot be played: {err}") from err
 
     async def async_apply_scene(self, name: str) -> None:
-        self._play("scene", name, self.check_scene(name))
+        frames = self.check_scene(name)
+        self._user_action()
+        self._play("scene", name, frames)
 
     async def async_apply_look(self, kind: str, name: str) -> None:
         frames = self.looks.frames(self.device_id, kind, name)
         if frames is None:
             raise ServiceValidationError(f"Unknown {kind} look {name!r}")
+        self._user_action()
         self._play(kind, name, frames)
 
     async def async_clear_effect(self) -> None:
         """"None" in a scene select: forget the effect and re-send colour and brightness."""
+        self._user_action()
         s = self.state
         had_effect = s.active is not None
         s.active = None
         if had_effect and s.power is True:
             self._resend_base_look()
         self.commit()
+
+    def _user_action(self) -> None:
+        """Something other than a preview changes the lamp: a running preview is dropped, and
+        what the user did stays (nothing is put back)."""
+        self.preview.user_changed()
+
+    def state_after(self, frames: list[bytes]) -> LampState:
+        """A copy of the model as it would be after `frames` (nothing is sent or changed)."""
+        saved = self.state
+        self.state = LampState.from_dict(saved.as_dict())
+        try:
+            self._interpret_frames(frames)
+            return self.state
+        finally:
+            self.state = saved
+
+    async def async_restore(self, snap: LampState) -> None:
+        """Put the lamp and the model back to `snap` (power, brightness, colour, segments, zones,
+        scene or look, music). A lamp that was off is switched off again at the end."""
+        was_on = self.state.power is True
+        snap.migrated, snap.pending_ids = self.state.migrated, self.state.pending_ids
+        self.state = snap
+        if not was_on and snap.power is not False:
+            self._lan.send_message(msg_turn(True), key="turn")
+        if not self.model.zones:
+            self._resend_base_look()  # brightness and colour; this also ends a running scene
+        try:
+            frames = self.snapshot_frames()
+        except ServiceValidationError:
+            frames = [fr.master_brightness(snap.brightness)]
+        self._lan.send_frames(frames, key="look")
+        if snap.music_on:
+            code = self.model.music_code(snap.music_mode or self.model.music_modes[0])
+            self._lan.send_frames([fr.music(code, snap.music_sensitivity)], key="music")
+        if snap.power is False:
+            self._lan.send_message(msg_turn(False), key="turn")
+        self.commit()
+
+    async def drain(self, timeout: float = 5.0) -> None:
+        """Wait until the queued commands have gone out (used before the link is closed)."""
+        await self._lan.async_drain(timeout)
 
     def snapshot_frames(self) -> list[bytes]:
         """Frames that would bring the lamp back to its current (last set) look."""
@@ -491,7 +543,7 @@ class LibreveeLamp:
                 if z.on is not True:
                     continue
                 out.append(fr.zone_power(ZONE_IDS[zone], True))
-                out.extend(self._zone_color_frames(zone, z.rgb, z.kelvin, z.brightness))
+                out.extend(self.zone_color_frames(zone, z.rgb, z.kelvin, z.brightness))
             if s.zones["ripple"].on is not None:
                 out.append(fr.ripple_speed(s.ripple_speed))
             if s.zones["side"].on is True:
@@ -530,7 +582,7 @@ class LibreveeLamp:
             if self.model.zones:
                 out.append(fr.side_color(approx_rgb(kelvin) if kelvin else rgb or (0, 0, 0), kelvin, mask))
             else:
-                out.append(self._h6072_color_frame(rgb or (0, 0, 0), kelvin, mask))
+                out.append(self.h6072_color_frame(rgb or (0, 0, 0), kelvin, mask))
         for pct, indices in levels.items():
             mask = self.segment_mask(indices)
             out.append(
@@ -540,10 +592,10 @@ class LibreveeLamp:
 
     def _segment_snapshot(self) -> list[bytes]:
         s = self.state
-        out = [self._h6072_color_frame(s.rgb, s.kelvin, self.all_segments_mask)]
+        out = [self.h6072_color_frame(s.rgb, s.kelvin, self.all_segments_mask)]
         return out + self._segment_override_frames()
 
-    def _h6072_color_frame(self, rgb: Rgb, kelvin: int | None, mask: int) -> bytes:
+    def h6072_color_frame(self, rgb: Rgb, kelvin: int | None, mask: int) -> bytes:
         white = approx_rgb(kelvin) if kelvin else (0, 0, 0)
         return fr.segments_color(None if kelvin else rgb, kelvin, white, mask)
 
@@ -589,6 +641,7 @@ class LibreveeLamp:
         }
 
     async def async_send_frames(self, frames: list[bytes]) -> None:
+        self._user_action()
         self._lan.send_frames(frames)
         self._interpret_frames(frames)
         self.state.active = None
@@ -721,7 +774,7 @@ class LibreveeLamp:
 
     # -- zones (H60B0) -----------------------------------------------------------------
 
-    def _zone_color_frames(
+    def zone_color_frames(
         self, zone: str, rgb: Rgb, kelvin: int | None, brightness: int | None
     ) -> list[bytes]:
         out: list[bytes] = []
@@ -753,6 +806,7 @@ class LibreveeLamp:
         """Change one zone. Anything but `on=False` lights it, then applies colour/brightness."""
         if not self.model.zones:
             raise ServiceValidationError(f"{self.sku} has no zones")
+        self._user_action()
         s = self.state
         z = s.zones[zone]
         if zone == "bottom" and rgb is not None:
@@ -780,12 +834,12 @@ class LibreveeLamp:
                 z.brightness = max(1, min(100, int(brightness_pct)))
             if recolour:
                 frames.extend(
-                    self._zone_color_frames(
+                    self.zone_color_frames(
                         zone, z.rgb, z.kelvin, z.brightness if brightness_pct is not None else None
                     )
                 )
             elif brightness_pct is not None:
-                frames.extend(self._zone_color_frames(zone, z.rgb, z.kelvin, z.brightness)[-1:])
+                frames.extend(self.zone_color_frames(zone, z.rgb, z.kelvin, z.brightness)[-1:])
             if zone == "side":  # a whole-ring change replaces what single segments had
                 if recolour:
                     self._clear_segments(colours=True)
@@ -806,7 +860,9 @@ class LibreveeLamp:
     async def async_set_ripple_speed(self, speed: int) -> None:
         if not self.model.zones:
             raise ServiceValidationError(f"{self.sku} has no ripple")
+        self._user_action()
         self.state.ripple_speed = max(0, min(100, int(speed)))
+        self.state.active = None
         self._lan.send_frames([fr.ripple_speed(self.state.ripple_speed)], key="ripple-speed")
         self.commit()
 
@@ -820,6 +876,7 @@ class LibreveeLamp:
         kelvin: int | None = None,
         brightness_pct: int | None = None,
     ) -> None:
+        self._user_action()
         count = self.segment_count
         if not segments or any(i < 0 or i >= count for i in segments):
             raise ServiceValidationError(f"Segments are numbered 0 to {count - 1}")
@@ -839,7 +896,7 @@ class LibreveeLamp:
                 out.append(fr.side_brightness(brightness_pct, mask))
         else:
             if rgb is not None or kelvin is not None:
-                out.append(self._h6072_color_frame(rgb or (0, 0, 0), kelvin, mask))
+                out.append(self.h6072_color_frame(rgb or (0, 0, 0), kelvin, mask))
             if brightness_pct is not None:
                 out.append(fr.segments_brightness(brightness_pct, mask))
         self._ensure_power()
@@ -864,6 +921,7 @@ class LibreveeLamp:
         sensitivity: int | None = None,
     ) -> None:
         s = self.state
+        self._user_action()
         if mode is not None:
             if mode not in self.model.music_modes:
                 raise ServiceValidationError(f"Unknown music mode {mode!r}")

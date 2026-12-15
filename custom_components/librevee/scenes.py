@@ -27,6 +27,7 @@ class Scene:
     category: str
     code: int
     param: str  # base64 `scenceParam`, may be empty
+    icon: str = ""  # URL of Govee's picture for the scene; only ever read from the cache
 
     def frames(self) -> list[bytes]:
         return scene_frames(self.param, self.code)
@@ -53,8 +54,15 @@ def parse_catalogue(payload: dict[str, Any]) -> list[Scene]:
                 unique = f"{name} ({n})"
                 n += 1
             seen.add(unique)
+            icons = scene.get("iconUrls") or []
             scenes.append(
-                Scene(unique, cat_name, int(code), str(effect.get("scenceParam") or ""))
+                Scene(
+                    unique,
+                    cat_name,
+                    int(code),
+                    str(effect.get("scenceParam") or ""),
+                    str(icons[0]) if icons and isinstance(icons[0], str) else "",
+                )
             )
     return scenes
 
@@ -76,7 +84,13 @@ class SceneCatalogue:
         if data:
             self._set(
                 [
-                    Scene(s["name"], s.get("category", ""), int(s["code"]), s.get("param", ""))
+                    Scene(
+                        s["name"],
+                        s.get("category", ""),
+                        int(s["code"]),
+                        s.get("param", ""),
+                        s.get("icon", ""),
+                    )
                     for s in data.get("scenes", [])
                 ]
             )
@@ -119,7 +133,13 @@ class SceneCatalogue:
         await self._store.async_save(
             {
                 "scenes": [
-                    {"name": s.name, "category": s.category, "code": s.code, "param": s.param}
+                    {
+                        "name": s.name,
+                        "category": s.category,
+                        "code": s.code,
+                        "param": s.param,
+                        "icon": s.icon,
+                    }
                     for s in scenes
                 ]
             }

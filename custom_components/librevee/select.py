@@ -73,7 +73,7 @@ class LampSceneSelect(_EffectSelect):
 
     kind = "scene"
     _attr_icon = "mdi:palette"
-    _unrecorded_attributes = frozenset({"categories"})
+    _unrecorded_attributes = frozenset({"categories", "icons"})
 
     def __init__(self, lamp: LibreveeLamp) -> None:
         super().__init__(lamp, "scene", "Scene")
@@ -84,7 +84,11 @@ class LampSceneSelect(_EffectSelect):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"categories": self.lamp.catalogue.categories}
+        return {
+            "categories": self.lamp.catalogue.categories,
+            # Picture URLs from the cached catalogue ({scene name: url}); nothing is fetched here.
+            "icons": {s.name: s.icon for s in self.lamp.catalogue.scenes if s.icon},
+        }
 
     async def _apply(self, name: str) -> None:
         await self.lamp.async_apply_scene(name)

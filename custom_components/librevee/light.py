@@ -235,7 +235,7 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
     """The whole lamp: power, brightness, colour, colour temperature and scene effects."""
 
     _attr_supported_features = LightEntityFeature.EFFECT
-    _unrecorded_attributes = frozenset({"looks", "zones", "segment_colors"})
+    _unrecorded_attributes = frozenset({"looks", "zones", "segment_colors", "preview"})
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
 
     def __init__(self, lamp: LibreveeLamp) -> None:
@@ -282,6 +282,7 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             "active_look": s.active,
             "looks": self.lamp.looks_by_kind(),
             "music_on": s.music_on,
+            "preview": self.lamp.preview.info,
         }
         if self.lamp.model.zones:
             attrs["zones"] = self.lamp.zone_attributes()
