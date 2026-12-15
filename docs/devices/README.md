@@ -1,0 +1,30 @@
+# Device research: Govee floor lamps (H6072, H60B0)
+
+Static analysis of the stock firmware and the Govee app for two lamps, done 2026-12-14 to plan full local control and a firmware replacement. **Nothing here has been tested on a lamp and neither lamp is supported by Librevee yet.** Each document tags its claims as observed in the binary (with addresses) or inferred, and ends with the questions that need hardware.
+
+| Document | Covers |
+| --- | --- |
+| [`h6072-wifi.md`](h6072-wifi.md) | H6072 Lyra, Wi-Fi chip (RTL8720CF): UART link to the light controller, pins, LAN API, cloud, Bluetooth, update path, what an ESPHome component needs |
+| [`h60b0-wifi.md`](h60b0-wifi.md) | H60B0 Uplighter, Wi-Fi chip (RTL8720CM, Matter 1.3): the same, plus the Matter data and the flash map |
+| [`h60b0-light-controller.md`](h60b0-light-controller.md) | H60B0 light controller (Freqchip FR801xH BLE SoC): LED outputs, ripple motor, buttons, command frames, effects, Bluetooth, its own update |
+| [`govee-app.md`](govee-app.md) | Govee Home 7.8.10: Bluetooth encryption and update sequence (decoded from a capture), state read-back, scene data sources, firmware endpoints, feature inventory |
+
+How the firmware images were obtained: [`../protocol.md`](../protocol.md#6-getting-a-devices-stock-wi-fi-firmware-read-only). The images and the raw capture are local only (`firmware/`, `captures/`), never committed.
+
+## The picture so far
+
+- **Two chips per lamp.** A Realtek Wi-Fi chip (network, cloud, Matter) and a separate light controller with its own Bluetooth radio (LEDs, motor, buttons, effects). They talk over a UART at 115200 baud with `55 01` framed messages; this is a different dialect from the H7131 heater's `55 10` link. The Wi-Fi chip only relays: 20-byte app frames go through command `0x83`, and it never sees pixel data.
+- **Replacing the Wi-Fi firmware keeps the lamp's effects**, because they run on the controller. An ESPHome component has to speak the UART dialect (device info `0x81`, status `0x82`, on/off, level and colour `0x86`–`0x88`, app frames `0x83`) and answer the controller's start-up handshake.
+- **H6072 install route:** same chip and image format as the heater, update check over plain HTTP, the same size, md5 and checksum rules. The DNS-override route used for the heater very likely works. The bootloader was not in the image, so this is not proven.
+- **H60B0 install route:** not ready. The slot addresses come from the ROM and are unknown, and LibreTiny's generic layout overlaps the Matter factory data. A flash dump of a real unit is needed first.
+- **More than the app offers (found in the H60B0 controller):** a factory command that sets the ripple motor's direction as well as speed, a factory mode that writes raw RGB, a "Razer" streaming mode for frame-by-frame colour data, and firmware brightness ceilings on the PWM outputs (the ripple pair is capped near 70 %). The side ring has 8 addressable positions in hardware; there is nothing finer to unlock. Any use of the factory paths needs hardware tests and care with the ceilings, which are probably thermal limits.
+- **State read-back:** the LAN API cannot return zone or segment state. Over Bluetooth the H60B0 answers a batch read and the H6072 answers `aa a5 <group>` segment reads. Over UART the controller pushes status frames (`0xC1`–`0xC3`), which is what a replacement firmware would use.
+- **Bluetooth:** H60B0 app traffic is encrypted (AES-128 on whole blocks, RC4 for the rest, session key from an `E7 01`/`E7 02` handshake); H6072 traffic is plain with an XOR checksum. The H60B0 controller's own update runs over the same encrypted channel and ends with a CRC32 check.
+- **Bluetooth proxy:** both chips can scan, but no stock path forwards advertisements, and ESPHome's Bluetooth proxy only exists for ESP32. It would have to be written for the Realtek Bluetooth stack. Treat it as a separate, uncertain project.
+- **Scenes:** the built-in catalogue for a model is a public HTTP list; each entry carries the parameter block that is cut into `a3` multi-packet frames and sent to the lamp. The DIY format is only partly mapped.
+
+## Known gaps
+
+- No copy of the H6072 light-controller firmware (Govee's check offered no update for it), so its hardware map is missing.
+- The Govee app's code is packed; the app document rests on the capture, the app's stored data and public projects, not on decompiled code. Some settings commands and the DIY format are unverified.
+- Physical wiring (which pads carry the UART, debug and boot pins) is not known for either lamp.

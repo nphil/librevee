@@ -1,0 +1,145 @@
+# Govee Home 7.8.10: H60B0 Uplighter and H6072 Lyra
+
+**Observed:** The Android capture shows an encrypted Bluetooth link for the H60B0 and a plain Bluetooth link for the H6072. The entire H60B0 controller update decodes to the exact 338,444-byte file saved by the app. The H60B0 also returns a batch of live settings over Bluetooth; it does not have to rely on the app remembering the last command.
+
+**Evidence:** `bt/btsnoop_hci_261214_190056.log` (Bluetooth HCI connections 3 and 9 for H60B0, 5 for H6072; confirmed by firmware version replies), `net.pcap`, `logcat.txt`, Android 7.8.10 APKs, and relevant files under `app_data_after.tgz`. These owner captures are private; the examples below omit identifiers and credentials. External observations are attributed to their source and were not repeated on the lamps. **Observed** means recorded in one of these sources; **inferred** means the interpretation or model support still needs checking.
+
+## 1. Bluetooth transport and updater
+
+### GATT and encryption
+
+**Observed —** attribute discovery and traffic in the HCI capture:
+
+| Purpose | Service / characteristic UUID | Attribute value handle |
+| --- | --- | --- |
+| Lamp control service, both models | `00010203-0405-0607-0809-0a0b0c0d1910` | Service starts at `0x000e` |
+| Control replies, lamp to app | `00010203-0405-0607-0809-0a0b0c0d2b10` | `0x0010`, read + notify |
+| Commands, app to lamp | `00010203-0405-0607-0809-0a0b0c0d2b11` | `0x0014`, app uses ATT Write Command (`0x52`) |
+| H60B0 OTA service | `02f00000-0000-0000-0000-00000000fe00` | Service starts at `0x0017` |
+| H60B0 OTA version information | `02f00000-0000-0000-0000-00000000ff03` | `0x0019`, read |
+| H60B0 OTA replies | `02f00000-0000-0000-0000-00000000ff02` | `0x001b`, read + notify |
+| H60B0 OTA read characteristic | `02f00000-0000-0000-0000-00000000ff00` | `0x001f`, read |
+| H60B0 OTA commands and blocks | `02f00000-0000-0000-0000-00000000ff01` | `0x0021`, write / write without response |
+
+**Observed —** the tablet offered an ATT MTU of 517 bytes; the H60B0 replied with 512, and the H6072 with 247. Use UUID discovery rather than assuming attribute numbers carry over to other firmware. The OTA service UUIDs match the [Freqchip FR801xH SDK, `ota_service.h`](https://github.com/qdfreqchip/FR801xH-SDK/blob/master/components/ble/profiles/ble_ota/ota_service.h); the app's OTA message layout differs from that SDK's example.
+
+**Observed —** the H60B0 frames match [Govee Toolkit's `Codec::apply`, `schedule`, and `session_seed`](https://github.com/damient/govee-toolkit/blob/main/packages/rust/src/ble/encode.rs). For each write or notification value, encrypt each whole 16-byte block with AES-128-ECB and XOR the remaining bytes with the beginning of an RC4 stream using the same 16-byte key. Both stages restart at each attribute value. For regular control traffic, build the 20-byte plaintext first (zero padding; byte 19 is XOR of bytes 0–18), then encode all 20 bytes. The four bytes after the AES block are encrypted payload and checksum, not a separate authentication tag. OTA messages use the same cipher but do not add the 20-byte control checksum.
+
+| Step | Observed plaintext | Key in use |
+| --- | --- | --- |
+| 1 | App sends `e7 01` plus filler/checksum; lamp replies `e7 01`. Reply bytes 2 through 17 (zero-based) are the 16-byte session key. | Shared bootstrap key, identified by `q()` in Govee Toolkit's `encode.rs` |
+| 2 | App sends `e7 02` plus filler/checksum; lamp acknowledges `e7 02`. The full reply is not an echo of the request in this capture. | Bootstrap key, both directions |
+| 3 | Normal control values and the OTA service's reads from the notify channel and writes. | Session key directly; no extra hash or mixing step |
+
+**Observed —** all four handshake frames per H60B0 connection and all 66 following control values across both connections pass the plaintext XOR check. The capture covers the H60B0 controller hardware `3.05.01` firmware update `1.00.12` → `1.00.15`; the H6072 on hardware `3.02.00`, controller `2.04.10`, used the same control characteristics with plain checksummed frames and no `e7` exchange. In `files/global/common.preferences_pb`, `global_common_KEY_BLE_ENCRYPT_SUPPORT_CONFIG` contains an empty `encSkuList` despite the observed H60B0 encryption. **Inferred:** this list alone cannot select the codec. Govee Toolkit documents an advertisement flag (`0x40`); its position and applicability to both lamps still need verifying. The capture does not establish a version threshold or all affected SKUs.
+
+### H60B0 OTA sequence, decrypted
+
+**Observed —** HCI connection 9, after enabling notifications on the OTA service. Values below exclude the Bluetooth protocol header. `LE` means least-significant byte first.
+
+| Phase | App write at `0x0021` | Lamp notification at `0x001b` | Meaning and limits |
+| --- | --- | --- | --- |
+| Prepare | `03 09 00 0c 2a 05 00` | `00 03 04 00 00 30 05 00` | **Observed:** request ends in image size `0x00052a0c` (338,444); response ends in `0x00053000`, the same size rounded up to 4,096 bytes. **Inferred:** prepare/erase the destination. |
+| Begin | `04 09 00 0c 2a 05 00` | `00 04 00 00` | **Observed:** repeats the size, then begins streaming. **Inferred:** declare/start the image. |
+| Stream | `seq:u16 LE` followed by 220 image bytes | `02 0b 00 00` after every tenth full block (153 times) | **Observed:** sequence 1–1,538; each value is 222 bytes; roughly 13–15 ms between writes. **Inferred:** periodic transfer marker; `02` does not imply a failed update. |
+| End of image / check | `f0 ff` followed by the last 84 bytes | `00 05 06 00 00 28 05 00 b8 01` | **Observed:** final value is 86 bytes; reply decodes as result `00`, operation `05`, six bytes of data (`0x00052800`, `0x01b8` in LE). **Inferred:** transfer completion/check report; no separate check request or transmitted hash was seen. |
+| Finish | `09` | `00 09 00 00` | **Observed:** final command and result. **Inferred:** finish/reboot, consistent with `OTA_CMD_REBOOT` in [Freqchip `ota.h`](https://github.com/qdfreqchip/FR801xH-SDK/blob/master/components/ble/profiles/ble_ota/ota.h). |
+
+**Observed —** the app sends `09` about 11 ms after the final image write, before either the `05` or `09` notification arrives. A client should not wait for the `05` notification before sending `09` based on this trace.
+
+**Observed —** stripping each two-byte block prefix and concatenating the 1,539 decoded payloads yields a byte-for-byte match to `GoveeHomeHard_H60B0_3.05.01_1.00.15` (SHA-256 `39fdc8b3edd8a24445b90a910e5d44062ffb4ec1231ae8274d848a01ce8e1234`). Other OTA versions and transfer retries are not verified.
+
+## 2. Lamp commands and state readback
+
+**Observed —** the project brief records independently tested H60B0 LAN `ptReal` writes below. Each prefix is padded to 19 bytes and given a final XOR checksum, then base64-encoded. BLE uses the binary value instead; H60B0's observed BLE transport requires encryption. **Inferred:** identical plaintext commands may work over the other transports; a LAN write by itself does not prove the BLE/cloud acknowledgement format.
+
+| Feature | Bytes or request | Evidence and transport |
+| --- | --- | --- |
+| Whole-lamp power, RGB/white, brightness | `turn` with `value: 0/1`; `colorwc` with RGB and `colorTemInKelvin`; `brightness` with `value: 1..100` | **Observed —** [Govee LAN API](https://app-h5.govee.com/user-manual/wlan-guide); generic raw forms `33 01 <0/1>` and `33 04 <level>` are in [Govee Toolkit, BLE §2](https://github.com/damient/govee-toolkit/blob/main/docs/protocol/ble.md), not seen as writes in these two sessions. |
+| H60B0 zone on/off | `33 30 <zone 1..3> <01/00>` | **Observed —** LAN test in project brief. `1` ripple, `2` side, `3` bottom. |
+| H60B0 ripple colour / brightness / motor speed | `33 05 2c 01 01 <R G B> <K:u16>`; `33 05 2c 01 02 <1..100>`; `33 05 2c 01 03 <0..100>` | **Observed —** LAN tests in brief. **Inferred:** Kelvin uses big-endian, consistent with BLE readback; no second motor operation established. |
+| H60B0 side colour / brightness | `33 05 2c 02 01 <R G B> <K:u16> <mask>`; `33 05 2c 02 02 <1..100> <mask>` | **Observed —** LAN tests in brief. Side ring has eight independently selectable segments. Exact bit-to-physical-position order not captured here. |
+| H60B0 bottom white / brightness | `33 05 2c 03 01 <K:u16>`; `33 05 2c 03 02 <1..100>` | **Observed —** LAN tests in brief. **Inferred:** Kelvin uses big-endian, as above. |
+| H6072 colour and segments | Plain `33 05 15 01 <R G B> <K:u16 BE> <three white bytes> <mask>`; brightness `33 05 15 02 <level> <mask>` are family format candidates | **Observed —** [Govee Toolkit, BLE §2](https://github.com/damient/govee-toolkit/blob/main/docs/protocol/ble.md) describes this family; `aa 05 01` returned mode `15 01` on the H6072. **Inferred:** confirm mask length, order and write behaviour against H6072 before depending on the family format. |
+| Colour temperature limits | H60B0: `2700–6500 K`; H6072: `2000–9000 K` | **Observed externally —** published [Developer API capability captures, H60B0 and H6072](https://github.com/lasswellt/govee-homeassistant/blob/main/docs/device-catalog.md). Not a per-zone BLE limit; one H60B0 batch reported `5000 K` values. |
+| Scenes and DIY | `a3` parts + `33 05 04 <scene code LE> ...`; family DIY writes use an `a1` stream and `33 05 0a` | **Observed —** scene-form frames in H6072 cached `aiConfig.exampleEffect`; DIY family format in [hobbyquaker/govee2mqtt §2.3](https://github.com/hobbyquaker/govee2mqtt/blob/master/ROADMAP.md#23-ptreal--the-raw-packet-format-ble-att-values-sent-over-the-lan). Exact custom editor format and H60B0 prefix unverified. |
+| Music and snapshots | Account API advertises `musicMode` and `snapshot` on both models; family music commands include `33 05 13` | **Observed externally —** [Developer API capability captures](https://github.com/lasswellt/govee-homeassistant/blob/main/docs/device-catalog.md) and [Govee Toolkit, BLE §2](https://github.com/damient/govee-toolkit/blob/main/docs/protocol/ble.md). **Inferred:** which of those family music payloads are accepted here and how snapshots are stored. |
+| Clock / settings | `33 09 ...` and `33 09` reply; settings screens `H60B0SettingAc` and `SettingAcH6072` | **Observed —** both BLE sessions and `logcat.txt`. **Inferred:** the set payload is clock setup (compare [Govee Toolkit, BLE §2](https://github.com/damient/govee-toolkit/blob/main/docs/protocol/ble.md)); not evidence of timer programming or its storage. |
+| Timers, sleep/wake-up, gradual on/off, power-on memory, do-not-disturb | Exact setters and acknowledgement formats not established | **Observed —** H6072 emits `aa 11` and `aa 12` status replies; H60B0 includes `11` and `12` records in its batch. **Inferred:** these are scheduling-related candidates, not a verified mapping for each settings screen. |
+| Device name and other settings | `deviceName` in the device list; settings UI observed | **Observed —** app settings activities in `logcat.txt` and [wez/govee2mqtt `get_device_list`](https://github.com/wez/govee2mqtt/blob/main/src/undoc_api.rs). Neither a BLE rename command nor a write endpoint was tested. |
+
+**Observed externally —** [the H60B0 integration's field notes](https://github.com/lasswellt/govee-homeassistant/blob/main/docs/govee-protocol-reference.md#98-per-sku-workarounds-in-the-integration) report that speed `0` stops the ripple lens, and that the ripple and bottom lights cannot be active together; the side ring works with either. The cloud toggle state is blank in those notes. **Inferred:** present top/bottom as mutually exclusive in a replacement UI; do not infer which is active from the cloud's last requested state alone.
+
+### H60B0 batch read
+
+**Observed —** after `33 09`, the app sends `ac 03 04 41 a5 42 2c` (plus padding and checksum). The reply contains eleven `ac <part> <17 data bytes> <xor>` frames, numbered `00` through `09` and `ff`. After concatenating the data, this capture begins `0b 00 10 03 00`; at offset 5 it parses as `<tag> <length> <value>` records. `0b` equals the fragment count in this sample. Do not hardcode the prefix or count for other requests until tested.
+
+| Decoded item | Evidence | Interpretation |
+| --- | --- | --- |
+| `01 01 00`, `04 01 64` | **Observed —** tags `01` and `04` hold one byte each | **Inferred** from family `aa 01` / `aa 04`: power off and 100% global brightness. |
+| `05 07 2c 13 88 28 13 88 64` | **Observed —** 7-byte current-mode record | **Inferred:** `2c` custom zone mode; `13 88` is big-endian 5000 K, and `28` and `64` look like percentage values. Do not assign each field to a slider yet. |
+| `a5 11 <group> <four 4-byte records>` | **Observed —** groups `01`, `02`, `03`, each with 16 data bytes after the group. Groups 1–2 contain repeated `[64 ff e7 cc]`; group 3 has one populated record and zero padding. | **Inferred:** groups contain `[brightness, R, G, B]`. Eight populated records in groups 1–2 are consistent with eight side segments; the extra record's mapping is not verified. |
+| `41 02 ...`, `42 07 00 13 88 28 13 88 64` | **Observed —** tag lengths 2 and 7 | **Inferred:** additional zone state; the exact toggle and speed mapping is open. |
+| `07`, `11`, `12`, `23` | **Observed —** present in the same response | **Inferred:** version/identity and settings-related data. Individual field meanings beyond the version are not established. |
+
+**Observed —** separate requests `ab 01 02`, `ab 01 04`, `ab 01 05` also received indexed `ab` replies. These are not needed for the basic UI state table. The latter replies contain opaque device/account-specific data and are not included here. `aa 00` returned an exact echo.
+
+### H6072 individual reads
+
+**Observed —** plain GATT on connection 5. Every listed response uses the request prefix, padded to 19 bytes plus a checksum. The segment colours are example values from the capture, not default settings.
+
+| Request | Reply prefix and data | Meaning |
+| --- | --- | --- |
+| `aa 01`; `aa 04` | `aa 01 00`; `aa 04 28` | **Observed:** bytes; **inferred** using family definitions: off, 40% brightness. |
+| `aa 05 01` | `aa 05 15 01` | **Observed:** current colour mode matches the segmented family identifier. |
+| `aa 06`; `aa 07 03`; `aa 21`; `aa 20` | ASCII `2.04.10`; `03` + `3.02.00`; `2.06.02`; `1.02.00` | **Observed:** controller software, controller hardware, Wi-Fi software, Wi-Fi hardware; matches the SKU version record. |
+| `aa a5 <group>` | `aa a5 <group> <three 4-byte records>` for `01`, `02`, `03` | **Observed:** first record in group 1 is `64 66 ff 66`. **Inferred** using family definitions: brightness then RGB. Do not assume three groups are the full range, or equate protocol records with the number of zones exposed in the UI. |
+| `aa ba 01`; `aa a3`; `aa 23 ff`; `aa 11`; `aa 12` | `aa ba 01 00 64 64 64`; `aa a3 01`; and non-empty replies to the other three | **Observed:** status reads. Semantics not established here. |
+
+## 3. Scene, DIY and community data
+
+- **Observed externally —** [wez/govee2mqtt `get_scenes_for_device`](https://github.com/wez/govee2mqtt/blob/main/src/undoc_api.rs) fetches the built-in catalogue with `GET https://app2.govee.com/appsku/v1/light-effect-libraries?sku=<SKU>` and an `AppVersion` header, with no account token. The response is `data.categories[]` (`categoryId`, `categoryName`), with `scenes[]` (`sceneId`, `sceneName`, `sceneCode`, icon URLs, `rule`), and `lightEffects[]` (`scenceParamId`, `scenceParam` base64, `sceneCode`, `sceneType`, `specialEffect`, `speedInfo`, `rules`, `diyEffectCode`, `diyEffectStr`). The spelling `scenceParam` is literal.
+- **Observed —** H6072 `shared_prefs/govee_sensor_sp.xml` → `Config4DeiceFucH6072_<id>` → `aiConfig.exampleEffect[].res.opCommands[]` holds ready-to-send base64 `commands[]` and a `respond` value. The two examples decode to `a3 00 01 0b 02 ...` and `a3 00 01 08 02 ...`, followed by 17-byte data pieces with ascending part numbers and `ff` on the final part. Every packet is 20 bytes and passes the XOR check. Each example then selects with `33 05 04 92 01`, zero-padded with checksum. The `respond` prefixes are `a3 02` for the stream and `33 05` for the select; these are cached templates, not captured replies.
+- **Inferred** for H6072 standard built-ins, supported by the [external H6072 prefix table discussion](https://github.com/hobbyquaker/govee2mqtt/blob/master/ROADMAP.md#23-ptreal--the-raw-packet-format-ble-att-values-sent-over-the-lan): base64-decode `scenceParam` and prepend `01 <number of 17-byte parts> 02`. Slice that stream into 17-byte parts; prefix `a3 <part>` (`00` for first, `ff` for last), pad the last part and append XOR. Follow with a scene select using the catalogue's `sceneCode` in little-endian order. Some models use different prefixes, flags or speed fields; the H60B0 recipe is not verified.
+- **Observed —** the saved web bundle `p__common__ai-conversation__conversationPage__index.62595279.async.js` references `/v1/diys/ai-diy-share`; `p__sharePage__diyVideoPage__index.51e35935.async.js` references `/v1/diy-videos/contents`. The native app declares `ShareDiyVideoAc` and `RelativeDiyAc` in `assets/base2home_config.properties`. [wez/govee2mqtt `get_device_diy_scenes`](https://github.com/wez/govee2mqtt/blob/main/src/platform_api.rs) lists account DIY scenes through the Developer API with a Govee API key. **Inferred:** browsing/shared effects and personal DIY are distinct from the keyless built-in catalogue; the native Android community import/auth flow and full DIY editor format are not verified. No scene/community endpoints were called in this audit.
+
+## 4. Firmware endpoints
+
+| Target | Request and response | Evidence |
+| --- | --- | --- |
+| Wi-Fi module | `POST http://app.govee.com/device/rest/devices/v1/wifiCheckVersion`, with `sku`, `wifiVersionHard`, `wifiVersionSoft`, `device`, `timezoneID`, `yearDST`, `supportDST`. Reply `checkVersion` includes public `downloadUrl`, `size`, `md5`, `versionSoft`, and `needUpdate`. | **Observed —** working no-auth checks and original filenames in [protocol §6](../protocol.md#6-getting-a-devices-stock-wi-fi-firmware-read-only). Both Wi-Fi images already exist; this audit did not re-download them. |
+| Controller / BLE | `POST https://app2.govee.com/device/rest/devices/v1/checkVersion`, JSON fields `sku`, `versionHard`, `versionSoft`, `device`. The response `checkVersion` also has `global`, `des`, `time`, `showPopup`, `popUpDes`. | **Observed —** endpoint validates `sku` / `versionHard` and accepts a made-up ID without a token. H6072 `3.02.00` with older soft `2.04.00` and `2.04.09`, and H60B0 `3.05.01` with `1.00.12`, all returned `needUpdate:false`, size 0, empty URL. An empty answer does not tell us whether an account, rollout eligibility, or extra request fields are needed to get an offer. |
+| Controller file source | Cached filename pattern `GoveeHomeHard_<sku>_<controller hard>_<controller soft>`; H60B0 example is `GoveeHomeHard_H60B0_3.05.01_1.00.15` (338,444 bytes). | **Observed —** `files/H60B0/` and `net.pcap`: 345,930 bytes received on the large TLS flow to `d1f2504ijhdyjw.cloudfront.net`. **Inferred:** likely the controller download CDN for this transaction. The request path and signed-query requirements (if any) are hidden by TLS. Do not assume filename = URL. |
+
+**Observed —** no H6072 controller image or alternate H60B0 controller image was offered; none was saved. The only app-cloud requests made here were no-auth version checks using a fabricated device ID. No account credentials were used.
+
+## 5. Cloud MQTT and LAN
+
+- **Observed —** `logcat.txt` (`AWSIotMqttManager`) and `net.pcap` show TLS to `aqm3wd1qlc3dy-ats.iot.us-east-1.amazonaws.com:8883` and subscription to `GA/<opaque account topic>`. The app has account certificate material under `files/iot/`; the capture does not expose MQTT message bodies.
+- **Observed externally —** [wez/govee2mqtt `get_iot_key` and `get_device_list`](https://github.com/wez/govee2mqtt/blob/main/src/undoc_api.rs) show that a bearer-authenticated `GET /app/v1/account/iot/key` supplies the broker endpoint and TLS client certificate container (`p12`, `p12_pass`); the device list supplies the opaque publish topic. In [`src/service/iot.rs`, `send_real`](https://github.com/wez/govee2mqtt/blob/main/src/service/iot.rs), a `ptReal` write publishes `{"msg":{"cmd":"ptReal","data":{"command":["<base64 frame>"]},"cmdVersion":0,"transaction":"<request id>","type":1}}` to that device topic. Their status request includes the account topic so the broker can return state there. This is not Govee's separate API-key event feed.
+- **Observed —** the LAN protocol and independently verified zone writes in the project brief use `{"msg":{"cmd":"ptReal","data":{"command":["<base64 frame>"]}}}`. In Govee's LAN API, discovery uses UDP 4001, replies 4002, commands and status requests 4003. `devStatus` provides basic power, brightness, colour and Kelvin, not the rich `ac`/`aa a5` readback above. This audit did not establish which settings make Android select LAN over BLE or cloud. **Inferred:** for a replacement UI, treat LAN zone writes without an acknowledgement as desired state, not proof of the lamp's reported state.
+
+## 6. Replacement UI feature inventory
+
+| UI area | Dependency for a replacement | Evidence / guardrail |
+| --- | --- | --- |
+| Main detail: power, colour wheel, white, dimmer; H60B0 ripple/side/bottom and speed | Plain lamp commands; encrypted on H60B0 BLE. Local app logic for choosing zones and coalescing slider changes. | **Observed —** `H60B0DetailAC`, per-SKU colour disk config, LAN frames in §2. **Inferred:** keep global controls separate from per-zone values rather than guessing which a `devStatus` update changed. |
+| Segment editor and live state | Plain lamp commands plus BLE readback; selection/visual preview is app logic. | **Observed —** captured segment read records in §2. **Inferred:** keep a separate logical-to-physical mapping for each lamp. |
+| Preset scenes, DIY, Lighting Bot, share/community | Govee catalogue for the stock preset names/assets; local playback if the frames are already available. Community and AI content are server features. A replacement DIY editor can generate its own effects only after the model-specific format is known. | **Observed —** §3 and cached H6072 example frame data. **Inferred:** keep stock scenes, local DIY and cloud content separate in the UI. |
+| Music, saved looks and device options (timers, sleep/wake, fades, power-on memory, do-not-disturb, rename) | Music modes are setting candidates; app-only snapshots and scheduling can be offered separately from any lamp-stored equivalents. | **Observed —** `localSkuComponentConfigs.json` and captured settings activities, cloud capabilities and BLE results in §2. **Inferred:** without testing each setter, do not label a replacement feature as persisting on the lamp. |
+| Room/group effects and shortcuts | App logic for a local replacement; no extra lamp protocol needed to save and reapply an already supported set of commands. Original synced data can depend on the Govee account. | **Observed —** `KEY_ROOM_EFFECT_SUPPORT_DEVICE_MAP*` and room effect tables `LightEffectDetailData` / `RoomLightEffectCardData` in application data. **Inferred:** a local store can replace the app's saved recipes without mirroring its cloud. |
+| Firmware update; hidden, debug or factory tools | Version check + download service, then local BLE transfer; keep separate from everyday controls. | **Observed —** `OtaUpdateAcV3` in `logcat.txt`; OTA control and otherwise unlabeled `ab` queries in the capture. Debug/factory UI not verified: the floor-lamp app dex files use the `VBPD` packed payload at `0x41c8`, while `base.apk!classes.dex` exposes the native loader stub (`v68ae1757.l68ae1757`, `I68ae1757_00`). No runnable factory feature inferred from the stub. |
+
+### Bluetooth hardware and proxy feasibility
+
+**Observed —** the H60B0 light-controller image contains Freq SDK strings and serves the peripheral (GATT server) side of the phone-to-lamp BLE link; the app is the central (connecting) side. The H6072 likewise serves the BLE control link in this capture. The capture does not identify a scan/central role for either lamp radio, the usable antenna/pins, or a way to forward scanning traffic through the stock Wi-Fi module.
+
+**Inferred:** stock lamp control alone is not a Home Assistant Bluetooth proxy. For a proxy on this hardware, an implementation would need a lamp-side radio able to scan (and act as central for active proxying), a way to carry its events and connection operations over the network, and Home Assistant-compatible forwarding. The stock ESPHome Bluetooth proxy targets ESP32, so it cannot just be enabled on the existing Realtek image; consult the chip-specific analyses for hardware feasibility.
+
+## Open questions
+
+1. Identify the controller download path and why the version-check service issued no offer for the fabricated ID; obtain the H6072 controller image and an alternate H60B0 release without touching the lamps or their account state.
+2. Verify the advertisement rule and firmware cutoff for BLE encoding. Confirm OTA transfer recovery and what the `05` report checks; a successful capture cannot establish failure handling or signature verification.
+3. Map H60B0 batch records `41`, `42`, `a5`, `11`, `12`, `23` and the `2c` mode payload to real controls, especially per-zone power, ripple speed, and bottom/side white limits. Verify H6072 segment indexing and masks on relevant hardware revisions.
+4. Find the precise native scene request, H60B0 scene framing, DIY editor serialization, community authentication, and the actual packet formats for scheduling, saved settings and music. The opaque Android loader prevents attributing those to app methods in this build.
+5. Confirm the native Android LAN/cloud selection rule and which state the app reads back after each kind of write. Do not infer a factory command from an unknown opcode.

@@ -20,7 +20,7 @@ Workspace checkout: `/data/home/librevee`
 | `firmware/` | Stock Wi-Fi images of other Govee devices fetched for study (H6072, H60B0; not committed, see `docs/protocol.md` section 6) and reference H7131 OTA images (`H7131_SW1.00.29_OTA.bin` stock rollback image and `H7131_SW1.00.30_LOCAL.bin` patched local image) |
 | `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`, and `test_room_sensor.py`, which runs against a real Home Assistant core) and the firmware safety simulation (`test_firmware_sim.py` builds the real `components/librevee_h7131` source against `tests/firmware/esphome_stub.h` and runs `tests/firmware/sim_h7131.cpp` against a simulated MCU) |
 | `assets/` | Source SVG branding (`icon.svg`, `logo.svg`, `logo-dark.svg`); raster PNGs live under `custom_components/librevee/brand/` |
-| `docs/` | Deep technical docs: [`architecture.md`](docs/architecture.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |
+| `docs/` | Deep technical docs (research on devices not supported yet, e.g. the H6072 and H60B0 floor lamps, is under [`docs/devices/`](docs/devices/README.md)): [`architecture.md`](docs/architecture.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |
 | `hacs.json` | Home Assistant Community Store / Marketplace metadata |
 
 ## Common Commands
