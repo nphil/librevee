@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.2.0";
+const CARD_VERSION = "0.2.1";
 const CARD_TAG = "librevee-light-card";
 
 const MODELS = {
