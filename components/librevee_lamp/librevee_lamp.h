@@ -1,0 +1,196 @@
+#pragma once
+
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "esphome/components/binary_sensor/binary_sensor.h"
+#include "esphome/components/button/button.h"
+#include "esphome/components/socket/socket.h"
+#include "esphome/components/text_sensor/text_sensor.h"
+#include "esphome/components/uart/uart.h"
+#include "esphome/core/component.h"
+#include "esphome/core/defines.h"
+#ifdef USE_TIME
+#include "esphome/components/time/real_time_clock.h"
+#endif
+
+#include "flash_backup.h"
+#include "lamp_core.h"
+
+namespace esphome {
+namespace librevee_lamp {
+
+/// Counters shown in the "Controller link stats" diagnostic sensor.
+struct LampStats {
+  uint32_t tx_frames{0};
+  uint32_t tx_dropped{0};
+  uint32_t rx_unknown{0};
+  uint32_t rx_ignored{0};
+  uint32_t rx_malformed{0};
+  uint32_t lan_rx{0};
+  uint32_t lan_bad{0};
+  uint32_t lan_writes{0};
+  uint32_t lan_rejected{0};
+  uint32_t lan_not_ready{0};
+  uint32_t wake_requests{0};
+  uint8_t last_unknown_cmd{0};
+};
+
+class LibreveeLamp : public Component, public uart::UARTDevice {
+ public:
+  void setup() override;
+  void loop() override;
+  void dump_config() override;
+  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+
+  // Configuration (set from Python)
+  void set_boot_handshake(bool v) { this->boot_handshake_ = v; }
+  void set_answer_requests(bool v) { this->answer_requests_ = v; }
+  void set_link_timeout_ms(uint32_t v) { this->link_timeout_ms_ = v; }
+  void set_state_poll_ms(uint32_t v) { this->state_poll_ms_ = v; }
+  void set_expected_sku(const std::string &v) { this->expected_sku_ = v; }
+  void set_wifi_versions(const std::string &hard, const std::string &soft) {
+    this->wifi_hard_ = hard;
+    this->wifi_soft_ = soft;
+  }
+  void set_log_payloads(bool v) { this->log_payloads_ = v; }
+  void set_lan_api(bool v) { this->lan_api_ = v; }
+  void set_razer_lease_ms(uint32_t v) { this->razer_lease_ms_ = v; }
+  void set_flash_backup(const std::string &token, uint16_t port, uint32_t window_ms) {
+    this->flash_.configure(token, port, window_ms);
+  }
+#ifdef USE_TIME
+  void set_time(time::RealTimeClock *t) { this->time_ = t; }
+#endif
+
+  // Entities
+  void set_link_ok_binary_sensor(binary_sensor::BinarySensor *s) { this->link_ok_bs_ = s; }
+  void set_controller_version_text_sensor(text_sensor::TextSensor *s) { this->version_ts_ = s; }
+  void set_device_id_text_sensor(text_sensor::TextSensor *s) { this->device_id_ts_ = s; }
+  void set_light_state_text_sensor(text_sensor::TextSensor *s) { this->light_ts_ = s; }
+  void set_link_stats_text_sensor(text_sensor::TextSensor *s) { this->stats_ts_ = s; }
+  void set_flash_backup_text_sensor(text_sensor::TextSensor *s) { this->flash_ts_ = s; }
+
+  void start_flash_backup();
+
+ protected:
+  // UART side
+  void read_uart_(uint32_t now);
+  void handle_frames_(uint32_t now);
+  void handle_frame_(uint8_t cmd, const uint8_t *p, size_t len, uint32_t now);
+  void on_identity_(const uint8_t *p, size_t len);
+  void on_state_(uint8_t cmd, const uint8_t *p, size_t len, uint32_t now);
+  void on_service_config_(const uint8_t *p, size_t len);
+  void run_handshake_(uint32_t now);
+  void update_link_(uint32_t now);
+  void watch_network_(uint32_t now);
+  void check_razer_lease_(uint32_t now);
+
+  // Frames to the controller
+  void queue_(uint8_t cmd, std::vector<uint8_t> payload, bool latest_wins = false);
+  void queue_(uint8_t cmd, std::initializer_list<uint8_t> payload) { this->queue_(cmd, std::vector<uint8_t>(payload)); }
+  void process_tx_(uint32_t now);
+  void send_versions_();
+  void send_clock_();
+  void send_epoch_();
+  void mark_request_(uint32_t now);
+  bool time_valid_();
+
+  // LAN side (stage 2)
+  void lan_loop_(uint32_t now);
+  bool lan_open_sockets_();
+  void lan_service_(socket::Socket *sock);
+  void lan_handle_(const uint8_t *data, size_t len, const struct sockaddr_in &from);
+  void lan_reply_(const char *text, size_t len, const struct sockaddr_in &from);
+  bool writes_ready_() const;
+  bool status_ready_() const;
+  bool identity_ok_() const;
+
+  // Presentation
+  void publish_identity_();
+  void publish_light_();
+  void publish_stats_(uint32_t now);
+  void log_payload_(const char *dir, uint8_t cmd, const uint8_t *p, size_t len);
+
+  // Configuration
+  bool boot_handshake_{true};
+  bool answer_requests_{true};
+  uint32_t link_timeout_ms_{30000};
+  uint32_t state_poll_ms_{0};
+  uint32_t razer_lease_ms_{10000};
+  std::string expected_sku_{"H6072"};
+  std::string wifi_hard_{"1.02.00"};
+  std::string wifi_soft_{"9.00.01"};
+  bool log_payloads_{false};
+  bool lan_api_{false};
+#ifdef USE_TIME
+  time::RealTimeClock *time_{nullptr};
+#endif
+
+  binary_sensor::BinarySensor *link_ok_bs_{nullptr};
+  text_sensor::TextSensor *version_ts_{nullptr};
+  text_sensor::TextSensor *device_id_ts_{nullptr};
+  text_sensor::TextSensor *light_ts_{nullptr};
+  text_sensor::TextSensor *stats_ts_{nullptr};
+  text_sensor::TextSensor *flash_ts_{nullptr};
+
+  // Controller link
+  core::FrameParser parser_;
+  core::Identity identity_;
+  bool identity_conflict_{false};
+  core::LightState light_;
+  uint32_t state_ms_{0};
+  std::vector<uint8_t> pt_blob_;
+  core::ServiceConfig service_;
+  bool service_seen_{false};
+  LampStats stats_;
+  bool have_frame_{false};
+  bool link_ok_{false};
+  bool request_pending_{false};
+  uint32_t request_ms_{0};
+
+  // Handshake pacing
+  uint32_t boot_ms_{0};
+  bool versions_sent_{false};
+  uint32_t id_attempts_{0};
+  uint32_t last_id_request_ms_{0};
+  uint32_t state_attempts_{0};
+  uint32_t last_state_request_ms_{0};
+
+  // TX
+  std::deque<core::Outgoing> tx_;
+  size_t tx_bytes_{0};
+  uint32_t last_tx_ms_{0};
+  uint8_t tx_buf_[core::MAX_FRAME];
+  bool razer_active_{false};
+  uint32_t last_razer_ms_{0};
+
+  // Network edges
+  bool network_up_{false};
+  bool network_seen_{false};
+
+  // LAN API sockets
+  std::unique_ptr<socket::Socket> scan_sock_;
+  std::unique_ptr<socket::Socket> ctl_sock_;
+  bool multicast_joined_{false};
+  uint32_t lan_retry_ms_{0};
+  uint8_t lan_buf_[core::LanParser::MAX_DOCUMENT + 1];
+
+  // Publishing
+  std::string last_version_;
+  std::string last_stats_;
+  std::string last_light_;
+  uint32_t last_stats_ms_{0};
+
+  FlashBackupServer flash_;
+};
+
+class FlashBackupButton : public button::Button, public Parented<LibreveeLamp> {
+ protected:
+  void press_action() override { this->parent_->start_flash_backup(); }
+};
+
+}  // namespace librevee_lamp
+}  // namespace esphome
