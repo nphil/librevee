@@ -281,3 +281,26 @@ def scene_frames(param_b64: str | None, code: int) -> list[bytes]:
 
 def frames_to_b64(frames: list[bytes]) -> list[str]:
     return [base64.b64encode(f).decode("ascii") for f in frames]
+
+
+# --- H6095 scenes: PREPARED, NOT USED (model is `verified=False`; see docs/devices/h6095.md) ---
+
+OP_SCENE_H6095 = 0x58  # stream opcode of the H6095 catalogue scenes (from the app's packet config)
+H6095_MARKER = 0x50  # first byte of every H6095 `scenceParam`; the app strips it before streaming
+H6095_SELECT_EXTRA = b"\x00\xff"  # extra bytes the app appends to the selector for these scenes
+
+
+def select_scene_h6095(code: int) -> bytes:
+    """Selector `33 05 04 <code LE16> 00 ff` for an H6095 scene (extras from the app, unverified)."""
+    return xor_frame(bytes([0x33, 0x05, 0x04, code & 0xFF, (code >> 8) & 0xFF]) + H6095_SELECT_EXTRA)
+
+
+def h6095_scene_frames(param: bytes, code: int) -> list[bytes]:
+    """Frames the Govee app builds for an H6095 catalogue scene. NOT hardware-tested.
+
+    `param` is the decoded `scenceParam`: `50 | LL | 00 00 <layers> 00 | layers…`. The app drops
+    the `50`, streams the rest as opcode `58` (`stream_frames`), then sends the selector.
+    """
+    if len(param) < 3 or param[0] != H6095_MARKER or param[1] != len(param) - 3:
+        raise ValueError("not an H6095 catalogue parameter")
+    return [*stream_frames(OP_SCENE_H6095, param[1:]), select_scene_h6095(code)]

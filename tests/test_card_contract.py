@@ -65,3 +65,14 @@ class CardContractTest(unittest.TestCase):
 
     def test_card_does_not_send_its_own_look_kind(self) -> None:
         self.assertIn('kind === "snap" ? { ...item, kind: "snapshot" }', CARD)
+
+    def test_basic_model_card_only_sends_what_the_integration_allows(self) -> None:
+        """The H6095 is a basic model: the card builds no tabs for it and sends only light services."""
+        self.assertTrue(models.MODELS["H6095"].basic)
+        self.assertRegex(CARD, r'h6095: \{[^}]*basic: true')
+        build = CARD[CARD.index("  _buildBasic() {") : CARD.index("  _build() {")]
+        self.assertNotIn("data-tab", build)
+        self.assertNotIn('"librevee"', build)
+        self.assertNotIn("librevee/", build)
+        self.assertIn("this._updateBasic()", CARD)  # `_update` hands basic models to their own updater
+
