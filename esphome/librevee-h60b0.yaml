@@ -1,0 +1,142 @@
+substitutions:
+  name: librevee-h60b0
+  friendly_name: "Uplighter"
+
+# STAGE 0 build for the Govee H60B0 Uplighter (RTL8720CM Wi-Fi module): it listens and takes a
+# flash backup, nothing else. It is meant to be delivered through the stock firmware's own Matter
+# OTA slot. Read docs/devices/esphome-lamps.md ("H60B0 Matter OTA route") before using it:
+# the flash map below is INFERRED, not read from the lamp.
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # INFERRED from the stock updater's window constants (start >= 0x00C000, slot <= 0x1D0000,
+  # end <= 0x3AC000): two equal slots from 0x00C000. They are declared 0x1AC000 long, the smaller
+  # of the updater ceiling and the SDK-default length the stock Matter abort erases, so an image
+  # that fits here fits either way. Verify both addresses against the partition table in the
+  # first flash backup before using ESPHome's own OTA: it writes to the address declared here.
+  #
+  # The preferences store (kvs) is moved to 0x3FB000+0x4000. LibreTiny's default for this board
+  # (0x3F8000+0x8000) would overwrite the Matter factory data at 0x3F8000 (per-unit device
+  # attestation certificate and keys, not recoverable) and the GID copy at 0x3FA000. The new
+  # range is a gap in every flash address the stock image uses (INFERRED, not proven free). The
+  # store is formatted on first boot, so whatever is there is erased. "tail" declares the last
+  # sector only so the backup helper can read the whole 4 MB chip; nothing writes it.
+  platformio_options:
+    board_flash.ota1: "0x00C000+0x1AC000"
+    board_flash.ota2: "0x1DC000+0x1AC000"
+    board_flash.kvs: "0x3FB000+0x4000"
+    board_flash.tail: "0x3FF000+0x1000"
+    build_flags:
+      # Hardware UART0 on PA14 (TX) / PA13 (RX): the pins the stock Wi-Fi firmware drives toward
+      # the controller (observed in its code). The board wiring itself is not confirmed.
+      - -DPIN_SERIAL0_TX=14u
+      - -DPIN_SERIAL0_RX=13u
+
+rtl87xx:
+  board: generic-rtl8720cm-4mb-1712k
+
+# Pull the Librevee component directly from GitHub, like the other builds. For a local checkout
+# use "type: local, path: <repo>/components" instead.
+external_components:
+  - source:
+      type: git
+      url: https://github.com/nphil/librevee
+      ref: main
+    components: [librevee_lamp]
+    refresh: 1d
+
+# Serial logging off: UART0 belongs to the controller link.
+logger:
+  baud_rate: 0
+  level: INFO
+
+# Add api_encryption_key to your ESPHome secrets.yaml. Firmware updates are protected by the
+# same key as the API.
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption:
+
+safe_mode:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Modem sleep drops multicast: the Govee LAN scan (UDP multicast 4001) would miss the lamp.
+  power_save_mode: none
+  # The fallback hotspot stays open on purpose: it is the emergency way back in when the lamp
+  # cannot reach your Wi-Fi.
+  ap:
+    ssid: "${name} Fallback"
+
+captive_portal:
+
+# Clock for the controller. Without it the controller gets no time.
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# Controller link: 115200 8N1 on PA14 TX / PA13 RX (INFERRED from the stock firmware).
+uart:
+  id: controller_uart
+  tx_pin: PA14
+  rx_pin: PA13
+  baud_rate: 115200
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  rx_buffer_size: 2048
+
+librevee_lamp:
+  id: lamp_hub
+  uart_id: controller_uart
+  time_id: ha_time
+  expected_sku: H60B0
+  # Stage 0 sends nothing and answers nothing: the component's boot order and replies follow the
+  # Lyra (H6072) controller. The Uplighter's own order (82/B3 then 81, frequent time requests) is
+  # documented but not implemented in the component yet, and the Uplighter's Kelvin range
+  # (2700-6500) differs from the LAN API's. Frames from the controller are still decoded and
+  # counted. Switch these on only after the Uplighter profile exists and has been tested.
+  boot_handshake: false
+  answer_requests: false
+  log_payloads: false
+  state_poll_interval: 0s
+  lan_api: false
+  # First-boot flash backup (the whole 4 MB chip, read-only). Press "Start flash backup" in
+  # Home Assistant, then download twice and compare:
+  #   curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
+  flash_backup:
+    token: !secret h60b0_backup_token
+    port: 8099
+    window: 10min
+
+binary_sensor:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    controller_link_ok:
+      name: "Controller Link OK"
+
+text_sensor:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    controller_version:
+      name: "Controller Version"
+    device_id:
+      name: "Device ID"
+      disabled_by_default: true
+    reported_light_state:
+      name: "Reported Light State"
+    link_stats:
+      name: "Controller Link Stats"
+    flash_backup_status:
+      name: "Flash Backup Status"
+
+button:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    start_flash_backup:
+      name: "Start Flash Backup"

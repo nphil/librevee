@@ -1,11 +1,11 @@
 # ESPHome on the lamp Wi-Fi module
 
-**Keep both lamps stock until a spare has passed the gates below.** The H6072 firmware is built and packaged but not installed anywhere: see [H6072 build](#h6072-build). The H60B0 is design only. A lamp has two computers. Replace only the Realtek network module; leave the light controller in charge of LEDs, motor, physical controls, Bluetooth, saved settings and effect playback. This is not a replacement for every stock service. If vendor cloud, an existing Matter pairing or a Realtek Bluetooth gateway must keep working, do not migrate.
+**Keep both lamps stock until a spare has passed the gates below.** The H6072 firmware is built and packaged but not installed anywhere: see [H6072 build](#h6072-build). The H60B0 has a built stage-0 image and a planned wireless route through its own Matter update support, also not installed: see [H60B0 Matter OTA route](#h60b0-matter-ota-route). A lamp has two computers. Replace only the Realtek network module; leave the light controller in charge of LEDs, motor, physical controls, Bluetooth, saved settings and effect playback. This is not a replacement for every stock service. If vendor cloud, an existing Matter pairing or a Realtek Bluetooth gateway must keep working, do not migrate.
 
 | Board | Evidence | Decision |
 |---|---|---|
 | [H6072 Lyra, RTL8720CF](h6072-wifi.md) | Stock 2.06.02 is 770,500 bytes, 147,004 below the updater ceiling. Same chip and image family as [H7131](../esphome.md); normal version check uses HTTP. No Lyra controller image. | First candidate for a **recoverable spare**. Neither the physical map, controller startup nor boot of a custom image has been verified. |
-| [H60B0 Uplighter, RTL8720CM](h60b0-wifi.md) | Stock 1.06.24 is 1,543,940 bytes, 356,604 below its own updater ceiling. The [controller image](h60b0-light-controller.md) explains the handoff. Normal Realtek update check uses HTTPS. | A local-only image is plausible; actual fit needs a linked build and the real partition table. Generic LibreTiny storage conflicts with Matter factory data. No demonstrated wireless install route. |
+| [H60B0 Uplighter, RTL8720CM](h60b0-wifi.md) | Stock 1.06.24 is 1,543,940 bytes, 356,604 below its own updater ceiling. The [controller image](h60b0-light-controller.md) explains the handoff. Normal Realtek update check uses HTTPS, but the stock Matter update client takes any image served to it over Matter. | A stage-0 ESPHome image is built (578,692 bytes). The stock Matter updater would write it to the other slot with no vendor, product or version check on the lamp (observed in code, not run). Boot of it, the real partition table and fallback are unverified. See [H60B0 Matter OTA route](#h60b0-matter-ota-route). |
 
 The byte counts above are **stock** measurements, not room available to extend ESPHome. The new application replaces, rather than appends to, one slot. The [updater evidence](../protocol.md#what-the-two-stock-updaters-actually-check) and [Android evidence](../protocol.md#android-side-of-pairing-and-updates) distinguish a version offer, file validation, slot selection and controller update. None substitutes for the other three.
 
@@ -87,7 +87,7 @@ The [stock Lyra measurement](README.md) is median 57 ms, p90 152 ms, worst 449 m
 1. **Before any install**, use an owner-approved, electrically isolated spare and establish a documented independent wired recovery route. Confirm module revision, voltage, pin routing, flash size, active slot, partition metadata, boot policy and recoverability. Obtain two matching private reads of the original static flash regions and a complete restorable backup, including both slots, boot, system, calibration and all unnamed sectors. Account for mutable counters separately. If read-back, original boot or exact recovery cannot be established, stop. Never clone per-device data between lamps.
 2. **Prove the board map offline.** Match the linker, initial image, update writer, safe-mode/recovery image and **all** SDK persistence (preferences, filesystem, crash logs, Wi-Fi and OTA counters). Reserve every original non-app range. Verify a distinct writable area from actual metadata before enabling any new persistence; otherwise block installation. Treat the first update, next OTA, failed OTA, reset and rollback as separate write sets. Never erase an apparently blank sector just because the OTA doesn't mention it.
 3. **H6072:** `[0x00C000,0x0EC000)` and `[0x0EC000,0x1CC000)` are candidates, not facts. Preserve everything below and above, including SDK Wi-Fi restore at `0x1FF000`. Compare the CF hardware UART settings with the heater and verify the exact complete file ≤ `0xE0000`, all sub-image hashes, trailing sum and serial against both installed slots. The heater's stock-network precedent is not a validated lamp installer. Prefer the verified wired route on the spare, writing only the confirmed inactive application slot under the board's supported update procedure; leave the original working image and boot metadata intact.
-4. **H60B0:** equal slots filling the updater window would be `[0x00C000,0x1DC000)` and `[0x1DC000,0x3AC000)` of `0x1D0000` each. Neither the Matter abort length `0x1AC000` nor the generic CM board proves the map. Enforce the smaller of actual slot capacity and updater ceiling. Preserve low flash and **all** of `0x3AC000` through flash end: settings, logs, device ID, DST, Matter littlefs, both key/value stores, GID copies, factory data at `0x3F8000` including device attestation certificate and key. Generic CM preferences there are a hard stop. Use only a verified board-specific wired update on a spare. Do not redirect HTTPS, repurpose Matter commissioning, or relax the heater packager's global limit.
+4. **H60B0:** equal slots filling the updater window would be `[0x00C000,0x1DC000)` and `[0x1DC000,0x3AC000)` of `0x1D0000` each. Neither the Matter abort length `0x1AC000` nor the generic CM board proves the map. Enforce the smaller of actual slot capacity and updater ceiling. Preserve low flash and **all** of `0x3AC000` through flash end that stock uses: settings, logs, device ID, DST, Matter littlefs, both key/value stores, GID copies, factory data at `0x3F8000` including device attestation certificate and key. Generic CM preferences there are a hard stop. The only unclaimed range, `0x3FB000–0x3FEFFF`, is where the H60B0 build puts ESPHome's preferences; that is a **risk the owner must accept** (it is not proven free and is formatted at first boot). The preferred install is a verified board-specific wired update on a spare. The one wireless alternative considered, stock Matter OTA, is described under [H60B0 Matter OTA route](#h60b0-matter-ota-route): it needs the owner's explicit acceptance of having no wired recovery, and ESPHome's own OTA stays off-limits until the real partition table has been read from the first flash backup. Do not redirect HTTPS or relax the heater packager's global limit (the `--slot-size` option sets a per-board limit instead).
 5. **First boot and rollback, either board:** require independent recovery access throughout. Start with listening-only firmware and no autonomous lighting writes. Confirm stable boot, active slot, UART, private identity match and that no protected region changed. Prove supported fallback to the untouched original slot **before** permitting a second OTA that would overwrite it. If unsupported or unbootable, use the independent recovery method to restore this unit's original verified application/boot state, preserving unique calibration and provisioning. Do not replay obsolete Matter counters into a live fabric. Verify stock versions, normal boot, local controls, BLE, network and (where applicable) Matter; if fabric state is no longer valid, stop for owner-approved recommissioning. DNS changes cannot restore ESPHome or a nonbooting slot. Use authenticated ESPHome OTA only after its write bounds and rollback have passed the same checks.
 
 ## Verification plan
@@ -211,3 +211,101 @@ The repackaged file was checked offline (770,500 bytes, all hashes OK, serial 99
 - Whether unanswered `64`→`84` upload results make the controller loop.
 - Multicast join and scan reply timing on the RTL8720CF driver; whether `power_save_mode: none` is honoured.
 - Whether the `device` string produced from `C0` equals the stock scan's.
+
+## H60B0 Matter OTA route
+
+**Planned and prepared offline. Nothing has been commissioned, sent to or installed on the lamp, and nothing in Home Assistant was changed.** The lamp is nphil's own and is not to be opened. The only wireless way found onto its Realtek module is the stock firmware's own Matter update client. The [installation gates](#installation-gates-and-rollback) still apply; this route cannot meet gate 1 (an independent wired recovery route), so installing is an **owner-accepted risk**, not a gate pass.
+
+### Verdict
+
+- **Observed (stock image, static analysis, never run):** Matter's update client on the lamp takes the BDX payload and writes it, unchanged, to the *other* slot. It makes no vendor, product or version check of its own on the header it receives, writes in 4 KiB sectors, and applies by writing the 32-byte image signature to the slot start, then reboots about 10 s later. That payload is the same AmebaZ2 image format the Govee HTTP updater writes, so a repackaged LibreTiny image is the right thing to send. Details: [h60b0-wifi.md §5](h60b0-wifi.md#5-matter-provisioning-storage-and-ota).
+- **Observed:** the slot address comes from the boot ROM at run time (the same helper as the Govee updater), so this route does not depend on the inferred flash map below. The ESPHome-side map does (see gates).
+- **Inferred:** that the bootloader then selects the new slot, and what it does if that image fails. The bootloader is not in the image.
+- **Not known until the lamp is commissioned:** the lamp's real Vendor ID, Product ID and Matter software version.
+
+### What is prepared
+
+| Item | State |
+|---|---|
+| [`esphome/librevee-h60b0.yaml`](../../esphome/librevee-h60b0.yaml) | **Built** with ESPHome 2026.11.3 and LibreTiny 1.14.0 (compile checked with a local `librevee_lamp` checkout). Board `generic-rtl8720cm-4mb-1712k`, UART0 on PA14/PA13 at 115200. Image 578,692 bytes (slot `0x1AC000`), RAM 5.1 % (13,417 bytes). Secrets: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `h60b0_backup_token` (16–64 characters of `A-Za-z0-9_-`). |
+| Stage 0 behaviour | Listens to the controller UART and decodes frames; **sends nothing and answers nothing** (`boot_handshake`, `answer_requests`, `lan_api` all off). The component's boot order and replies are written for the Lyra (H6072); the Uplighter's own order (82/B3 then 81, frequent time requests, 2700–6500 K) is documented in [h60b0-wifi.md](h60b0-wifi.md) but **not implemented**, so this build has no H60B0 LAN API and no light control. It joins Wi-Fi, offers the ESPHome API/OTA, and the read-only [flash backup helper](#flash-backup-helper) for the whole 4 MB chip. |
+| Flash map in the yaml | **Inferred, not read from the lamp.** `ota1 0x00C000+0x1AC000`, `ota2 0x1DC000+0x1AC000` (equal slots from the Govee updater's window, declared at the smaller of the updater ceiling `0x1D0000` and the Matter abort length `0x1AC000`). `kvs 0x3FB000+0x4000` and `tail 0x3FF000+0x1000`: LibreTiny's default for this board (`0x3F8000+0x8000`) would overwrite the per-unit Matter factory data (attestation certificate and keys, unrecoverable), so preferences go to a gap in every address the stock image uses. The gap is **not proven free**, and ESPHome formats it on first boot. |
+| Packaged image | `firmware/librevee-h60b0-esphome.ota.bin` (git-ignored): serial 20700, above stock 10624, hashes and sum32 checked, 578,692 bytes. |
+| Rollback image | `firmware/H60B0_stock_for_esphome_ota.bin` (git-ignored): the stock image repackaged with serial 1000000000, 1,543,940 bytes, all hashes OK. Untested. |
+| Matter wrapper | **Placeholder only:** `firmware/librevee-h60b0-esphome.PLACEHOLDER-vid1387-pidFFF1.matter.ota.bin` proves the wrapping command works. Its product ID is invented. **Never serve it**; rebuild with the node's real VID and PID. |
+
+### Rebuild and package
+
+```bash
+# build (stage 0; secrets.yaml needs the four keys above)
+esphome compile esphome/librevee-h60b0.yaml
+B=.esphome/build/librevee-h60b0/.pioenvs/librevee-h60b0
+python3 tools/prepare_esphome_ota.py $B/image_firmware_is.0x00C000.bin \
+  --out firmware/librevee-h60b0-esphome.ota.bin --serial 20700 --min-serial 10624 --slot-size 0x1AC000
+python3 tools/prepare_esphome_ota.py firmware/H60B0_RTL8720CM_HW1.04.01_SW1.06.24_matter1.3_OTA.bin \
+  --out firmware/H60B0_stock_for_esphome_ota.bin --serial 1000000000 --min-serial 10624 --slot-size 0x1AC000
+
+# Matter wrapper: VID, PID and the version from the commissioned node (see step 2)
+python3 ota_image_tool.py create -v <VID> -p <PID> -vn 100 -vs "librevee-esphome-stage0" -da sha256 \
+  firmware/librevee-h60b0-esphome.ota.bin firmware/librevee-h60b0-esphome.matter.ota.bin
+python3 ota_image_tool.py show firmware/librevee-h60b0-esphome.matter.ota.bin
+```
+
+`ota_image_tool.py` is `src/app/ota_image_tool.py` from connectedhomeip. It needs only the standard library plus the pure-Python `matter.tlv` package: place `src/controller/python/matter/tlv/{__init__,tlvlist}.py` (and an empty `matter/__init__.py`) at `../controller/python/` relative to the script. No build of connectedhomeip is needed. `-vn` must be greater than the lamp's reported SoftwareVersion; the stock image has a fixed value, **29** (observed: the basic-information handler and the update client both read the same constant). Use the node's own value if it differs. Keep the `.matter.ota.bin` suffix so `firmware/*.bin` keeps ignoring it.
+
+### Route A: Home Assistant's Matter server (preferred)
+
+Needs nphil's approval to commission the lamp into Home Assistant (step 1) and to enable the add-on option (step 3). Home Assistant 2026.12 uses the OHF Matter(.js) Server (the Python server is archived); its add-on is a drop-in.
+
+1. **Commission the lamp into Home Assistant's Matter fabric** (the lamp stays on its Govee fabric too). Either open a sharing window from the Govee app's Matter/another-ecosystem sharing, or use the lamp's own setup code over Bluetooth. Neither was tried here; the sharing menu and what a factory reset removes are **unverified**. Commissioning needs the lamp's attestation chain to validate, so the server needs internet (the central certificate list) on first use.
+2. **Read the node's Basic Information:** `VendorID`, `ProductID`, `SoftwareVersion` (expected 29) and `SoftwareVersionString`. The product ID comes from the lamp's factory record (`+0xF5C`), so it cannot be guessed. The vendor ID is probably `0x1387` but is also per unit; use the node's value. Rebuild the wrapper with them.
+3. **Allow local images:** in the Matter Server add-on turn on `enable_test_net_dcl` (the server flag `--enable-test-net-dcl`). Without it the server does not serve local images and the upload fails. Restart the add-on.
+4. **Hand the image to the server**, any one of:
+   - add-on dashboard (ingress): node page, upload the `.matter.ota.bin`;
+   - add-on option `matter_server_args: --ota-provider-dir <dir>`: files in that directory are imported at server start and then **deleted** from it (keep your own copy);
+   - WebSocket `initiate_ota_upload`, then `POST /ota-upload/<id>` with the raw bytes (limit 64 MB).
+   The server stores it by the VID, PID and version in its header.
+5. **Check the offer without installing:** force a check on the node's update entity (`homeassistant.update_entity`; the default check interval is 12 h). It should offer version 100, `librevee-esphome-stage0`. If nothing is offered, VID/PID or version is wrong, or the lamp's own requestor reports no update; do not retry blindly (a failed attempt is not re-offered by the lamp for 24 h, though the server's install action restarts it at once).
+6. **Stop and run the gates below.** Only then press Install in Home Assistant (this calls the server's `update_node`, which refuses a version the lamp already runs or newer).
+7. **Watch:** the lamp downloads about 0.58 MB, then reboots about 10 s after the apply. Expect it to vanish from Matter. It should then join your Wi-Fi as `librevee-h60b0`; if it cannot, an open hotspot `librevee-h60b0 Fallback` appears. Allow several minutes before concluding anything.
+8. **First-boot checklist** (same as [H6072](#first-boot-checklist), with these changes): run the flash backup twice and `cmp`; read the **real partition table at flash offset 0** and the active slot from the backup, and compare `ota1`/`ota2`/`kvs` with the yaml. If they differ, correct the yaml **before any ESPHome OTA**. The preferences store was already formatted on first boot, so the backup cannot show what the range held before. Remove the dead Matter node from Home Assistant.
+
+Why the gates matter: ESPHome's own OTA writes to the slot address declared in the yaml. A wrong declared address could overwrite the running slot.
+
+### Gates before pressing Install
+
+1. nphil has accepted in writing that this route has no independent wired recovery, and that the stock Matter, Govee cloud and Realtek Bluetooth gateway stop working.
+2. The wrapper carries the node's real VID/PID and `-vn` above its SoftwareVersion; `ota_image_tool.py show` output was read back.
+3. The lamp was left in a state where a power cycle is possible (on mains, not mid-effect), the controller backup in `captures/` is intact, and Wi-Fi credentials in the yaml secrets are correct for the lamp's own 2.4 GHz network.
+4. The ESPHome device name must not already exist in Home Assistant.
+
+### Route B: `chip-ota-provider-app` as a second admin (fallback)
+
+Use only if the Matter server will not serve the image. **Inferred from the connectedhomeip documentation; none of it was run.** The provider does not check VID/PID and serves one file (`--filepath`), which must carry the Matter header.
+
+1. Build `examples/ota-provider-app/linux` (`scripts/examples/gn_build_example.sh examples/ota-provider-app/linux out/debug chip_config_network_layer_ble=false`), run `chip-ota-provider-app --filepath <wrapped.ota>` on a host in the lamp's LAN (IPv6 multicast must reach the lamp).
+2. With `chip-tool` (its own fabric), commission the lamp as a second admin from an **open commissioning window** opened by Home Assistant, then commission the provider app (`pairing onnetwork <provider-node> 20202021`).
+3. Write the provider's ACL so other nodes may use the OTA Provider cluster (cluster `0x29`, operate privilege), keeping its existing entry (see the app's README for the exact JSON).
+4. `chip-tool otasoftwareupdaterequestor announce-otaprovider <provider-node> 0 0 0 <lamp-node> 0`. The lamp's update client handles provider announcements (observed in the image).
+
+### Rollback
+
+- **ESPHome runs and joins Wi-Fi (preferred path):** after step 8 has confirmed the real `ota1`/`ota2`, upload `firmware/H60B0_stock_for_esphome_ota.bin` with ESPHome (`esphome upload esphome/librevee-h60b0.yaml --device <ip> --file firmware/H60B0_stock_for_esphome_ota.bin`). Its serial (1000000000) is far above any LibreTiny build's timestamp-like serial (61,626,365 at build time). It restores the stock *application* only; the preferences range stays formatted, and the Matter fabric and Govee provisioning stored in untouched regions should still be there (inferred, untested). To go back to ESPHome afterwards, repackage with a serial above 1000000000.
+- **Stage 0 does not boot or cannot join Wi-Fi:** the stock image is still in the other slot until something overwrites it. Whether the bootloader reverts by itself is **unknown**: wait, power-cycle a few times (ESPHome safe mode counts failed boots), try the fallback hotspot. There is no other wireless way back. Recovery then needs the wired route (opening the lamp), which nphil has ruled out for now.
+- **Controller:** the light controller is a separate chip with its own updater and is not touched by any step here.
+
+### Risks
+
+- Unknown partition table, boot-slot rule and fallback; the inferred slot addresses in the yaml are used by ESPHome's own OTA.
+- The preferences range `0x3FB000–0x3FEFFF` is formatted on first boot and is not proven unused (a Bluetooth key store or other SDK data may live there).
+- Replacing the image removes Matter, Govee cloud and the Realtek Bluetooth gateway on this lamp.
+- Whether the controller tolerates a Wi-Fi module that never answers (stage 0) is untested; lighting should keep working on its own, per the design above.
+- Rollback through ESPHome OTA is untested.
+- The Matter factory data at `0x3F8000` and the GID copies are not touched by design; nothing here was validated against a real flash read.
+
+### Open questions (need the lamp)
+
+- Real VID, PID, SoftwareVersion; whether the Govee app can open a sharing window on this model.
+- Real partition table, active slot and boot fallback; contents of `0x3FB000–0x3FEFFF`.
+- Whether the lamp's update client accepts the image over BDX as analysed, and how long the lamp waits before it reboots.
+- Whether the controller keeps working with a silent Wi-Fi module; the Uplighter profile for the component.

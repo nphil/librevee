@@ -24,6 +24,11 @@ Usage:
       --out firmware/librevee-h7131-esphome.ota.bin \\
       --serial 10040
 
+  # A board with bigger slots than the heater's (the H60B0 build: its Matter OTA payload is this
+  # same image; its stock serial is 10624):
+  python3 tools/prepare_esphome_ota.py firmware.ota1.bin --out firmware/x.ota.bin \\
+      --serial 20700 --min-serial 10624 --slot-size 0x1AC000
+
   # Run built-in unit self-test:
   python3 tools/prepare_esphome_ota.py --self-test
 """
@@ -39,7 +44,7 @@ import struct
 import sys
 import tempfile
 
-# H7131 RTL8720CF OTA slot size (896 KiB)
+# Default OTA slot size: H7131 / H6072 RTL8720CF (896 KiB). Other boards pass --slot-size.
 MAX_OTA_SLOT_SIZE = 0xE0000  # 917,504 bytes
 
 # AmebaZ2 header geometry
@@ -82,6 +87,7 @@ class SubImageInfo:
 @dataclass
 class ImageInspection:
     size: int
+    slot_size: int
     fits_slot: bool
     serial: int
     version_str: str
@@ -202,7 +208,11 @@ def _detect_trailing_sum32(buf: bytes, last_hash_end: int) -> tuple[bool, bool, 
     return False, False, None, computed_full
 
 
-def inspect_image(buf: bytes, key: bytes = AMEBAZ2_DEFAULT_HASH_KEY) -> ImageInspection:
+def inspect_image(
+    buf: bytes,
+    key: bytes = AMEBAZ2_DEFAULT_HASH_KEY,
+    slot_size: int = MAX_OTA_SLOT_SIZE,
+) -> ImageInspection:
     """Inspect and validate an AmebaZ2 OTA image without modifying it."""
     sub_images = parse_sub_images(buf, key=key)
     serial = struct.unpack_from("<I", buf, SERIAL_OFFSET)[0]
@@ -214,7 +224,8 @@ def inspect_image(buf: bytes, key: bytes = AMEBAZ2_DEFAULT_HASH_KEY) -> ImageIns
     full_md5 = hashlib.md5(buf).hexdigest()
     return ImageInspection(
         size=len(buf),
-        fits_slot=(len(buf) <= MAX_OTA_SLOT_SIZE),
+        slot_size=slot_size,
+        fits_slot=(len(buf) <= slot_size),
         serial=serial,
         version_str=format_serial_version(serial),
         ota_sig_ok=ota_sig_ok,
@@ -236,6 +247,7 @@ def prepare_ota_image(
     target_serial: int = 10040,
     min_serial: int = 10030,
     key: bytes = AMEBAZ2_DEFAULT_HASH_KEY,
+    slot_size: int = MAX_OTA_SLOT_SIZE,
 ) -> tuple[bytes, ImageInspection]:
     """Patch serial, recompute all AmebaZ2 HMAC-SHA256 hashes, and attach Govee sum32."""
     if target_serial <= min_serial:
@@ -246,7 +258,7 @@ def prepare_ota_image(
     if target_serial >= 0xFFFFFFFF:
         raise ValueError(f"target_serial must be < 0xFFFFFFFF (got {target_serial})")
 
-    before = inspect_image(raw, key=key)
+    before = inspect_image(raw, key=key, slot_size=slot_size)
     buf = bytearray(raw)
 
     # Preserve existing serial only if it is already > min_serial and < 0xFFFFFFFF
@@ -270,13 +282,13 @@ def prepare_ota_image(
         buf.extend(struct.pack("<I", body_sum))
 
     out_bytes = bytes(buf)
-    if len(out_bytes) > MAX_OTA_SLOT_SIZE:
+    if len(out_bytes) > slot_size:
         raise ValueError(
-            f"Prepared image is {len(out_bytes)} bytes, exceeding H7131 OTA slot limit "
-            f"of {MAX_OTA_SLOT_SIZE} bytes (0x{MAX_OTA_SLOT_SIZE:X})"
+            f"Prepared image is {len(out_bytes)} bytes, exceeding the OTA slot limit "
+            f"of {slot_size} bytes (0x{slot_size:X})"
         )
 
-    after = inspect_image(out_bytes, key=key)
+    after = inspect_image(out_bytes, key=key, slot_size=slot_size)
     if not after.ready_for_govee_ota:
         raise RuntimeError("Post-build verification failed on prepared OTA image")
     if after.serial != target_serial:
@@ -287,10 +299,10 @@ def prepare_ota_image(
 
 def print_inspection(info: ImageInspection, label: str) -> None:
     """Print a human-readable report of an inspected AmebaZ2 OTA image."""
-    margin = MAX_OTA_SLOT_SIZE - info.size
+    margin = info.slot_size - info.size
     slot_status = f"OK ({margin:,} bytes free)" if info.fits_slot else f"EXCEEDS SLOT by {-margin:,} bytes!"
     print(f"Image: {label}")
-    print(f"  Size:              {info.size:,} bytes (0x{info.size:06X}) / 0x{MAX_OTA_SLOT_SIZE:06X} -> {slot_status}")
+    print(f"  Size:              {info.size:,} bytes (0x{info.size:06X}) / 0x{info.slot_size:06X} -> {slot_status}")
     print(f"  ImageHeader.serial:{info.serial} (0x{info.serial:08X}, Govee ver {info.version_str})")
     print(f"  ota_signature:     {'OK' if info.ota_sig_ok else 'MISMATCH'}")
     print(f"  Sub-images ({len(info.sub_images)}):")
@@ -413,7 +425,17 @@ def run_self_test() -> int:
         assert reloaded.ready_for_govee_ota
         assert reloaded.ota_md5_16 == after2.ota_md5_16
 
-    print("SELF-TEST PASSED (6/6 checks OK)")
+    # Test 7: --slot-size moves the size limit both ways
+    big = _make_synthetic_libretiny_image([b"\x55" * (MAX_OTA_SLOT_SIZE + 0x1000)], serial=1)
+    out_big, after_big = prepare_ota_image(big, target_serial=10050, slot_size=0x1AC000)
+    assert after_big.fits_slot and after_big.slot_size == 0x1AC000
+    try:
+        prepare_ota_image(raw1, target_serial=10050, slot_size=len(raw1))
+        raise AssertionError("Image larger than a small --slot-size should have been rejected")
+    except ValueError:
+        pass
+
+    print("SELF-TEST PASSED (7/7 checks OK)")
     return 0
 
 
@@ -441,6 +463,13 @@ def main() -> int:
         help="Current highest installed slot serial to exceed (default: 10030 for patched stock)",
     )
     ap.add_argument(
+        "--slot-size",
+        type=lambda s: int(s, 0),
+        default=MAX_OTA_SLOT_SIZE,
+        help="Largest image the target's OTA slot takes, decimal or 0x hex "
+        f"(default 0x{MAX_OTA_SLOT_SIZE:X}, the RTL8720CF heater/H6072 slot)",
+    )
+    ap.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in packaging and verification unit tests",
@@ -456,7 +485,7 @@ def main() -> int:
     raw = args.input.read_bytes()
 
     if args.out is None:
-        info = inspect_image(raw)
+        info = inspect_image(raw, slot_size=args.slot_size)
         print_inspection(info, str(args.input))
         return 0 if (
             info.fits_slot
@@ -468,6 +497,7 @@ def main() -> int:
         raw,
         target_serial=args.serial,
         min_serial=args.min_serial,
+        slot_size=args.slot_size,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(out_bytes)
