@@ -37,6 +37,7 @@ class SharedState:
         http_port: int = 80,
         version_soft: str = "1.00.30",
         require_soft: str = "1.00.29",
+        sku: str = "H7131",
     ) -> None:
         self.fw_path = fw_path
         self.fw_bytes = fw_path.read_bytes()
@@ -50,6 +51,7 @@ class SharedState:
         self.download_url = f"http://{netloc}/{fw_path.name}"
         self.version_soft = version_soft
         self.require_soft = require_soft
+        self.sku = sku
         self.serve_ota = True
 
         self.lock = threading.Lock()
@@ -124,7 +126,7 @@ def make_ota_handler(state: SharedState):
 
                 if (
                     state.serve_ota
-                    and sku == "H7131"
+                    and sku == state.sku
                     and cur_soft == state.require_soft
                 ):
                     resp = {
@@ -635,6 +637,7 @@ def main() -> None:
     ap.add_argument("--fw", required=True, type=Path)
     ap.add_argument("--version-soft", default="1.00.30")
     ap.add_argument("--require-soft", default="1.00.29")
+    ap.add_argument("--sku", default="H7131", help="only offer the image to this SKU (H7131 heater default)")
     ap.add_argument("--cert-dir", default="/tmp/librevee-temp-cert", type=Path)
     args = ap.parse_args()
 
@@ -644,6 +647,7 @@ def main() -> None:
         http_port=args.http_port,
         version_soft=args.version_soft,
         require_soft=args.require_soft,
+        sku=args.sku,
     )
     state.log(
         f"Loaded firmware {state.fw_path} size={state.fw_size} "

@@ -100,6 +100,71 @@ All items are **planned**, not results. Automated tests use only a simulator or 
 4. **Player and updater simulation:** measure scheduled versus emitted frames at 30/45/50 Hz with jitter, missing packets, variable wake and competing polls. Verify bounded memory, no catch-up and prompt exit/off. On synthetic flash maps simulate interrupted erase/write/header commit and bad updates in both slot directions; assert no protected-byte changes. Reject the generic CM layout explicitly.
 5. **Separate future bench approval:** passively record both UART directions and candidate wake at stock boot, physical input, BLE, schedules, stream entry/exit and controller restart. Correlate UDP arrival, handler time, UART start/end, controller reply and visible output. Redact captures before making fixtures. Only after the recovery gates, compare on a spare with the same AP and client: cached poll p50/p90/p99, loss, frame gaps and visible smoothness, then controller-native effects, power restoration and actual stock rollback. No claim of feature parity until these checks pass per model.
 
+## Step 0: stock re-install test (before any ESPHome image)
+
+**Prepared offline, not run on any lamp.** The idea: push the lamp's own stock Wi-Fi image back to it through the route that will later carry ESPHome, changed in nothing except a higher serial. If the lamp installs it, reboots into the other slot and works as before, the delivery route and the slot switch are proven with no functional change. It does **not** remove the boot risk of the later ESPHome image (see the boot rules below) and it does **not** prove fallback. It needs the same owner acceptance as the ESPHome install: no independent wired recovery exists for either lamp.
+
+### How the boot stage chooses a slot
+
+**Observed in the Realtek reference bootloader** (`bootloader.axf` in the PlatformIO `framework-realtek-ambz2` package, disassembled; function `boot_get_load_fw_idx`). **Inferred for the lamps:** their own bootloader is not in any OTA file and has not been read. The H7131 precedent (docs/esphome.md) is consistent with this rule.
+
+- The ROM supplies per slot a valid flag and a serial (the 32-bit `ImageHeader.serial` at image offset `0xF4`). Only valid slots compete. Inferred: "valid" is a header test (LibreTiny's own `lt_ota_is_valid` checks the public key at `+0x20` and image type byte `0x02` at `+0xE8`, and invalidates a slot by zeroing that byte).
+- Both valid: the **higher serial wins**. An exact tie goes to slot 2 (inferred from the compare), so never rely on a tie. One valid: that slot. None valid: the bootloader logs a failure and does not boot.
+- An optional pin override exists (a flag word in the partition table, off when `0xFF`; it would pick the *lower* serial while the pin is at a set level). Nothing says the lamps use it.
+- **No fallback after the choice.** Once a slot is picked, the bootloader checks the sub-image headers and HMAC-SHA256 hashes ("Invalid FW Image Signature", "Sub_img Section Hdr Validate"). A failure returns an error to `boot_start`, which ends in `bootload_fail_callback`, an endless empty loop. It never tries the other slot. There is no boot counter either: an image that passes the checks but crashes or never joins Wi-Fi is selected again on every boot. ESPHome's safe mode runs inside the application, so it only helps if the application starts.
+- The Matter updater and the Govee HTTP updater (observed in both stock images) only erase and write the *other* slot and write the 32-byte signature last. Neither changes a boot flag. So if the lamp boots the new image at all, the serial rule is what selects it (strong inference). If its bootloader were the flag-based kind (LibreTiny detects those by the string `fw1 USE` in the boot region), a stock-style update could never switch slots; Step 0 would then show the old version after reboot.
+- Consequences: the new image needs a serial **above both slots** (the inactive slot's serial is unread, so use a margin); a bad-but-valid-looking higher-serial image is a dead lamp until wired recovery; and after Step 0 the lamp runs from the other slot, so the next OTA (ESPHome) overwrites the original stock slot and leaves only the Step 0 copy of stock as the way back, selectable only by re-sending it with a higher serial.
+
+### Prepared files (git-ignored, in `firmware/`)
+
+Both differ from the vendor file in **66-67 bytes only**: the 32-byte signature at `0x0`, the serial, sub-image 0's hash and the trailing sum32. Sizes and hashes were checked with `tools/prepare_esphome_ota.py`.
+
+| File | Contents | Serial |
+|---|---|---|
+| `H60B0_stock_reinstall_test.bin` (1,543,940 bytes) | stock 1.06.24 | 10799 (shows as 1.07.99; stock is 10624) |
+| `H60B0_stock_reinstall_test.PLACEHOLDER-vid1387-pidFFF1.matter.ota.bin` | the same wrapped as a Matter OTA file, version 30, **placeholder PID**: never serve it | - |
+| `H6072_stock_reinstall_test.ota.bin` (770,500 bytes, `md5[8:24]` `bc92b53c4f49b772`) | stock 2.06.02 | 20699 (shows as 2.06.99; stock is 20602) |
+
+Serials stay below the ESPHome packages' (`20700` and up), so the later ESPHome install still outranks Step 0.
+
+```bash
+python3 tools/prepare_esphome_ota.py firmware/H60B0_RTL8720CM_HW1.04.01_SW1.06.24_matter1.3_OTA.bin \
+  --out firmware/H60B0_stock_reinstall_test.bin --serial 10799 --min-serial 10624 --slot-size 0x1AC000
+python3 tools/prepare_esphome_ota.py firmware/H6072_RTL8720CF_HW1.02.00_SW2.06.02_OTA.bin \
+  --out firmware/H6072_stock_reinstall_test.ota.bin --serial 20699 --min-serial 20602
+```
+
+### H60B0: through Home Assistant's Matter server
+
+Needs nphil's approval to commission the lamp and to turn on `enable_test_net_dcl`, plus acceptance of the risk above. The Matter-side steps are those of [Route A](#route-a-home-assistants-matter-server-preferred).
+
+1. **Record the before state:** Basic Information `VendorID`, `ProductID`, `SoftwareVersion` (expected 29) and `SoftwareVersionString`; the LAN `scan` reply's `wifiVersionSoft` (expected `1.06.24`); that the lamp, the Govee app and the Matter node all work.
+2. **Wrap with the real IDs:** `python3 ota_image_tool.py create -v <VID> -p <PID> -vn 30 -vs "stock-1.06.24-reinstall-test" -da sha256 firmware/H60B0_stock_reinstall_test.bin firmware/H60B0_stock_reinstall_test.matter.ota.bin`, then `show` and compare the header with the node. `-vn` must exceed the node's SoftwareVersion.
+3. **Upload and check the offer** (Route A steps 3-5). Expected: version 30 offered, nothing installed.
+4. **Press Install** and watch. Expected: transfer of about 1.5 MB, then a reboot about 10 s after the apply, the node offline for up to a few minutes, then back on the same Wi-Fi with the same fabric and name.
+5. **Pass:** the lamp is back; `wifiVersionSoft` now reads `1.07.99` (the stock updater's `HAL_Ota_GetSWVersion` formats the running slot's serial as the version, observed; that this string feeds the `scan` reply is inferred); lighting, Govee app and Matter work as in step 1. **Expect HA's update entity to look wrong:** the stock image reports a fixed SoftwareVersion 29 whatever the header says, so the server may mark the update failed or keep offering 30. Judge by the lamp, not by HA, and do not press Install again.
+6. **If it fails:**
+   - The server reports an error or the transfer stops: nothing was applied (the signature is written last, so the new slot never looks valid). The lamp does not retry for 24 h; the server's install action restarts it at once.
+   - The lamp reboots but still reports `1.06.24`: the image was written but the old slot booted, so the serial rule is wrong for this lamp. **Stop; do not send ESPHome.** Keep the logs.
+   - The lamp does not return in 10 minutes: power-cycle it three times and wait. There is no wireless way back. If it stays dead, the stock-identical image failed the boot checks, which would also have doomed an ESPHome image; recovery then needs the wired route.
+
+### H6072: through the Govee HTTP update path (as the heater)
+
+Built on the heater's flasher. `tools/ota_and_mqtt_server.py` gained `--sku` (default `H7131`, so heater use is unchanged). Plain HTTP is accepted by the lamp's fetch module for environments 0-2 ([h6072-wifi.md §6.1-6.3](h6072-wifi.md#61-check-observed)); the environment this lamp actually uses is **unknown**.
+
+1. **Before:** record the `scan` reply's `wifiVersionSoft` (expected `2.06.02`) and that lamp, app and cloud work.
+2. **Serve:** on a LAN host, with ports 80, 443 and the MQTT test port free:
+   ```bash
+   python3 tools/ota_and_mqtt_server.py --bind-ip <LAN_IP> --sku H6072 \
+     --fw firmware/H6072_stock_reinstall_test.ota.bin --require-soft 2.06.02 --version-soft 2.06.99
+   ```
+3. **Point the lamp at it:** a temporary DNS override of `app.govee.com` (production) to `<LAN_IP>` on the router. The lamp asks about 3 to 4 minutes after Wi-Fi comes up (power-cycle it to start the clock), then every 4 h. The Govee phone app also uses that name, so keep the window short.
+4. **Expect in the server log:** a `POST .../wifiCheckVersion` with `sku=H6072`, an `OTA OFFER` line, then `GET` with `Range` headers until `size 770500`. If the POST never arrives, the lamp uses another environment or host: no harm, remove the override and stop.
+5. **Then:** the lamp reboots by itself. **Remove the DNS override and stop the server straight away.**
+6. **Pass:** `wifiVersionSoft` reads `2.06.99` and lamp, app and cloud work as before. **Fail** cases are as for the H60B0: the old version after the reboot means the serial rule is wrong (stop), a lamp that never returns means a failed boot check.
+
+Not covered: the lamp's own MQTT update path is not used and would need the cloud.
+
 ## H6072 build
 
 **Built and packaged. Not installed on any lamp.** The design above stays binding: installing still needs the [installation gates](#installation-gates-and-rollback) (spare lamp, independent recovery route, two matching flash reads). The build only gives you something concrete to carry through them.
@@ -220,7 +285,7 @@ The repackaged file was checked offline (770,500 bytes, all hashes OK, serial 99
 
 - **Observed (stock image, static analysis, never run):** Matter's update client on the lamp takes the BDX payload and writes it, unchanged, to the *other* slot. It makes no vendor, product or version check of its own on the header it receives, writes in 4 KiB sectors, and applies by writing the 32-byte image signature to the slot start, then reboots about 10 s later. That payload is the same AmebaZ2 image format the Govee HTTP updater writes, so a repackaged LibreTiny image is the right thing to send. Details: [h60b0-wifi.md §5](h60b0-wifi.md#5-matter-provisioning-storage-and-ota).
 - **Observed:** the slot address comes from the boot ROM at run time (the same helper as the Govee updater), so this route does not depend on the inferred flash map below. The ESPHome-side map does (see gates).
-- **Inferred:** that the bootloader then selects the new slot, and what it does if that image fails. The bootloader is not in the image.
+- **Inferred:** that the bootloader then selects the new slot, and what it does if that image fails. The bootloader is not in the image. The Realtek reference bootloader picks the higher serial and **never falls back** to the other slot after a failed check ([how the boot stage chooses a slot](#how-the-boot-stage-chooses-a-slot)); run [Step 0](#step-0-stock-re-install-test-before-any-esphome-image) first.
 - **Not known until the lamp is commissioned:** the lamp's real Vendor ID, Product ID and Matter software version.
 
 ### What is prepared
@@ -278,6 +343,7 @@ Why the gates matter: ESPHome's own OTA writes to the slot address declared in t
 2. The wrapper carries the node's real VID/PID and `-vn` above its SoftwareVersion; `ota_image_tool.py show` output was read back.
 3. The lamp was left in a state where a power cycle is possible (on mains, not mid-effect), the controller backup in `captures/` is intact, and Wi-Fi credentials in the yaml secrets are correct for the lamp's own 2.4 GHz network.
 4. The ESPHome device name must not already exist in Home Assistant.
+5. [Step 0](#step-0-stock-re-install-test-before-any-esphome-image) passed on this lamp: the stock-identical image installed, the lamp came back reporting the new serial's version and behaved as before.
 
 ### Route B: `chip-ota-provider-app` as a second admin (fallback)
 
@@ -291,7 +357,7 @@ Use only if the Matter server will not serve the image. **Inferred from the conn
 ### Rollback
 
 - **ESPHome runs and joins Wi-Fi (preferred path):** after step 8 has confirmed the real `ota1`/`ota2`, upload `firmware/H60B0_stock_for_esphome_ota.bin` with ESPHome (`esphome upload esphome/librevee-h60b0.yaml --device <ip> --file firmware/H60B0_stock_for_esphome_ota.bin`). Its serial (1000000000) is far above any LibreTiny build's timestamp-like serial (61,626,365 at build time). It restores the stock *application* only; the preferences range stays formatted, and the Matter fabric and Govee provisioning stored in untouched regions should still be there (inferred, untested). To go back to ESPHome afterwards, repackage with a serial above 1000000000.
-- **Stage 0 does not boot or cannot join Wi-Fi:** the stock image is still in the other slot until something overwrites it. Whether the bootloader reverts by itself is **unknown**: wait, power-cycle a few times (ESPHome safe mode counts failed boots), try the fallback hotspot. There is no other wireless way back. Recovery then needs the wired route (opening the lamp), which nphil has ruled out for now.
+- **Stage 0 does not boot or cannot join Wi-Fi:** the stock image is still in the other slot until something overwrites it, but the Realtek reference bootloader does **not** revert by itself (inferred for this lamp, observed in the SDK bootloader): a failed hash check hangs, and an image that passes but never joins Wi-Fi is selected again on every boot. Wait, power-cycle a few times (ESPHome safe mode only helps if the application starts), try the fallback hotspot. There is no other wireless way back. Recovery then needs the wired route (opening the lamp), which nphil has ruled out for now.
 - **Controller:** the light controller is a separate chip with its own updater and is not touched by any step here.
 
 ### Risks
