@@ -129,10 +129,12 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_name()
 
         configured = {e.unique_id for e in self._async_current_entries()}
+        try:
+            scanned = await self._async_scan()
+        except OSError:
+            return self.async_abort(reason="cannot_listen")
         self._discovered = {
-            device_id: device
-            for device_id, device in (await self._async_scan()).items()
-            if device_id not in configured
+            device_id: device for device_id, device in scanned.items() if device_id not in configured
         }
         options = {
             device_id: f"{device.sku} ({device.ip})" for device_id, device in self._discovered.items()
@@ -150,10 +152,14 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             host = user_input[CONF_HOST].strip()
-            found = await self._async_scan((host,))
-            device = next((d for d in found.values() if d.ip == host), None)
+            try:
+                found = await self._async_scan((host,))
+            except OSError:
+                found = None
+                errors["base"] = "cannot_listen"
+            device = next((d for d in (found or {}).values() if d.ip == host), None)
             if device is None:
-                errors["base"] = "cannot_connect"
+                errors.setdefault("base", "cannot_connect")
             else:
                 self._device = device
                 return await self.async_step_name()

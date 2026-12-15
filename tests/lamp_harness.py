@@ -7,6 +7,7 @@ import tempfile
 from typing import Any
 import unittest
 
+from homeassistant.config_entries import ConfigEntries
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import (
     area_registry as ar,
@@ -29,12 +30,25 @@ def store_key(device_id: str) -> str:
     return f"librevee.lamp_{device_id.replace(':', '').lower()}"
 
 
+async def load_registries(hass: HomeAssistant) -> None:
+    """Load the registries the way Home Assistant's own start-up does, on old and new versions."""
+    from homeassistant.helpers import frame
+
+    if hasattr(frame, "async_setup"):  # newer Home Assistant needs these set up first
+        frame.async_setup(hass)
+    if hasattr(dr, "async_setup"):
+        dr.async_setup(hass)
+        hass.config_entries = ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
+    for registry in (fr, lr, ar, dr, er):
+        await registry.async_load(hass)
+
+
 class LampTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         hass = HomeAssistant(self._tmp.name)
-        for registry in (fr, lr, ar, dr, er):
-            await registry.async_load(hass)
+        await load_registries(hass)
         hass.set_state(CoreState.running)
         self.hass = hass
         self.ports = Ports()

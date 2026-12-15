@@ -42,10 +42,12 @@
       }
     },
     "error": {
-      "cannot_connect": "The lamp did not answer. Check the address and that LAN Control is on."
+      "cannot_connect": "The lamp did not answer. Check the address and that LAN Control is on.",
+      "cannot_listen": "Cannot listen on UDP port 4002, which the Govee LAN API needs. Another program or integration is using it exclusively."
     },
     "abort": {
-      "already_configured": "Librevee is already configured."
+      "already_configured": "Librevee is already configured.",
+      "cannot_listen": "Cannot listen on UDP port 4002, which the Govee LAN API needs. Another program or integration is using it exclusively."
     }
   },
   "options": {
@@ -67,7 +69,7 @@
   "services": {
     "set_segments": {
       "name": "Set segments",
-      "description": "Colour or dim individual segments of a lamp. Segment 0 is the top. H6072: the lamp light. H60B0: the Side light.",
+      "description": "Colour or dim individual segments of a lamp. Segment 0 is the top. Target any light of the lamp.",
       "fields": {
         "segments": {
           "name": "Segments",
@@ -164,6 +166,12 @@
           "description": "Which list the look is in."
         }
       }
+    }
+  },
+  "issues": {
+    "entity_ids_taken": {
+      "title": "{name}: old entity ids are still in use",
+      "description": "Librevee could not give {name} its previous entity ids because something else still uses them: {ids}. Remove the old entities (for example the old Govee integration's), then reload the Librevee lamp entry; the ids are corrected automatically."
     }
   }
 }

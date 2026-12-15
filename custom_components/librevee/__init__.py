@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -42,7 +43,9 @@ from .hub import LibreveeHub
 from .lamp import LibreveeLamp
 from .lan import async_acquire_client, async_release_client
 from .looks import LooksStore
+from .models import lamp_entity_specs
 from .migration import (
+    async_assign_entity_ids,
     apply_device_snapshot,
     apply_entity_snapshot,
     collect_govee_snapshot,
@@ -70,6 +73,7 @@ LAMP_PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
 ]
 _LOOKS_KEY = f"{DOMAIN}_looks"
+_LOOKS_LOCK_KEY = f"{DOMAIN}_looks_lock"
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -141,35 +145,47 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_get_looks(hass: HomeAssistant) -> LooksStore:
-    looks = hass.data.get(_LOOKS_KEY)
-    if looks is None:
-        looks = LooksStore(hass)
-        await looks.async_load()
-        hass.data[_LOOKS_KEY] = looks
-    return looks
+    """The one shared looks store; concurrent lamp setups wait for the same loaded instance."""
+    lock: asyncio.Lock = hass.data.setdefault(_LOOKS_LOCK_KEY, asyncio.Lock())
+    async with lock:
+        looks = hass.data.get(_LOOKS_KEY)
+        if looks is None:
+            looks = LooksStore(hass)
+            await looks.async_load()
+            hass.data[_LOOKS_KEY] = looks
+        return looks
 
 
 async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up one Govee LAN lamp (H6072 or H60B0)."""
     data = entry.data
-    client = await async_acquire_client(hass)
+    try:
+        client = await async_acquire_client(hass)
+    except OSError as err:
+        raise ConfigEntryNotReady(
+            f"Cannot listen on UDP port 4002 for the Govee LAN API ({err}); retrying"
+        ) from err
 
     @callback
     def _host_changed(host: str) -> None:
         hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_HOST: host})
 
-    lamp = LibreveeLamp(
-        hass,
-        device_id=data[CONF_DEVICE_ID],
-        sku=data[CONF_SKU],
-        name=data[CONF_LAMP_NAME],
-        host=data[CONF_HOST],
-        client=client,
-        looks=await _async_get_looks(hass),
-        options=dict(entry.options),
-        versions=data.get(CONF_VERSIONS),
-        on_host_changed=_host_changed,
-    )
+    try:
+        lamp = LibreveeLamp(
+            hass,
+            device_id=data[CONF_DEVICE_ID],
+            sku=data[CONF_SKU],
+            name=data[CONF_LAMP_NAME],
+            host=data[CONF_HOST],
+            client=client,
+            looks=await _async_get_looks(hass),
+            options=dict(entry.options),
+            versions=data.get(CONF_VERSIONS),
+            on_host_changed=_host_changed,
+        )
+    except Exception:
+        await async_release_client(hass)
+        raise
     try:
         await lamp.async_start()
         first_setup = not lamp.state.migrated
@@ -178,7 +194,7 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             snapshot = collect_govee_snapshot(hass, lamp.device_id)
             if snapshot and snapshot.get("name"):
                 lamp.name = snapshot["name"]
-        dr.async_get(hass).async_get_or_create(
+        device = dr.async_get(hass).async_get_or_create(
             config_entry_id=entry.entry_id,
             identifiers={(DOMAIN, lamp.device_id)},
             manufacturer="Govee",
@@ -187,6 +203,16 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         if first_setup:
             apply_device_snapshot(hass, lamp.device_id, snapshot)
+        # Fixed legacy entity ids, whatever the area or other HA naming rules would generate.
+        lamp.state.pending_ids = async_assign_entity_ids(
+            hass,
+            config_entry_id=entry.entry_id,
+            lamp_device_id=lamp.device_id,
+            registry_device_id=device.id,
+            name=lamp.name,
+            specs=lamp_entity_specs(lamp.model),
+            pending=lamp.state.pending_ids,
+        )
         entry.runtime_data = lamp
 
         async def _lamp_options_changed(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -198,7 +224,7 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if first_setup:
             apply_entity_snapshot(hass, lamp.device_id, snapshot)
             lamp.state.migrated = True
-            lamp.commit()
+        lamp.commit()
     except Exception:
         await lamp.async_stop()
         await async_release_client(hass)

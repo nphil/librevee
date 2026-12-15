@@ -34,6 +34,7 @@ MIN_MESSAGE_INTERVAL_S = 0.15
 DEFAULT_POLL_INTERVAL_S = 30.0
 POST_COMMAND_STATUS_DELAY_S = 1.0
 MAX_MISSED_POLLS = 3
+IDENTITY_RECHECK_EVERY = 10  # polls
 
 SCAN_MESSAGE = {"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}
 
@@ -152,33 +153,44 @@ class LanClient:
         return self._send_transport is not None
 
     async def async_start(self) -> None:
+        """Open the sockets. On failure everything opened is closed again and `OSError` raised."""
         if self.started:
             return
         loop = asyncio.get_running_loop()
         send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        send_sock.setblocking(False)
-        send_sock.bind((self._bind_host, 0))
-        self._send_transport, _ = await loop.create_datagram_endpoint(
-            lambda: _Protocol(self._on_datagram), sock=send_sock
-        )
         listen_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        send_transport = listen_transport = None
         try:
+            send_sock.setblocking(False)
+            send_sock.bind((self._bind_host, 0))
+            send_transport, _ = await loop.create_datagram_endpoint(
+                lambda: _Protocol(self._on_datagram), sock=send_sock
+            )
             listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if hasattr(socket, "SO_REUSEPORT"):
                 listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             listen_sock.setblocking(False)
             listen_sock.bind((self._bind_host, self.listen_port))
             self._join_multicast(listen_sock)
-            self._listen_transport, _ = await loop.create_datagram_endpoint(
+            listen_transport, _ = await loop.create_datagram_endpoint(
                 lambda: _Protocol(self._on_datagram), sock=listen_sock
             )
-        except OSError as err:
+        except OSError:
+            for transport in (send_transport, listen_transport):
+                if transport is not None:
+                    transport.close()
+            send_sock.close()
             listen_sock.close()
-            _LOGGER.warning(
-                "Cannot listen on UDP %s (%s); lamp replies only arrive on the private socket",
-                self.listen_port,
-                err,
-            )
+            raise
+        self._send_transport = send_transport
+        self._listen_transport = listen_transport
+
+    def send_unicast_scan(self, ip: str) -> None:
+        """Ask one address who it is (identity check; no multicast)."""
+        if self._send_transport is None:
+            raise RuntimeError("LAN client not started")
+        data = json.dumps(SCAN_MESSAGE, separators=(",", ":")).encode()
+        self._send_transport.sendto(data, (ip, self.scan_port))
 
     def _join_multicast(self, sock: socket.socket) -> None:
         if not self.multicast_group:
@@ -272,6 +284,10 @@ class LanClient:
                 return
             if lamp is not None:
                 lamp.note_seen(device)
+            # route by device id too: the lamp may have moved to another address
+            for other in list(self._lamps.values()):
+                if other is not lamp and other.device_id == device.device_id:
+                    other.note_elsewhere(device)
             for listener in list(self._scan_listeners):
                 listener(device)
         elif cmd == "devStatus" and lamp is not None:
@@ -280,7 +296,7 @@ class LanClient:
 
 @dataclass
 class _Item:
-    kind: str  # "msg" | "frames" | "status"
+    kind: str  # "msg" | "frames" | "status" | "identity"
     payload: Any
     key: str | None = None
     started: bool = False
@@ -294,6 +310,7 @@ class LanLamp:
         client: LanClient,
         ip: str,
         *,
+        device_id: str | None = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL_S,
         min_interval: float = MIN_MESSAGE_INTERVAL_S,
         max_frames: int = MAX_FRAMES_PER_MESSAGE,
@@ -305,6 +322,10 @@ class LanLamp:
     ) -> None:
         self._client = client
         self._ip = ip
+        self.device_id = device_id
+        # Without a known id (tests, scans) there is nothing to prove; with one, replies from
+        # this address count only after a scan reply carried the same id.
+        self.identity_ok = device_id is None
         self.poll_interval = poll_interval
         self._min_interval = min_interval
         self._max_frames = max_frames
@@ -331,6 +352,7 @@ class LanLamp:
     def set_ip(self, ip: str) -> None:
         self._client.unregister(self)
         self._ip = ip
+        self.identity_ok = self.device_id is None
         self._client.register(self)
 
     def start(self) -> None:
@@ -387,10 +409,18 @@ class LanLamp:
         self._queue.append(item)
         self._wake.set()
 
+    def _next_item(self) -> _Item | None:
+        """The first queued item that may be sent now (commands wait until identity is proven)."""
+        for item in self._queue:
+            if self.identity_ok or item.kind in ("status", "identity"):
+                return item
+        return None
+
     async def _sender(self) -> None:
         loop = asyncio.get_running_loop()
         while True:
-            if not self._queue:
+            item = self._next_item()
+            if item is None:
                 self._wake.clear()
                 await self._wake.wait()
                 continue
@@ -398,25 +428,33 @@ class LanLamp:
             if delay > 0:
                 await asyncio.sleep(delay)
                 continue  # the queue may have changed while waiting
-            item = self._queue[0]
+            payload: dict[str, Any] | None
             if item.kind == "frames":
                 chunk = item.payload[: self._max_frames]
                 item.payload = item.payload[self._max_frames :]
                 item.started = True
                 payload = msg_ptreal(chunk)
                 if not item.payload:
-                    self._queue.pop(0)
+                    self._queue.remove(item)
             else:
-                self._queue.pop(0)
-                payload = msg_status() if item.kind == "status" else item.payload
+                self._queue.remove(item)
+                if item.kind == "status":
+                    payload = msg_status() if self.identity_ok else None
+                elif item.kind == "identity":
+                    payload = None
+                else:
+                    payload = item.payload
             self._last_sent = loop.time()
             try:
-                self._client.send(self._ip, payload)
+                if payload is None:
+                    self._client.send_unicast_scan(self._ip)
+                else:
+                    self._client.send(self._ip, payload)
             except OSError as err:
                 _LOGGER.debug("Send to %s failed: %s", self._ip, err)
             if item.kind == "status":
                 self._pending_status = True
-            else:
+            elif item.kind != "identity":
                 self.last_command_at = self._last_sent
                 self._arm_post_command_status(loop)
 
@@ -429,13 +467,23 @@ class LanLamp:
 
     async def _poller(self) -> None:
         self.request_status()
+        cycle = 0
         while True:
             await asyncio.sleep(self.poll_interval)
+            cycle += 1
             if self._pending_status:
                 self._missed += 1
                 if self._missed >= self._max_missed:
                     self._set_connected(False)
+                    # whatever answers at this address next must prove who it is first
+                    self.identity_ok = self.device_id is None
             self.request_status()
+            if (
+                self.device_id is not None
+                and self.identity_ok
+                and cycle % IDENTITY_RECHECK_EVERY == 0
+            ):
+                self._enqueue(_Item("identity", None, "identity"))
 
     def _set_connected(self, connected: bool) -> None:
         if connected == self.connected:
@@ -445,6 +493,8 @@ class LanLamp:
             self._on_connected(connected)
 
     def handle_status(self, data: dict[str, Any]) -> None:
+        if not self.identity_ok:
+            return  # a `devStatus` reply carries no id: only trust it after the id was proven
         self._pending_status = False
         self._missed = 0
         self._first_reply.set()
@@ -453,9 +503,26 @@ class LanLamp:
             self._on_status(data)
 
     def note_seen(self, device: LanDevice) -> None:
-        """A scan reply from this lamp: it is alive, and its versions may have changed."""
-        self._first_reply.set()
-        self._set_connected(True)
+        """A scan reply from this lamp's address."""
+        if self.device_id is not None and device.device_id != self.device_id:
+            if self.identity_ok or self.connected:
+                _LOGGER.warning(
+                    "The device at %s is not lamp %s any more; commands are paused",
+                    self._ip,
+                    self.device_id,
+                )
+            self.identity_ok = False
+            self._set_connected(False)
+            return
+        if not self.identity_ok:
+            self.identity_ok = True
+            self._wake.set()
+            self.request_status()  # now that writes are allowed, ask for the state
+        if self._on_seen is not None:
+            self._on_seen(device)
+
+    def note_elsewhere(self, device: LanDevice) -> None:
+        """A scan reply from this lamp's device id but from another address."""
         if self._on_seen is not None:
             self._on_seen(device)
 
@@ -468,30 +535,43 @@ def decode_command_frames(payload: dict[str, Any]) -> list[bytes]:
 DATA_LAN = "librevee_lan_client"
 
 
-async def async_acquire_client(hass: HomeAssistant) -> LanClient:
-    """The one shared UDP client of this Home Assistant (port 4002 can only be shared this way)."""
-    shared = hass.data.get(DATA_LAN)
-    if shared is None:
-        interfaces: list[str] = []
-        try:
-            from homeassistant.components.network import async_get_enabled_source_ips
+_LOCK_KEY = "librevee_lan_lock"
 
-            interfaces = [
-                str(ip) for ip in await async_get_enabled_source_ips(hass) if ip.version == 4
-            ]
-        except Exception:  # noqa: BLE001 - the network integration is optional here
-            _LOGGER.debug("Network adapters unknown; using the default interface")
-        shared = hass.data[DATA_LAN] = [LanClient(interfaces=interfaces), 0]
-    shared[1] += 1
-    await shared[0].async_start()
-    return shared[0]
+
+async def async_acquire_client(hass: HomeAssistant) -> LanClient:
+    """The one shared UDP client of this Home Assistant (port 4002 can only be shared this way).
+
+    One lock covers acquire, start and release, so concurrent setups share one started client.
+    The client is published only once it started; on failure nothing is left behind and the
+    `OSError` (port 4002 in use) reaches the caller.
+    """
+    lock: asyncio.Lock = hass.data.setdefault(_LOCK_KEY, asyncio.Lock())
+    async with lock:
+        shared = hass.data.get(DATA_LAN)
+        if shared is None:
+            interfaces: list[str] = []
+            try:
+                from homeassistant.components.network import async_get_enabled_source_ips
+
+                interfaces = [
+                    str(ip) for ip in await async_get_enabled_source_ips(hass) if ip.version == 4
+                ]
+            except Exception:  # noqa: BLE001 - the network integration is optional here
+                _LOGGER.debug("Network adapters unknown; using the default interface")
+            client = LanClient(interfaces=interfaces)
+            await client.async_start()  # closes what it opened and raises OSError on failure
+            shared = hass.data[DATA_LAN] = [client, 0]
+        shared[1] += 1
+        return shared[0]
 
 
 async def async_release_client(hass: HomeAssistant) -> None:
-    shared = hass.data.get(DATA_LAN)
-    if shared is None:
-        return
-    shared[1] -= 1
-    if shared[1] <= 0:
-        del hass.data[DATA_LAN]
-        await shared[0].async_stop()
+    lock: asyncio.Lock = hass.data.setdefault(_LOCK_KEY, asyncio.Lock())
+    async with lock:
+        shared = hass.data.get(DATA_LAN)
+        if shared is None:
+            return
+        shared[1] -= 1
+        if shared[1] <= 0:
+            del hass.data[DATA_LAN]
+            await shared[0].async_stop()

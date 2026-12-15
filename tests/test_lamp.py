@@ -210,7 +210,7 @@ class SegmentTest(LampTestCase):
         got = hexes(fake.frames())
         self.assertEqual(got[0], fr.segments_color((255, 0, 0), None, (0, 0, 0), 0xC0).hex())
         self.assertEqual(got[-1], fr.segments_brightness(50, 0x01).hex())
-        self.assertEqual(lamp.state.segments[0], [255, 0, 0])
+        self.assertEqual(lamp.state.segments[0].rgb, (255, 0, 0))
         attrs = light.extra_state_attributes
         self.assertEqual(attrs["segment_count"], 8)
         self.assertEqual(attrs["segment_colors"][1], [255, 0, 0])
@@ -220,18 +220,16 @@ class SegmentTest(LampTestCase):
         with self.assertRaises(ServiceValidationError):
             await light.async_set_segments([1])
 
-    async def test_h60b0_segments_live_on_the_side_light_only(self) -> None:
+    async def test_h60b0_segments_go_to_the_side_ring_from_any_light(self) -> None:
         lamp, fake = await self.make("H60B0")
         main, side = LibreveeLampLight(lamp), LibreveeZoneLight(lamp, "side")
-        with self.assertRaises(ServiceValidationError):
-            await main.async_set_segments([1], rgb_color=(255, 0, 0))
-        with self.assertRaises(ServiceValidationError):
-            await LibreveeZoneLight(lamp, "ripple").async_set_segments([1], rgb_color=(255, 0, 0))
+        await main.async_set_segments([2], rgb_color=(0, 0, 255))
         await side.async_set_segments([1], rgb_color=(255, 0, 0))
         await self.flush(fake, 1)
-        self.assertIn(
-            "33052c0201ff00000000020000000000000000e4", hexes(fake.frames())
-        )
+        await until(lambda: len(fake.frames()) >= 2)
+        got = hexes(fake.frames())
+        self.assertIn("33052c0201ff00000000020000000000000000e4", got)
+        self.assertIn(fr.side_color((0, 0, 255), None, 0x04).hex(), got)
         self.assertEqual(side.extra_state_attributes["segment_colors"][1], [255, 0, 0])
         self.assertEqual(side.extra_state_attributes["segment_count"], 8)
 
