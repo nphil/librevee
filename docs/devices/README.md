@@ -36,6 +36,7 @@ Each item was sent from Home Assistant's side and confirmed by eye at the lamp; 
 | H6072 segment order | Segment colour `33 05 15 01 RR GG BB 00 00 00 00 00 <mask>`; mask bit 7 (`0x80`) is the top segment, counting down to bit 0. |
 | H60B0 side segments and ripple speed | Decoded from the app's own commands (not yet sent by us): side colour `33 05 2c 02 01 RR GG BB KK KK <mask>` with a one-byte mask, bit 0 = top, clockwise; ripple speed `33 05 2c 01 03 <0-100>`. |
 | Two of three H60B0 zones | The lamp itself switches one zone off when a third is turned on. |
+| Our own animations (native) | New effects written with the decoded format ([`effect-format.md`](effect-format.md)) play from the lamp's memory: H6072 `rgb-step` (whole bar red → green → blue, about one second each, hard cuts) with opcode `02`; H60B0 `ring-solid-blue` (steady blue ring, blue ripples) with opcode `5a`. Both used the custom selector code `0x0192`. |
 
 ## Wi-Fi performance (measured 2026-12-14, and goals for our own firmware)
 
