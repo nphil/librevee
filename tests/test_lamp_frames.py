@@ -117,5 +117,39 @@ class SceneStreamTest(unittest.TestCase):
             fr.scene_frames(base64.b64encode(bytes(5000)).decode(), 1)
 
 
+def h6095_param(layers: list[bytes]) -> bytes:
+    """A made-up parameter in the decoded H6095 layout: `50 LL 00 00 NN 00 (len body)…`."""
+    body = bytes([0, 0, len(layers), 0]) + b"".join(bytes([len(x) - 1]) + x for x in layers)
+    return bytes([0x50, len(body) - 1]) + body
+
+
+class H6095SceneFramesTest(unittest.TestCase):
+    """Prepared, unused (the model is unverified): what the app code says the frames are."""
+
+    LAYER = bytes([0, 1, 0, 0, 0, 19, 0x7F, 0, 3, 0, 0x64, 0, 3]) + bytes(range(9)) + bytes(8)  # 30 bytes
+
+    def test_stream_is_opcode_58_without_the_marker_byte(self) -> None:
+        param = h6095_param([self.LAYER])
+        built = fr.h6095_scene_frames(param, 19516)
+        self.assertEqual(built[:-1], fr.stream_frames(0x58, param[1:]))
+        self.assertEqual(built[0][:6], bytes([0xA3, 0x00, 0x01, len(built) - 1, 0x58, param[1]]))
+        self.assertEqual(built[-2][1], 0xFF)
+
+    def test_selector_has_the_extra_bytes(self) -> None:
+        built = fr.h6095_scene_frames(h6095_param([self.LAYER]), 19516)
+        self.assertEqual(built[-1], fr.xor_frame(bytes([0x33, 0x05, 0x04, 19516 & 0xFF, 19516 >> 8, 0x00, 0xFF])))
+        self.assertEqual(fr.select_scene_h6095(0x1234)[:7], bytes([0x33, 0x05, 0x04, 0x34, 0x12, 0x00, 0xFF]))
+
+    def test_other_models_keep_their_streams(self) -> None:
+        h6072 = base64.b64encode(bytes([0x02] + [0] * 30)).decode()
+        self.assertEqual(fr.scene_frames(h6072, 7)[0][4], 0x02)
+
+    def test_rejects_what_is_not_an_h6095_parameter(self) -> None:
+        good = h6095_param([self.LAYER])
+        for bad in (b"", b"\x50", b"\x51" + good[1:], good[:-1], good + b"\x00"):
+            with self.assertRaises(ValueError, msg=bad.hex()):
+                fr.h6095_scene_frames(bad, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

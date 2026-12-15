@@ -88,6 +88,8 @@ const CARD_TAG = "librevee-light-card";
 const MODELS = {
   h6072: { id: "h6072", title: "Lyra floor lamp", kelvin: [2000, 9000], zones: false, segLabel: "Light bar" },
   h60b0: { id: "h60b0", title: "Uplighter floor lamp", kelvin: [2700, 6500], zones: true, segLabel: "Side ring" },
+  // Researched, never run on a unit: power, brightness and colour only (no scenes, looks, music or zones).
+  h6095: { id: "h6095", title: "Star Light Projector", kelvin: [2000, 9000], zones: false, basic: true },
 };
 
 const ZONES = [
@@ -524,8 +526,9 @@ function resolveLampEntities(hass, config, primary) {
 
 function detectModel(hass, config, map) {
   const forced = String(config?.model || "auto").toLowerCase();
-  if (forced === "h6072" || forced === "h60b0") return forced;
+  if (forced === "h6072" || forced === "h60b0" || forced === "h6095") return forced;
   const model = String(hass?.devices?.[map.deviceId]?.model || "");
+  if (/6095/i.test(model)) return "h6095";
   if (/60b0/i.test(model)) return "h60b0";
   if (/6072/i.test(model)) return "h6072";
   return map.lRipple || map.swRipple || map.speed ? "h60b0" : "h6072";
@@ -1110,7 +1113,7 @@ function makePicker(cb) {
       });
     },
     // allowColor false: white only (the bottom light).
-    sync({ mode, rgb, kelvin, range, allowColor }) {
+    sync({ mode, rgb, kelvin, range, allowColor, allowWhite }) {
       const [lo, hi] = range;
       kel.range(lo, hi);
       kel.track(
@@ -1136,10 +1139,15 @@ function makePicker(cb) {
         b.classList.toggle("is-on", mode === "white" && near && Number(b.dataset.k) === near[1] && Math.abs(near[1] - kelvin) < 120);
       });
       el.querySelector('[data-pmode="color"]').hidden = !allowColor;
+      if (allowWhite === false) {
+        // a colour-only lamp: no Colour/White switch and no white panel
+        el.querySelector(".ll-switch").hidden = true;
+        if (self.mode !== "color") self.setMode("color");
+      }
       if (!allowColor && self.mode !== "white") self.setMode("white");
       if (self.lastDeviceMode !== mode) {
         self.lastDeviceMode = mode;
-        self.setMode(allowColor ? mode : "white");
+        self.setMode(allowWhite === false ? "color" : allowColor ? mode : "white");
       }
       if (rgb && allowColor) {
         const [h, s] = rgbToHsv(rgb);
@@ -1566,6 +1574,10 @@ ha-card {
 .ll-toggle[aria-pressed="true"] i { background: var(--ll-accent); }
 .ll-toggle[aria-pressed="true"] i::after { transform: translateX(18px); }
 
+.ll-basic-note { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; font-size: 13px; line-height: 1.45; background: color-mix(in srgb, var(--ll-warn) 12%, transparent); border: 1px solid color-mix(in srgb, var(--ll-warn) 35%, transparent); }
+.ll-basic-note .ll-i { flex: none; margin-top: 1px; color: var(--ll-warn); }
+.ll-basic-glow { height: 72px; border-radius: 16px; background: var(--bg, transparent); box-shadow: 0 0 40px -8px var(--glow, transparent); transition: background 300ms ease, box-shadow 300ms ease; }
+.ll-basic-glow.is-off { background: var(--ll-surface); }
 .ll-offline { padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--ll-fault) 14%, transparent); border: 1px solid color-mix(in srgb, var(--ll-fault) 40%, transparent); font-size: 13.5px; line-height: 1.45; display: flex; gap: 10px; align-items: flex-start; }
 .ll-empty-card { padding: 20px; text-align: center; color: var(--ll-fg2); font-size: 14px; line-height: 1.5; }
 
@@ -2179,7 +2191,7 @@ class LibreveeLightCard extends HTMLElement {
       throw new Error("entity must be the lamp's light entity, for example light.living_room_floor_lamp");
     }
     const model = String(config.model ?? "auto").toLowerCase();
-    if (!["auto", "h6072", "h60b0"].includes(model)) throw new Error("model must be auto, h6072 or h60b0");
+    if (!["auto", "h6072", "h60b0", "h6095"].includes(model)) throw new Error("model must be auto, h6072, h60b0 or h6095");
     const order = String(config.segment_order ?? "top").toLowerCase();
     if (order !== "bottom" && order !== "top") throw new Error("segment_order must be top or bottom");
     if (config.tab !== undefined && !TABS.some((t) => t.key === config.tab)) {
@@ -2326,6 +2338,21 @@ class LibreveeLightCard extends HTMLElement {
       this._renderEmpty();
       return;
     }
+    if (MODELS[this._model].basic) {
+      const bkey = ["basic", this._map.primary, this._model, this._config.name || ""].join("|");
+      if (!this._built || bkey !== this._buildKey) {
+        this._buildKey = bkey;
+        this._buildBasic();
+        force = true;
+      }
+      const brefs = this._refEids.map((e) => hass.states[e]);
+      const bsame = this._lastRefs && brefs.length === this._lastRefs.length && brefs.every((r, i) => r === this._lastRefs[i]);
+      if (!force && bsame && this._lastDark === dark) return;
+      this._lastRefs = brefs;
+      this._lastDark = dark;
+      this._update();
+      return;
+    }
     const seg = this._st(this._model === "h60b0" ? "lSide" : "primary");
     const n = this._model === "h60b0" ? 8 : clamp(Math.round(toNum(seg?.attributes?.segment_count) || 8), 1, 16);
     this._segN = n;
@@ -2351,6 +2378,91 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   // ----- build -----
+
+  // The basic layout of a model with only power, brightness and colour (H6095). No tabs: Explore, Studio
+  // and Music would call commands that model refuses.
+  _buildBasic() {
+    this._animStop();
+    this._miniIo?.disconnect();
+    this._miniIo = null;
+    this.shadowRoot.innerHTML = `<style>${STYLES}</style>
+    <ha-card>
+      <div class="ll ll-basic" data-model="${this._model}">
+        <div class="ll-head">
+          <div class="ll-title"><h2 data-r="name"></h2><div class="ll-sub" data-r="sub"></div></div>
+          <button type="button" class="ll-power" data-act="power" data-r="power" aria-pressed="false" aria-label="Power">${icon("power", 24)}</button>
+        </div>
+        <div class="ll-main"><div class="ll-side">
+          <div data-r="offline"></div>
+          <div class="ll-basic-note" role="note">${icon("info", 18)}<span><b>Untested model.</b> This lamp was added from research and has not been run yet. Only power, brightness and colour are sent; scenes, looks and music are not available.</span></div>
+          <div class="ll-pane" data-r="body">
+            <section class="ll-section">
+              <div class="ll-section-head"><h3>Light</h3></div>
+              <div class="ll-basic-glow" data-r="glow" aria-hidden="true"></div>
+              <div data-r="briSlot"></div>
+            </section>
+            <section class="ll-section">
+              <div class="ll-section-head"><h3>Colour</h3></div>
+              <div data-r="pickSlot"></div>
+            </section>
+          </div>
+        </div></div>
+      </div>
+    </ha-card>`;
+    const root = this.shadowRoot;
+    const q = (sel) => root.querySelector(sel);
+    this._r = {
+      name: q('[data-r="name"]'),
+      sub: q('[data-r="sub"]'),
+      power: q('[data-r="power"]'),
+      offline: q('[data-r="offline"]'),
+      body: q('[data-r="body"]'),
+      glow: q('[data-r="glow"]'),
+      tabs: [],
+      panes: [],
+    };
+    this._briLight = makeSlider({
+      label: "Brightness",
+      min: 1,
+      max: 100,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._setBrightness(v),
+      onChange: (v) => this._setBrightness(v),
+    });
+    this._pickLight = makePicker({
+      color: (rgb) => this._setColour(rgb, null),
+      white: () => {},
+    });
+    q('[data-r="briSlot"]').appendChild(this._briLight.el);
+    q('[data-r="pickSlot"]').appendChild(this._pickLight.el);
+    root.addEventListener("click", (e) => {
+      if (e.target.closest('[data-act="power"]')) this._power();
+    });
+    this._built = true;
+    this._lastRefs = null;
+  }
+
+  _updateBasic() {
+    const v = this._view();
+    this._v = v;
+    const r = this._r;
+    r.name.textContent = v.name;
+    r.sub.textContent = v.offline ? "Offline" : v.on ? `On at ${v.bri}%` : "Off";
+    r.sub.dataset.tone = v.offline ? "warn" : "";
+    r.power.setAttribute("aria-pressed", v.on ? "true" : "false");
+    r.power.setAttribute("aria-label", v.on ? "Turn off" : "Turn on");
+    r.power.disabled = v.offline;
+    r.offline.innerHTML = v.offline
+      ? `<div class="ll-offline">${icon("offline", 20)}<span>The lamp is not answering. Controls are paused until it is back.</span></div>`
+      : "";
+    r.body.classList.toggle("ll-locked", v.offline);
+    const lit = v.on && !v.offline;
+    r.glow.style.setProperty("--bg", lit ? cssRgb(v.rgb, 0.35 + 0.65 * (v.bri / 100)) : "transparent");
+    r.glow.style.setProperty("--glow", lit ? cssRgb(v.rgb, 0.55 * (v.bri / 100)) : "transparent");
+    r.glow.classList.toggle("is-off", !lit);
+    this._briLight.set(v.bri || 1);
+    this._pickLight.sync({ mode: "color", rgb: v.rgb, kelvin: null, range: MODELS[this._model].kelvin, allowColor: true, allowWhite: false });
+  }
 
   _tabsAvailable() {
     return TABS.filter((t) => t.key !== "music" || this._map.musicMode || this._map.musicSwitch);
@@ -2841,6 +2953,10 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _update() {
+    if (MODELS[this._model].basic) {
+      this._updateBasic();
+      return;
+    }
     const v = this._view();
     v.look = this._activeLook();
     this._v = v;
@@ -5414,6 +5530,7 @@ class LibreveeLightCardEditor extends HTMLElement {
           <option value="auto">Detect automatically</option>
           <option value="h6072">H6072 Lyra (light bar)</option>
           <option value="h60b0">H60B0 Uplighter (ripple, side ring, bottom)</option>
+          <option value="h6095">H6095 Star Light Projector (untested: power, brightness, colour)</option>
         </select>`
       )}
       ${field(
