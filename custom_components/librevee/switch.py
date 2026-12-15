@@ -13,6 +13,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import MODE_AUTO
 from .entity import LibreveeEntity, register_platform_devices
 from .hub import LibreveeHub
+from .lamp import LibreveeLamp
+from .lamp_entity import LampEntity
+from .models import ZONE_NAMES, ZONES
 
 
 async def async_setup_entry(
@@ -21,6 +24,13 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Librevee switch entities."""
+    if isinstance(entry.runtime_data, LibreveeLamp):
+        lamp = entry.runtime_data
+        entities: list[SwitchEntity] = [LampMusicSwitch(lamp)]
+        if lamp.model.zones:
+            entities.extend(LampZoneSwitch(lamp, zone) for zone in ZONES)
+        async_add_entities(entities)
+        return
     register_platform_devices(
         hass,
         entry,
@@ -122,3 +132,43 @@ class LibreveeAutoStopSwitch(LibreveeEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._async_set(False)
+
+
+class LampZoneSwitch(LampEntity, SwitchEntity):
+    """On/off of one H60B0 zone. Same state as the zone's light."""
+
+    _attr_assumed_state = True
+
+    def __init__(self, lamp: LibreveeLamp, zone: str) -> None:
+        super().__init__(lamp, f"{zone}_light", f"{ZONE_NAMES[zone]} Light")
+        self.zone = zone
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.lamp.zone_is_on(self.zone)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.lamp.async_zone_set(self.zone, on=True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.lamp.async_zone_set(self.zone, on=False)
+
+
+class LampMusicSwitch(LampEntity, SwitchEntity):
+    """Music mode on/off (frame not yet verified on hardware)."""
+
+    _attr_assumed_state = True
+    _attr_icon = "mdi:music"
+
+    def __init__(self, lamp: LibreveeLamp) -> None:
+        super().__init__(lamp, "music_mode", "Music Mode")
+
+    @property
+    def is_on(self) -> bool:
+        return self.lamp.state.music_on
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.lamp.async_set_music(on=True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.lamp.async_set_music(on=False)

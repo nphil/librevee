@@ -2,7 +2,7 @@
 
 **Librevee** is an extensible, 100% local, zero-cloud platform for liberating Govee smart appliances on Home Assistant without taking hardware apart.
 
-The **Govee H7131 Smart Space Heater** is the first supported device. The repository layout is deliberately structured as a multi-device platform so future Govee devices (floor lamps, strip/ambient lights, fans, air purifiers, and additional heaters) plug in cleanly under the same Home Assistant integration, per-model ESPHome external components (`components/librevee_<model>/`), device configs (`esphome/`), firmware tooling (`tools/`), and Lucent UI cards (`custom_components/librevee/www/`).
+The **Govee H7131 Smart Space Heater** is the first supported device; the **H6072 and H60B0 floor lamps** are supported over Govee's LAN API. The repository layout is deliberately structured as a multi-device platform so future Govee devices (floor lamps, strip/ambient lights, fans, air purifiers, and additional heaters) plug in cleanly under the same Home Assistant integration, per-model ESPHome external components (`components/librevee_<model>/`), device configs (`esphome/`), firmware tooling (`tools/`), and Lucent UI cards (`custom_components/librevee/www/`).
 
 ## Repository Layout
 
@@ -11,6 +11,7 @@ Workspace checkout: `/data/home/librevee`
 | Path | Purpose |
 | --- | --- |
 | `custom_components/librevee/` | Home Assistant integration (`domain: librevee`): in-process local MQTT 3.1/3.1.1 broker (`:18883`), local `/ota` endpoint, device entities, Lovelace card auto-registration, and room sensors for ESPHome heaters (`room_sensor.py`: forwards a chosen HA sensor to the heater's `set_room_temperature` action) |
+| `custom_components/librevee/` lamp modules | One config entry per Govee LAN lamp: `lan.py` (UDP discovery, per-lamp paced queue, devStatus polling), `frames.py` (every 20-byte frame builder, scene stream included), `models.py` (H6072/H60B0 capabilities), `lamp.py` (last-set state model and all commands), `scenes.py` (catalogue cache), `looks.py` (saved looks), `migration.py` (copy name/area/entity names from the old `govee` integration), `lamp_entity.py` plus lamp branches in `light/switch/sensor/binary_sensor.py` and `select/number/button.py`; services in `services.yaml` |
 | `custom_components/librevee/www/librevee-heater-card.js` | Zero-dependency Lucent-style Lovelace card (`custom:librevee-heater-card`) with auto-discovery for both patched-stock MQTT and ESPHome backends |
 | `components/librevee_h7131/` | ESPHome 2026.11+ external component (`librevee_h7131`) implementing the full H7131 MCU UART protocol (`55 10` / `AA 10`), safety interlocks, and Auto staged heat controller |
 | `esphome/librevee-h7131.yaml` | Copy-paste-ready ESPHome Device Builder YAML for H7131 (`generic-rtl8720cf-2mb-896k`, custom `ota1`/`ota2` map, 25 kHz PWM RGB night light, physical light button wiring) |
@@ -18,9 +19,9 @@ Workspace checkout: `/data/home/librevee`
 | `tools/prepare_esphome_ota.py` | AmebaZ2 OTA image inspector & wireless packager for compiled ESPHome/LibreTiny `.ota.bin` images (serial bump, HMAC-SHA256 signing, trailing `sum32`, slot size check) |
 | `tools/ota_and_mqtt_server.py` | Standalone temporary HTTP/HTTPS OTA + MQTT 3.1.1 server used during initial wireless flashing |
 | `firmware/` | Stock Wi-Fi images of other Govee devices fetched for study (H6072, H60B0; not committed, see `docs/protocol.md` section 6) and reference H7131 OTA images (`H7131_SW1.00.29_OTA.bin` stock rollback image and `H7131_SW1.00.30_LOCAL.bin` patched local image) |
-| `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`, and `test_room_sensor.py`, which runs against a real Home Assistant core) and the firmware safety simulation (`test_firmware_sim.py` builds the real `components/librevee_h7131` source against `tests/firmware/esphome_stub.h` and runs `tests/firmware/sim_h7131.cpp` against a simulated MCU) |
+| `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`, `test_room_sensor.py`, which runs against a real Home Assistant core, and the lamp tests `test_lamp_frames.py`, `test_lan.py`, `test_lamp.py`, `test_lamp_platform.py` that use the fake UDP lamp in `fake_lamp.py` / `lamp_harness.py`) and the firmware safety simulation (`test_firmware_sim.py` builds the real `components/librevee_h7131` source against `tests/firmware/esphome_stub.h` and runs `tests/firmware/sim_h7131.cpp` against a simulated MCU) |
 | `assets/` | Source SVG branding (`icon.svg`, `logo.svg`, `logo-dark.svg`); raster PNGs live under `custom_components/librevee/brand/` |
-| `docs/` | Deep technical docs (research on devices not supported yet, e.g. the H6072 and H60B0 floor lamps, is under [`docs/devices/`](docs/devices/README.md)): [`architecture.md`](docs/architecture.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |
+| `docs/` | Deep technical docs (device research, e.g. the H6072 and H60B0 floor lamps, is under [`docs/devices/`](docs/devices/README.md)): [`architecture.md`](docs/architecture.md), [`lamps.md`](docs/lamps.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |
 | `hacs.json` | Home Assistant Community Store / Marketplace metadata |
 
 ## Common Commands
@@ -78,6 +79,12 @@ Custom LAN hostnames or ports work as long as `mqtt_host` and `ota_url` are `<= 
 ## Engineering Rules
 
 - **Multi-device scalability:** Keep device-specific ESPHome code isolated under `components/librevee_<model>/` and `esphome/librevee-<model>.yaml`. Share common local MQTT / OTA / UI plumbing in `custom_components/librevee/`.
+- **Govee LAN lamps:**
+  1. Every lamp frame is built in `frames.py`, nowhere else; unverified frames (music) stay behind one function and are listed in `docs/lamps.md`.
+  2. Restoring saved state, setting up, and reloading never send a command to a lamp. Only user actions do.
+  3. Per lamp: at least 150 ms between UDP messages and at most 12 frames per `ptReal`; a queued item may only be replaced by a newer one that fully supersedes it (never drop a zone on/off frame).
+  4. The H60B0 reports its state unreliably, so its entities are optimistic ("last set", `assumed_state`); zone switches and zone lights read the same state (`LibreveeLamp.zone_is_on`).
+  5. Lamp tests run against `tests/fake_lamp.py` on loopback; never point a test at a real lamp.
 - **H7131 MCU safety invariants (non-negotiable):**
   1. Never send `01 00` (OFF) to an MCU that is certainly already off (it restarts the fan cooldown). OFF may only be skipped when a fresh status confirms "not running"; a wrongly skipped OFF is far worse than a redundant one.
   2. Never let an MCU boot target of `0` overwrite ESPHome's restored target temperature. Only the target is restored at boot; mode and action always come from the MCU.

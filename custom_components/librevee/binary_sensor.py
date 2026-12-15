@@ -13,6 +13,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .entity import LibreveeEntity, register_platform_devices
 from .hub import LibreveeHub
+from .lamp import LibreveeLamp
+from .lamp_entity import LampEntity
 
 
 async def async_setup_entry(
@@ -21,6 +23,9 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Librevee binary sensor entities."""
+    if isinstance(entry.runtime_data, LibreveeLamp):
+        async_add_entities([LampConnectedSensor(entry.runtime_data)])
+        return
     register_platform_devices(
         hass,
         entry,
@@ -48,3 +53,25 @@ class LibreveeConnectedSensor(LibreveeEntity, BinarySensorEntity):
     def is_on(self) -> bool:
         dev = self.hub.devices.get(self.device_id)
         return bool(dev and dev.connected)
+
+
+class LampConnectedSensor(LampEntity, BinarySensorEntity):
+    """Whether the lamp answers on the LAN. Stays available while it does not."""
+
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, lamp: LibreveeLamp) -> None:
+        super().__init__(lamp, "connected", "Connected")
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def is_on(self) -> bool:
+        return self.lamp.connected
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
+        return {"host": self.lamp.host}

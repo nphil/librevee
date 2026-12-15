@@ -1,6 +1,6 @@
 # Device research: Govee floor lamps (H6072, H60B0)
 
-Static analysis of the stock firmware and the Govee app for two lamps, done 2026-12-14 to plan full local control and a firmware replacement. **Nothing here has been tested on a lamp and neither lamp is supported by Librevee yet.** Each document tags its claims as observed in the binary (with addresses) or inferred, and ends with the questions that need hardware.
+Static analysis of the stock firmware and the Govee app for two lamps, done 2026-12-14 to plan full local control and a firmware replacement. **This is research on the stock firmware; the lamps are supported over the LAN API by the integration, see [`../lamps.md`](../lamps.md).** Each document tags its claims as observed in the binary (with addresses) or inferred, and ends with the questions that need hardware.
 
 | Document | Covers |
 | --- | --- |

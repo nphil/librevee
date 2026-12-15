@@ -1,0 +1,126 @@
+set_segments:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    segments:
+      required: true
+      example: "[0, 1]"
+      selector:
+        object:
+    rgb_color:
+      example: "[255, 0, 0]"
+      selector:
+        color_rgb:
+    color_temp_kelvin:
+      example: 2700
+      selector:
+        number:
+          min: 1000
+          max: 10000
+          unit_of_measurement: K
+    brightness_pct:
+      example: 50
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+
+send_frames:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    frames:
+      required: true
+      example: '["33 05 2c 01 03 28"]'
+      selector:
+        object:
+
+save_look:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    name:
+      required: true
+      example: "Isabel’s"
+      selector:
+        text:
+    frames:
+      example: '["33 30 01 01"]'
+      selector:
+        object:
+    from_current:
+      default: false
+      selector:
+        boolean:
+    kind:
+      default: snapshot
+      selector:
+        select:
+          options:
+            - snapshot
+            - diy
+
+delete_look:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    name:
+      required: true
+      selector:
+        text:
+    kind:
+      default: snapshot
+      selector:
+        select:
+          options:
+            - snapshot
+            - diy
+
+apply_look:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    name:
+      required: true
+      selector:
+        text:
+    kind:
+      default: snapshot
+      selector:
+        select:
+          options:
+            - snapshot
+            - diy
+
+rename_look:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    name:
+      required: true
+      selector:
+        text:
+    new_name:
+      required: true
+      selector:
+        text:
+    kind:
+      default: snapshot
+      selector:
+        select:
+          options:
+            - snapshot
+            - diy
