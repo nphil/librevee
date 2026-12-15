@@ -32,26 +32,37 @@ static constexpr int LAN_DATAGRAMS_PER_LOOP = 4;
 void LibreveeLamp::setup() {
   this->boot_ms_ = millis();
   this->last_tx_ms_ = this->boot_ms_;
+  if (this->wifi_hard_.empty())
+    this->wifi_hard_ = this->profile_->wifi_hard;
+  this->handshake_.start(this->profile_, this->boot_ms_);
+  this->planner_.set_lease(this->stream_lease_ms_);
   if (this->link_ok_bs_ != nullptr)
     this->link_ok_bs_->publish_state(false);
   if (this->flash_ts_ != nullptr && this->flash_.configured())
     this->flash_ts_->publish_state("idle");
+  if (this->patch_ts_ != nullptr && !this->probe_patched_)
+    this->patch_ts_->publish_state("not probed (probe_patched_controller is off)");
+  if (this->mic_switch_ != nullptr)
+    this->mic_switch_->publish_state(false);
 }
 
 void LibreveeLamp::dump_config() {
   ESP_LOGCONFIG(TAG,
-                "Librevee H6072 lamp:\n"
+                "Librevee lamp (%s):\n"
                 "  Boot handshake: %s\n"
                 "  Answer controller requests: %s\n"
-                "  Expected SKU: %s\n"
                 "  Wi-Fi version reported: hw %s sw %s\n"
                 "  State poll: %" PRIu32 " ms (0 = off)\n"
                 "  LAN API (stage 2): %s\n"
+                "  Patched controller probe (E3): %s\n"
+                "  Razer over direct frames when patched: %s\n"
+                "  Stream lease: %" PRIu32 " ms\n"
                 "  Flash backup: %s\n"
                 "  Payload logging: %s",
-                YESNO(this->boot_handshake_), YESNO(this->answer_requests_), this->expected_sku_.c_str(),
+                this->profile_->sku, YESNO(this->boot_handshake_), YESNO(this->answer_requests_),
                 this->wifi_hard_.c_str(), this->wifi_soft_.c_str(), this->state_poll_ms_,
-                this->lan_api_ ? "ENABLED" : "off", this->flash_.configured() ? "configured" : "off",
+                this->lan_api_ ? "ENABLED" : "off", YESNO(this->probe_patched_), YESNO(this->razer_direct_),
+                this->stream_lease_ms_, this->flash_.configured() ? "configured" : "off",
                 this->log_payloads_ ? "ON (private)" : "off");
 }
 
@@ -64,6 +75,8 @@ void LibreveeLamp::loop() {
   this->run_handshake_(now);
   this->check_razer_lease_(now);
   this->update_link_(now);
+  this->run_patch_(now);
+  this->run_zone_refresh_(now);
   if (this->lan_api_)
     this->lan_loop_(now);
   this->process_tx_(now);
@@ -184,6 +197,8 @@ void LibreveeLamp::handle_frame_(uint8_t cmd, const uint8_t *p, size_t len, uint
                static_cast<unsigned>(len));
       break;
     default:
+      if (this->probe_patched_ && this->on_patch_frame_(cmd, p, len))
+        break;
       this->stats_.rx_unknown++;
       this->stats_.last_unknown_cmd = cmd;
       ESP_LOGD(TAG, "Unknown controller command 0x%02X (%u B)", cmd, static_cast<unsigned>(len));
@@ -203,13 +218,16 @@ void LibreveeLamp::on_identity_(const uint8_t *p, size_t len) {
     if (!same) {
       // A controller that changes identity mid-run is not the lamp this firmware negotiated with.
       this->identity_conflict_ = true;
+      this->gate_.reset();
+      this->planner_.reset();
+      this->mic_.reset();
       ESP_LOGE(TAG, "Controller identity changed; LAN writes stay blocked until reboot");
     }
     return;
   }
   this->identity_ = id;
-  if (this->expected_sku_ != id.sku)
-    ESP_LOGE(TAG, "Controller reports SKU %s, expected %s: LAN API disabled", id.sku, this->expected_sku_.c_str());
+  if (strcmp(this->profile_->sku, id.sku) != 0)
+    ESP_LOGE(TAG, "Controller reports SKU %s, expected %s: LAN API disabled", id.sku, this->profile_->sku);
   ESP_LOGI(TAG, "Controller: %s BLE hw %s sw %s", id.sku, id.ble_hard, id.ble_soft);
   this->publish_identity_();
 }
@@ -228,15 +246,26 @@ void LibreveeLamp::on_state_(uint8_t cmd, const uint8_t *p, size_t len, uint32_t
   }
   if (this->light_.valid) {
     this->state_ms_ = now;
+    if (!this->light_.on)
+      this->planner_.stop();
+    if (cmd == core::RX_STATE && this->profile_->zones)
+      this->on_zones_(p, len);
     this->publish_light_();
   }
 }
 
 void LibreveeLamp::on_service_config_(const uint8_t *p, size_t len) {
   core::ServiceConfig cfg;
-  if (!core::decode_service_config(p, len, cfg)) {
+  if (!core::decode_service_config(p, len, cfg, this->profile_->service_max_version)) {
     this->stats_.rx_malformed++;
     ESP_LOGW(TAG, "Unsupported service request (%u B); not acknowledged", static_cast<unsigned>(len));
+    return;
+  }
+  if (cfg.subcontract_99 || cfg.indexed_8c) {
+    // Index and subcontract modes change how the Wi-Fi side must send; this firmware sends none of them.
+    this->stats_.rx_ignored++;
+    ESP_LOGW(TAG, "Service request v%u asks for subcontract/indexed sending; not supported, not acknowledged",
+             cfg.version);
     return;
   }
   this->service_ = cfg;
@@ -262,35 +291,31 @@ void LibreveeLamp::mark_request_(uint32_t now) {
 }
 
 void LibreveeLamp::run_handshake_(uint32_t now) {
-  // Boot order seen in the stock Wi-Fi firmware (docs/devices/h6072-wifi.md 1.4): versions after
-  // 1 s, identity request after 2 s, then a state read once the identity is known. Reads only.
+  // Boot order from the stock Wi-Fi firmware, per lamp profile (core::Handshake): versions after
+  // 1 s, then identity and state requests, plus one razer-state query on the H60B0. Reads only.
   if (!this->boot_handshake_)
     return;
-  uint32_t elapsed = now - this->boot_ms_;
-  if (!this->versions_sent_ && elapsed >= 1000) {
-    this->versions_sent_ = true;
-    this->send_versions_();
-  }
-  if (!this->identity_.valid) {
-    uint32_t interval = this->id_attempts_ < 15 ? 2000 : 30000;
-    if (elapsed >= 2000 && (this->id_attempts_ == 0 || now - this->last_id_request_ms_ >= interval)) {
-      this->id_attempts_++;
-      this->last_id_request_ms_ = now;
+  uint32_t age = this->light_.valid ? now - this->state_ms_ : 0;
+  switch (this->handshake_.poll(now, this->identity_.valid, this->light_.valid, age, this->state_poll_ms_)) {
+    case core::HsAction::VERSIONS:
+      this->send_versions_();
+      break;
+    case core::HsAction::IDENTITY:
       this->mark_request_(now);
       this->queue_(core::TX_IDENTITY_REQUEST, {});
+      break;
+    case core::HsAction::STATE:
+      this->mark_request_(now);
+      this->queue_(core::TX_STATE_REQUEST, {});
+      break;
+    case core::HsAction::STATE_QUERY: {
+      // BB 00 01 B3 00 09: read-only razer state query, answered with a 0x03 blob.
+      static const uint8_t QUERY[] = {0xBB, 0x00, 0x01, 0xB3, 0x00, 0x09};
+      this->queue_(core::TX_RAZER, std::vector<uint8_t>(QUERY, QUERY + sizeof(QUERY)));
+      break;
     }
-    return;
-  }
-  bool poll_due = this->state_poll_ms_ != 0 && this->light_.valid && now - this->state_ms_ >= this->state_poll_ms_ &&
-                  now - this->last_state_request_ms_ >= this->state_poll_ms_;
-  uint32_t interval = this->state_attempts_ < 3 ? 500 : this->state_attempts_ < 8 ? 10000 : 60000;
-  bool initial_due = !this->light_.valid && (this->state_attempts_ == 0 || now - this->last_state_request_ms_ >= interval);
-  if (initial_due || poll_due) {
-    if (!this->light_.valid)
-      this->state_attempts_++;
-    this->last_state_request_ms_ = now;
-    this->mark_request_(now);
-    this->queue_(core::TX_STATE_REQUEST, {});
+    case core::HsAction::NONE:
+      break;
   }
 }
 
@@ -302,6 +327,7 @@ void LibreveeLamp::update_link_(uint32_t now) {
   ESP_LOGI(TAG, "Controller link %s", ok ? "ok" : "lost");
   if (this->link_ok_bs_ != nullptr)
     this->link_ok_bs_->publish_state(ok);
+  this->on_link_change_(ok, now);
 }
 
 void LibreveeLamp::watch_network_(uint32_t now) {
@@ -365,7 +391,9 @@ void LibreveeLamp::queue_(uint8_t cmd, std::vector<uint8_t> payload, bool latest
   if (latest_wins && !this->tx_.empty()) {
     // Razer data frames: only the newest unsent B0 packet matters.
     core::Outgoing &last = this->tx_.back();
-    if (last.cmd == cmd && last.payload.size() > 3 && payload.size() > 3 && last.payload[3] == payload[3]) {
+    bool same = last.cmd == cmd && (cmd != core::TX_RAZER || (last.payload.size() > 3 && payload.size() > 3 &&
+                                                              last.payload[3] == payload[3]));
+    if (same) {
       this->tx_bytes_ = this->tx_bytes_ - last.payload.size() + payload.size();
       last.payload = std::move(payload);
       return;
@@ -413,7 +441,7 @@ void LibreveeLamp::check_razer_lease_(uint32_t now) {
 // --- LAN API (stage 2) ----------------------------------------------------------------------------
 
 bool LibreveeLamp::identity_ok_() const {
-  return this->identity_.valid && !this->identity_conflict_ && this->expected_sku_ == this->identity_.sku;
+  return this->identity_.valid && !this->identity_conflict_ && strcmp(this->profile_->sku, this->identity_.sku) == 0;
 }
 
 bool LibreveeLamp::status_ready_() const { return this->identity_ok_() && this->light_.valid && this->link_ok_; }
@@ -551,11 +579,15 @@ void LibreveeLamp::lan_handle_(const uint8_t *data, size_t len, const struct soc
         return;
       }
       std::vector<Outgoing> frames;
-      if (translate_write(req, frames) != Reject::NONE) {
+      if (translate_write(req, frames, *this->profile_) != Reject::NONE) {
         this->stats_.lan_rejected++;
         return;
       }
       this->stats_.lan_writes++;
+      if (req.cmd == LanCmd::RAZER && this->razer_direct_ && this->gate_.stream_ok()) {
+        this->lan_razer_direct_(frames[0].payload);
+        return;
+      }
       bool razer = req.cmd == LanCmd::RAZER;
       for (auto &f : frames) {
         if (razer) {
@@ -611,19 +643,285 @@ void LibreveeLamp::publish_stats_(uint32_t now) {
   if (this->stats_ts_ == nullptr || now - this->last_stats_ms_ < 10000)
     return;
   this->last_stats_ms_ = now;
-  char text[200];
+  char text[232];
   snprintf(text, sizeof(text),
            "rx %" PRIu32 " badsum %" PRIu32 " badlen %" PRIu32 " tmo %" PRIu32 " junk %" PRIu32 " unk %" PRIu32
            " (0x%02X) ign %" PRIu32 " bad %" PRIu32 " | tx %" PRIu32 " drop %" PRIu32 " | lan %" PRIu32 " bad %" PRIu32
-           " wr %" PRIu32 " rej %" PRIu32 " nr %" PRIu32 " | wake %" PRIu32,
+           " wr %" PRIu32 " rej %" PRIu32 " nr %" PRIu32 " | wake %" PRIu32 " | api rej %" PRIu32 " zone rej %" PRIu32
+           " mismatch %" PRIu32,
            this->parser_.frames_ok, this->parser_.bad_checksum, this->parser_.bad_length, this->parser_.timeouts,
            this->parser_.garbage_bytes, this->stats_.rx_unknown, this->stats_.last_unknown_cmd, this->stats_.rx_ignored,
            this->stats_.rx_malformed, this->stats_.tx_frames, this->stats_.tx_dropped, this->stats_.lan_rx,
            this->stats_.lan_bad, this->stats_.lan_writes, this->stats_.lan_rejected, this->stats_.lan_not_ready,
-           this->stats_.wake_requests);
+           this->stats_.wake_requests, this->stats_.api_rejected, this->stats_.zone_rejected,
+           this->stats_.zone_mismatch);
   if (this->last_stats_ != text) {
     this->last_stats_ = text;
     this->stats_ts_->publish_state(text);
+  }
+}
+
+// --- patched controller: probe, microphone, direct stream ---------------------------------------------
+
+// E-commands (0xE0..0xE3) exist only on the patched controller firmware. Every send below goes
+// through core::PatchGate, which opens only after an E3 answer with protocol >= 2.
+
+void LibreveeLamp::on_link_change_(bool ok, uint32_t now) {
+  if (!this->probe_patched_)
+    return;
+  // A controller that was gone may have reset or been swapped: nothing about it is known any more.
+  // An open stream lease lapses by itself, and the microphone is off after every controller reset.
+  this->planner_.reset();
+  this->mic_.reset();
+  if (ok)
+    this->gate_.restart(now);
+  else
+    this->gate_.reset();
+}
+
+void LibreveeLamp::run_patch_(uint32_t now) {
+  if (!this->probe_patched_)
+    return;
+  if (this->gate_.probe_due(now)) {
+    // Empty request; a stock controller drops the unknown command without any reply.
+    this->queue_(core::TXRX_E_PROBE, {});
+  }
+  std::vector<uint8_t> payload;
+  if (this->mic_.poll(this->gate_, now, payload))
+    this->queue_(core::TXRX_E_MIC_CONTROL, std::move(payload));
+  payload.clear();
+  if (this->planner_.poll(this->gate_, now, payload))
+    this->queue_(core::TX_E_STREAM, std::move(payload), true);
+
+  // The switch is the user's choice. If the controller turns out to be stock, or never confirms,
+  // drop it back to off instead of showing a state that is not true.
+  bool unavailable = this->gate_.state() == core::PatchGate::State::STOCK ||
+                     (this->gate_.mic_ok() && this->mic_.gave_up(now));
+  if (this->mic_.wanted() && unavailable) {
+    ESP_LOGW(TAG, "Microphone reports unavailable (controller not patched or no E2 answer); switch set back to off");
+    this->mic_.set_wanted(false);
+    if (this->mic_switch_ != nullptr)
+      this->mic_switch_->publish_state(false);
+  }
+  this->publish_patch_(now);
+}
+
+bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len) {
+  switch (cmd) {
+    case core::TXRX_E_PROBE:
+      if (this->gate_.on_probe_reply(p, len)) {
+        ESP_LOGI(TAG, "Patched controller: protocol %u, patch %u, capabilities 0x%02X, lease limit %u ms",
+                 this->gate_.protocol(), this->gate_.patch_id(), this->gate_.caps(), this->gate_.max_lease_ms());
+      } else {
+        this->stats_.rx_ignored++;
+        ESP_LOGW(TAG, "Controller answered E3 with an unusable reply (%u B); E-commands stay off",
+                 static_cast<unsigned>(len));
+      }
+      return true;
+    case core::TXRX_E_MIC_CONTROL:
+      if (this->mic_.on_reply(this->gate_, p, len)) {
+        ESP_LOGI(TAG, "Microphone reports %s (controller limit %u/s)", this->mic_.confirmed() ? "on" : "off",
+                 this->mic_.max_reports_per_s());
+        if (!this->mic_.confirmed())
+          this->publish_microphone_(0, 0, false);
+      } else {
+        this->stats_.rx_ignored++;
+      }
+      return true;
+    case core::RX_E_MIC_REPORT: {
+      core::MicReport r;
+      if (this->mic_.decode_report(this->gate_, p, len, r))
+        this->publish_microphone_(r.level, r.peak, r.beat);
+      else
+        this->stats_.rx_ignored++;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+void LibreveeLamp::publish_microphone_(uint8_t level, uint8_t peak, bool beat) {
+  if (this->mic_level_ != nullptr)
+    this->mic_level_->publish_state(level);
+  if (this->mic_peak_ != nullptr)
+    this->mic_peak_->publish_state(peak);
+  if (this->mic_beat_ != nullptr)
+    this->mic_beat_->publish_state(beat);
+}
+
+void LibreveeLamp::publish_patch_(uint32_t now) {
+  if (this->patch_ts_ == nullptr || now - this->last_patch_ms_ < 1000)
+    return;
+  this->last_patch_ms_ = now;
+  char text[160];
+  using State = core::PatchGate::State;
+  switch (this->gate_.state()) {
+    case State::UNKNOWN:
+      snprintf(text, sizeof(text), "unknown (controller link down)");
+      break;
+    case State::PROBING:
+      snprintf(text, sizeof(text), "probing");
+      break;
+    case State::STOCK:
+      snprintf(text, sizeof(text), "stock (no E3 answer): E-commands off");
+      break;
+    case State::PATCHED:
+      snprintf(text, sizeof(text),
+               "patched protocol %u id %u caps 0x%02X lease %u ms | stream %" PRIu32 " stop %" PRIu32 " drop %" PRIu32
+               " rej %" PRIu32 " | mic %s",
+               this->gate_.protocol(), this->gate_.patch_id(), this->gate_.caps(), this->gate_.max_lease_ms(),
+               this->planner_.sent(), this->planner_.stops(), this->planner_.coalesced(),
+               this->planner_.rejected_stock() + this->planner_.rejected_not_ready(),
+               this->mic_.confirmed() ? "on" : "off");
+      break;
+  }
+  if (this->last_patch_ != text) {
+    this->last_patch_ = text;
+    this->patch_ts_->publish_state(text);
+  }
+}
+
+bool LibreveeLamp::stream_ready_() const { return this->writes_ready_() && this->light_.on; }
+
+bool LibreveeLamp::submit_stream_(const core::StreamFrame &f) {
+  if (this->planner_.submit(this->gate_, this->stream_ready_(), f) == core::StreamPlanner::Submit::ACCEPTED)
+    return true;
+  uint32_t now = millis();
+  if (now - this->last_stream_warn_ms_ >= 10000) {
+    this->last_stream_warn_ms_ = now;
+    ESP_LOGW(TAG, "Stream frame refused: %s", this->gate_.stream_ok() ? "lamp not ready or off" : "controller is not patched");
+  }
+  return false;
+}
+
+bool LibreveeLamp::stream_frame(const std::vector<int32_t> &ring, int32_t ripple_a, int32_t ripple_b, int32_t warm,
+                                int32_t cold) {
+  auto bad = [](int32_t v) { return v < 0 || v > 255; };
+  bool ok = ring.size() == sizeof(core::StreamFrame::ring) && !bad(ripple_a) && !bad(ripple_b) && !bad(warm) && !bad(cold);
+  for (size_t i = 0; ok && i < ring.size(); i++)
+    ok = !bad(ring[i]);
+  if (!ok) {
+    this->stats_.api_rejected++;
+    ESP_LOGW(TAG, "stream: needs 24 ring values and four channels, all 0-255; frame ignored");
+    return false;
+  }
+  core::StreamFrame f;
+  for (size_t i = 0; i < ring.size(); i++)
+    f.ring[i] = static_cast<uint8_t>(ring[i]);
+  f.ripple_a = static_cast<uint8_t>(ripple_a);
+  f.ripple_b = static_cast<uint8_t>(ripple_b);
+  f.warm = static_cast<uint8_t>(warm);
+  f.cold = static_cast<uint8_t>(cold);
+  return this->submit_stream_(f);
+}
+
+void LibreveeLamp::stream_stop() { this->planner_.stop(); }
+
+void LibreveeLamp::lan_razer_direct_(const std::vector<uint8_t> &packet) {
+  // On a patched controller, LAN razer packets drive the ring through E0 instead of the stock
+  // stream mode: B0 colours become a frame, B1 exit ends the lease, B3 has nothing to ask.
+  switch (packet[3]) {
+    case core::RAZER_B0: {
+      core::StreamFrame f;
+      if (core::razer_to_stream(packet.data(), packet.size(), *this->profile_, f))
+        this->submit_stream_(f);
+      break;
+    }
+    case core::RAZER_B1:
+      if (packet[4] == 0)
+        this->planner_.stop();
+      break;
+    default:
+      break;
+  }
+}
+
+void LibreveeLamp::set_microphone(bool on) {
+  if (on && !this->probe_patched_) {
+    ESP_LOGW(TAG, "Microphone reports need probe_patched_controller: true");
+    if (this->mic_switch_ != nullptr)
+      this->mic_switch_->publish_state(false);
+    return;
+  }
+  this->mic_.set_wanted(on);
+  if (!on)
+    this->publish_microphone_(0, 0, false);
+  if (this->mic_switch_ != nullptr)
+    this->mic_switch_->publish_state(on);
+}
+
+void LibreveeLamp::on_shutdown() {
+  // Hand the lamp back to its own effect now instead of waiting for the lease to lapse.
+  this->planner_.stop();
+  std::vector<uint8_t> payload;
+  if (this->planner_.poll(this->gate_, millis() + core::StreamPlanner::MIN_INTERVAL_MS, payload)) {
+    size_t n = core::build_frame(core::TX_E_STREAM, payload.data(), payload.size(), this->tx_buf_, sizeof(this->tx_buf_));
+    if (n != 0) {
+      this->write_array(this->tx_buf_, n);
+      this->flush();
+    }
+  }
+}
+
+// --- zones (H60B0) -------------------------------------------------------------------------------------
+
+bool LibreveeLamp::set_zone(uint8_t zone, bool on) {
+  uint8_t frame[core::APP_FRAME_LEN];
+  if (!this->profile_->zones || !this->writes_ready_() || !this->zones_.valid ||
+      !core::build_zone_frame(zone, on, frame)) {
+    this->stats_.zone_rejected++;
+    ESP_LOGW(TAG, "Zone write refused: lamp state not known yet");
+    this->publish_zones_(true);
+    return false;
+  }
+  this->queue_(core::TX_APP_FRAMES, std::vector<uint8_t>(frame, frame + core::APP_FRAME_LEN));
+  // Compare with the lamp's two-of-three rule once the lamp reports back. The reported state, not
+  // this prediction, is what the switches show.
+  this->zone_expect_ = this->zones_;
+  core::zones_after_write(this->zone_expect_, zone, on);
+  this->zone_expect_valid_ = true;
+  this->zone_refresh_ms_ = millis() + 300;
+  this->zone_refresh_pending_ = true;
+  return true;
+}
+
+void LibreveeLamp::run_zone_refresh_(uint32_t now) {
+  if (!this->zone_refresh_pending_ || static_cast<int32_t>(now - this->zone_refresh_ms_) < 0)
+    return;
+  this->zone_refresh_pending_ = false;
+  this->mark_request_(now);
+  this->queue_(core::TX_STATE_REQUEST, {});
+}
+
+void LibreveeLamp::on_zones_(const uint8_t *p, size_t len) {
+  core::Zones z;
+  if (!core::decode_zones(p, len, z))
+    return;
+  this->zones_ = z;
+  if (this->zone_expect_valid_) {
+    this->zone_expect_valid_ = false;
+    const core::Zones &e = this->zone_expect_;
+    if (e.ripple != z.ripple || e.side != z.side || e.bottom != z.bottom) {
+      this->stats_.zone_mismatch++;
+      ESP_LOGW(TAG, "Zones after write differ from the two-of-three rule: expected r%d s%d b%d, lamp reports r%d s%d b%d",
+               e.ripple, e.side, e.bottom, z.ripple, z.side, z.bottom);
+    }
+  }
+  this->publish_zones_(false);
+}
+
+void LibreveeLamp::publish_zones_(bool force) {
+  if (!this->zones_.valid)
+    return;
+  const bool now_state[3] = {this->zones_.ripple, this->zones_.side, this->zones_.bottom};
+  for (int i = 0; i < 3; i++) {
+    if (this->zone_switch_[i] == nullptr)
+      continue;
+    if (force || this->zone_published_[i] != static_cast<int8_t>(now_state[i])) {
+      this->zone_published_[i] = static_cast<int8_t>(now_state[i]);
+      this->zone_switch_[i]->publish_state(now_state[i]);
+    }
   }
 }
 

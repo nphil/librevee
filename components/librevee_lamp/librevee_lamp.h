@@ -7,9 +7,12 @@
 
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/button/button.h"
+#include "esphome/components/sensor/sensor.h"
 #include "esphome/components/socket/socket.h"
+#include "esphome/components/switch/switch.h"
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/uart/uart.h"
+#include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 #include "esphome/core/defines.h"
 #ifdef USE_TIME
@@ -35,6 +38,9 @@ struct LampStats {
   uint32_t lan_rejected{0};
   uint32_t lan_not_ready{0};
   uint32_t wake_requests{0};
+  uint32_t api_rejected{0};
+  uint32_t zone_rejected{0};
+  uint32_t zone_mismatch{0};
   uint8_t last_unknown_cmd{0};
 };
 
@@ -50,11 +56,12 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_answer_requests(bool v) { this->answer_requests_ = v; }
   void set_link_timeout_ms(uint32_t v) { this->link_timeout_ms_ = v; }
   void set_state_poll_ms(uint32_t v) { this->state_poll_ms_ = v; }
-  void set_expected_sku(const std::string &v) { this->expected_sku_ = v; }
-  void set_wifi_versions(const std::string &hard, const std::string &soft) {
-    this->wifi_hard_ = hard;
-    this->wifi_soft_ = soft;
-  }
+  void set_profile(const core::Profile *p) { this->profile_ = p; }
+  void set_probe_patched_controller(bool v) { this->probe_patched_ = v; }
+  void set_razer_direct(bool v) { this->razer_direct_ = v; }
+  void set_stream_lease_ms(uint32_t v) { this->stream_lease_ms_ = v; }
+  void set_wifi_hard(const std::string &v) { this->wifi_hard_ = v; }
+  void set_wifi_soft(const std::string &v) { this->wifi_soft_ = v; }
   void set_log_payloads(bool v) { this->log_payloads_ = v; }
   void set_lan_api(bool v) { this->lan_api_ = v; }
   void set_razer_lease_ms(uint32_t v) { this->razer_lease_ms_ = v; }
@@ -72,8 +79,23 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_light_state_text_sensor(text_sensor::TextSensor *s) { this->light_ts_ = s; }
   void set_link_stats_text_sensor(text_sensor::TextSensor *s) { this->stats_ts_ = s; }
   void set_flash_backup_text_sensor(text_sensor::TextSensor *s) { this->flash_ts_ = s; }
+  void set_controller_patch_text_sensor(text_sensor::TextSensor *s) { this->patch_ts_ = s; }
+  void set_microphone_level_sensor(sensor::Sensor *s) { this->mic_level_ = s; }
+  void set_microphone_peak_sensor(sensor::Sensor *s) { this->mic_peak_ = s; }
+  void set_microphone_beat_binary_sensor(binary_sensor::BinarySensor *s) { this->mic_beat_ = s; }
+  void set_microphone_switch(switch_::Switch *s) { this->mic_switch_ = s; }
+  void set_zone_switch(uint8_t zone, switch_::Switch *s) { this->zone_switch_[zone - 1] = s; }
 
   void start_flash_backup();
+
+  /// Direct frame stream (patched controller only): 24 ring bytes (8 x RGB), two ripple channels,
+  /// warm and cold white. Refused, with a counter, unless the controller answered E3 as patched.
+  bool stream_frame(const std::vector<int32_t> &ring, int32_t ripple_a, int32_t ripple_b, int32_t warm, int32_t cold);
+  void stream_stop();
+  /// H60B0 zone write (1 ripple, 2 side, 3 bottom); the lamp applies its two-of-three rule.
+  bool set_zone(uint8_t zone, bool on);
+  void set_microphone(bool on);
+  void on_shutdown() override;
 
  protected:
   // UART side
@@ -113,6 +135,17 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void publish_light_();
   void publish_stats_(uint32_t now);
   void log_payload_(const char *dir, uint8_t cmd, const uint8_t *p, size_t len);
+  void on_link_change_(bool ok, uint32_t now);
+  void on_zones_(const uint8_t *p, size_t len);
+  void publish_zones_(bool force);
+  void run_zone_refresh_(uint32_t now);
+  void run_patch_(uint32_t now);
+  bool on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len);
+  void publish_patch_(uint32_t now);
+  void publish_microphone_(uint8_t level, uint8_t peak, bool beat);
+  bool stream_ready_() const;
+  bool submit_stream_(const core::StreamFrame &f);
+  void lan_razer_direct_(const std::vector<uint8_t> &packet);
 
   // Configuration
   bool boot_handshake_{true};
@@ -120,11 +153,14 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   uint32_t link_timeout_ms_{30000};
   uint32_t state_poll_ms_{0};
   uint32_t razer_lease_ms_{10000};
-  std::string expected_sku_{"H6072"};
-  std::string wifi_hard_{"1.02.00"};
+  const core::Profile *profile_{&core::PROFILE_H6072};
+  std::string wifi_hard_;  // empty until setup(): the profile's own version
   std::string wifi_soft_{"9.00.01"};
   bool log_payloads_{false};
   bool lan_api_{false};
+  bool probe_patched_{false};
+  bool razer_direct_{true};
+  uint32_t stream_lease_ms_{core::StreamPlanner::DEFAULT_LEASE_MS};
 #ifdef USE_TIME
   time::RealTimeClock *time_{nullptr};
 #endif
@@ -135,6 +171,11 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   text_sensor::TextSensor *light_ts_{nullptr};
   text_sensor::TextSensor *stats_ts_{nullptr};
   text_sensor::TextSensor *flash_ts_{nullptr};
+  text_sensor::TextSensor *patch_ts_{nullptr};
+  sensor::Sensor *mic_level_{nullptr};
+  sensor::Sensor *mic_peak_{nullptr};
+  binary_sensor::BinarySensor *mic_beat_{nullptr};
+  switch_::Switch *mic_switch_{nullptr};
 
   // Controller link
   core::FrameParser parser_;
@@ -151,13 +192,26 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   bool request_pending_{false};
   uint32_t request_ms_{0};
 
-  // Handshake pacing
+  // Boot order and pacing (profile specific)
   uint32_t boot_ms_{0};
-  bool versions_sent_{false};
-  uint32_t id_attempts_{0};
-  uint32_t last_id_request_ms_{0};
-  uint32_t state_attempts_{0};
-  uint32_t last_state_request_ms_{0};
+  core::Handshake handshake_;
+
+  // H60B0 zones: last reported state, the prediction of the two-of-three rule for the last write
+  core::Zones zones_;
+  core::Zones zone_expect_;
+  bool zone_expect_valid_{false};
+  bool zone_refresh_pending_{false};
+  uint32_t zone_refresh_ms_{0};
+  int8_t zone_published_[3]{-1, -1, -1};
+  switch_::Switch *zone_switch_[3]{nullptr, nullptr, nullptr};
+
+  // Patched controller (E commands): nothing is sent until gate_ has seen an E3 answer
+  core::PatchGate gate_;
+  core::StreamPlanner planner_;
+  core::MicControl mic_;
+  uint32_t last_patch_ms_{0};
+  uint32_t last_stream_warn_ms_{0};
+  std::string last_patch_;
 
   // TX
   std::deque<core::Outgoing> tx_;
@@ -190,6 +244,41 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
 class FlashBackupButton : public button::Button, public Parented<LibreveeLamp> {
  protected:
   void press_action() override { this->parent_->start_flash_backup(); }
+};
+
+/// One of the three H60B0 lighting zones. The state shown is what the lamp reports, never a guess.
+class ZoneSwitch : public switch_::Switch, public Parented<LibreveeLamp> {
+ public:
+  void set_zone(uint8_t zone) { this->zone_ = zone; }
+
+ protected:
+  void write_state(bool state) override { this->parent_->set_zone(this->zone_, state); }
+  uint8_t zone_{0};
+};
+
+/// Microphone level reports from a patched controller. Off at every boot; never restored.
+class MicrophoneSwitch : public switch_::Switch, public Parented<LibreveeLamp> {
+ protected:
+  void write_state(bool state) override { this->parent_->set_microphone(state); }
+};
+
+template<typename... Ts> class StreamAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(std::vector<int32_t>, ring)
+  TEMPLATABLE_VALUE(int32_t, ripple_a)
+  TEMPLATABLE_VALUE(int32_t, ripple_b)
+  TEMPLATABLE_VALUE(int32_t, warm)
+  TEMPLATABLE_VALUE(int32_t, cold)
+
+  void play(const Ts &...x) override {
+    this->parent_->stream_frame(this->ring_.value(x...), this->ripple_a_.value(x...), this->ripple_b_.value(x...),
+                                this->warm_.value(x...), this->cold_.value(x...));
+  }
+};
+
+template<typename... Ts> class StreamStopAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  void play(const Ts &...x) override { this->parent_->stream_stop(); }
 };
 
 }  // namespace librevee_lamp
