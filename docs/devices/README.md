@@ -7,6 +7,7 @@ Static analysis of the stock firmware and the Govee app for two lamps, done 2026
 | [`h6072-wifi.md`](h6072-wifi.md) | H6072 Lyra, Wi-Fi chip (RTL8720CF): UART link to the light controller, pins, LAN API, cloud, Bluetooth, update path, what an ESPHome component needs |
 | [`h60b0-wifi.md`](h60b0-wifi.md) | H60B0 Uplighter, Wi-Fi chip (RTL8720CM, Matter 1.3): the same, plus the Matter data and the flash map |
 | [`h60b0-light-controller.md`](h60b0-light-controller.md) | H60B0 light controller (Freqchip FR801xH BLE SoC): LED outputs, ripple motor, buttons, command frames, effects, Bluetooth, its own update |
+| [`govee-ha-integration.md`](govee-ha-integration.md) | The `lasswellt/govee-homeassistant` integration (v2026.12.1) that currently runs the lamps: what it sends, where scenes, DIY and snapshots come from, quirks to copy or avoid |
 | [`govee-app.md`](govee-app.md) | Govee Home 7.8.10: Bluetooth encryption and update sequence (decoded from a capture), state read-back, scene data sources, firmware endpoints, feature inventory |
 
 How the firmware images were obtained: [`../protocol.md`](../protocol.md#6-getting-a-devices-stock-wi-fi-firmware-read-only). The images and the raw capture are local only (`firmware/`, `captures/`), never committed.
