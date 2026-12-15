@@ -17,7 +17,7 @@ Workspace checkout: `/data/home/librevee`
 | `tools/patch_h7131.py` | Reproducible binary patcher turning stock H7131 `1.00.29` into local-control `1.00.30` and re-signing all 4 AmebaZ2 HMAC-SHA256 digests + trailing `sum32` |
 | `tools/prepare_esphome_ota.py` | AmebaZ2 OTA image inspector & wireless packager for compiled ESPHome/LibreTiny `.ota.bin` images (serial bump, HMAC-SHA256 signing, trailing `sum32`, slot size check) |
 | `tools/ota_and_mqtt_server.py` | Standalone temporary HTTP/HTTPS OTA + MQTT 3.1.1 server used during initial wireless flashing |
-| `firmware/` | Reference H7131 OTA images (`H7131_SW1.00.29_OTA.bin` stock rollback image and `H7131_SW1.00.30_LOCAL.bin` patched local image) |
+| `firmware/` | Stock Wi-Fi images of other Govee devices fetched for study (H6072, H60B0; not committed, see `docs/protocol.md` section 6) and reference H7131 OTA images (`H7131_SW1.00.29_OTA.bin` stock rollback image and `H7131_SW1.00.30_LOCAL.bin` patched local image) |
 | `tests/` | Unit tests for `custom_components/librevee` (`test_protocol.py`, `test_hub.py`, and `test_room_sensor.py`, which runs against a real Home Assistant core) and the firmware safety simulation (`test_firmware_sim.py` builds the real `components/librevee_h7131` source against `tests/firmware/esphome_stub.h` and runs `tests/firmware/sim_h7131.cpp` against a simulated MCU) |
 | `assets/` | Source SVG branding (`icon.svg`, `logo.svg`, `logo-dark.svg`); raster PNGs live under `custom_components/librevee/brand/` |
 | `docs/` | Deep technical docs: [`architecture.md`](docs/architecture.md), [`protocol.md`](docs/protocol.md), [`esphome.md`](docs/esphome.md) |

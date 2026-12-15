@@ -225,3 +225,25 @@ Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame
 - `16` (empty) every 5 s, as `librevee_h7131` does.
 - No call site sends `15` (target temperature), although the command table lists it. `librevee_h7131` sends it when the target changes; the MCU does not answer it and nothing in the status changes. It is a candidate for removal.
 - No retransmits and no acknowledgements in either direction; frames are at least about 95 ms apart.
+
+---
+
+## 6. Getting a Device's Stock Wi-Fi Firmware (read-only)
+
+Govee Wi-Fi modules ask one plain-HTTP endpoint whether an update exists. It needs no login or signature, and it does not check that the `device` id is real, so a made-up id leaves the real device's cloud record alone:
+
+```
+POST http://app.govee.com/device/rest/devices/v1/wifiCheckVersion
+{"sku":"H6072","wifiVersionHard":"1.02.00","wifiVersionSoft":"2.06.00","device":"<any id>","timezoneID":"America/New_York","yearDST":"2026","supportDST":1}
+```
+
+The reply's `checkVersion` holds `needUpdate`, `versionSoft`, `downloadUrl` (public S3, plain HTTP), `size` and `md5` (characters 8–24 of the file's MD5). Only the latest version is offered, and only to a lower `wifiVersionSoft` that the service recognises (`1.00.00` got no offer for the H6072; `2.06.00` did). The `sku` and versions of a device on the LAN come from the Govee LAN `scan` reply (UDP 4001 → 4002). Check the download with `python3 tools/prepare_esphome_ota.py <file>`.
+
+Images fetched this way on 2026-12-14 (kept in `firmware/`, not committed):
+
+| Device | File name on Govee's server | Findings |
+| --- | --- | --- |
+| H6072 Lyra floor lamp | `H6072_RTL8720CF_WIFI_BLE_HW1.02.00_SW2.06.02_OTA.bin` (770,500 bytes) | **RTL8720CF**, the heater's chip. Same AmebaZ2 OTA layout: 3 sub-images, all hashes valid with the public default HMAC key, 4-byte trailing `sum32`, fits the `0xE0000` slot. Talks to a separate light-controller MCU over UART; cloud link is AWS IoT MQTT (the heater uses Tencent qcloud). |
+| H60B0 Uplighter floor lamp | `H60B0_RTL8720CM_WIFI_BLE_HW1.04.01_SW1.06.24_matter1.3_OTA.bin` (1,543,940 bytes) | **RTL8720CM** (AmebaZ2 family, larger flash), Matter 1.3 build. Same sub-image layout, hashes valid with the default key, but a 36-byte tail and an image larger than the H7131 slot: its flash map is not known yet. Also UART to a separate light controller (Freqchip BLE SoC, firmware `GoveeHomeHard_H60B0_3.05.01_1.00.15`, updated by the app over encrypted Bluetooth). |
+
+Neither lamp has been flashed or patched; nothing above is tested on hardware.
