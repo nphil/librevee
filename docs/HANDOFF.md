@@ -43,7 +43,7 @@ Each lamp has two independent computers. The **Wi-Fi module** talks to HA and re
 
 | Target | Stock Wi-Fi | ESPHome package | Configured size limit | Wireless delivery hypothesis |
 |---|---|---:|---:|---|
-| [H6072](devices/esphome-lamps.md#h6072-build) | 2.06.02 | 596,996 bytes (with Boot Guard) | 917,504 bytes | **No local wireless OTA path on `2.06.02` (proved 2026-12-15):** defaults to AWS IoT MQTT TLS; plain HTTP only runs if AWS IoT replies `channelType: 0` (`channelRollback`), and factory mode forces HTTPS (`iot_env = 3`). Needs wired serial flash. |
+| [H6072](devices/esphome-lamps.md#h6072-build) | 2.06.02 (stock re-install `2.06.99` live-verified) | 596,996 bytes (with Boot Guard) | 917,504 bytes | **Live-verified on real H6072 hardware (2026-12-15, stock `2.06.02 → 2.06.99`):** `tools/h6072_ble_provision.py` (`0xA1 0x11` -> UART `0xC4` custom `baseUrl`) + `tools/h6072_local_ota_bridge.py` (Amazon Root CA 1 HTTPS `:443` registration, TLS MQTT `:8883` `channelType: 0` rollback, HTTP `:80` Range OTA). ESPHome itself is still **not** installed. |
 | [H60B0](devices/esphome-lamps.md#h60b0-matter-ota-route) | 1.06.24 | 596,612 bytes (local profile) | 1,753,088 bytes | Stock code contains a Matter update client. No live proof of custom-image acceptance, successful boot or rollback. |
 
 The local builds used ESPHome 2026.11.3 and LibreTiny 1.14.0. Both passed packaging size and integrity checks. Slot limits are **build assumptions**, not measured partitions. The shared component handles model-specific startup and serial reports; the LAN command server is off by default. Default startup can still send queries. Listening only on the serial link does not imply zero flash writes.
