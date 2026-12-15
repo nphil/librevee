@@ -182,7 +182,11 @@ class PaletteManager:
             "rotate": msg.get("rotate", 0),
             "boost_saturation": msg.get("boost_saturation", False),
         }
-        rendered = render_palette(lamp, stops, gradient=gradient, **options)
+        motion = None if msg.get("motion", "static") == "static" else {
+            "type": msg["motion"], **{k: msg[k] for k in ("speed", "depth", "dir") if k in msg}
+        }
+        rendered = render_palette(lamp, stops, gradient=gradient, motion=motion, **options)
+        rendered.name = "Palette"
         token = await ai.async_undoable(lamp, lambda: async_apply(lamp, rendered))
         return {
             "entity_id": msg["entity_id"],

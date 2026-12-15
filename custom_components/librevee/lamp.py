@@ -35,7 +35,7 @@ from .lan import (
     msg_color,
     msg_turn,
 )
-from .looks import KIND_SNAPSHOT, KINDS, LooksStore
+from .looks import KIND_NATIVE, KIND_SNAPSHOT, KINDS, LooksStore
 from .models import MODELS, ZONE_IDS, ZONE_ON_TURNS_OFF, ZONES, LampModel
 from .scenes import SceneCatalogue
 from .preview import LampPreview
@@ -117,7 +117,8 @@ class LampState:
     brightness: int = 100
     rgb: Rgb = (255, 255, 255)
     kelvin: int | None = None
-    active: dict[str, str] | None = None  # {"kind": scene|diy|snapshot, "name": ...}
+    # {"kind": scene|diy|snapshot|native, "name": ...}; a native effect also keeps its "frames"
+    active: dict[str, Any] | None = None
     zones: dict[str, ZoneState] = field(default_factory=dict)
     ripple_speed: int = 50
     music_on: bool = False
@@ -444,8 +445,15 @@ class LibreveeLamp:
         self._lan.send_frames(frames, key="look")
         self._interpret_frames(frames)
         self.state.active = {"kind": kind, "name": name}
+        if kind == KIND_NATIVE:
+            self.state.active["frames"] = [f.hex() for f in frames]
         self._leave_music()
         self.commit()
+
+    async def async_play_native(self, name: str, frames: list[bytes]) -> None:
+        """Play an effect we encoded ourselves (AI, palette); it is remembered as the look."""
+        self._user_action()
+        self._play(KIND_NATIVE, name, frames)
 
     def check_scene(self, name: str) -> list[bytes]:
         """The frames of a scene, or `ServiceValidationError`: call before changing anything."""
@@ -525,6 +533,8 @@ class LibreveeLamp:
         s = self.state
         if s.active is not None:
             kind, name = s.active["kind"], s.active["name"]
+            if kind == "native":
+                return [bytes.fromhex(h) for h in s.active["frames"]]
             if kind == "scene":
                 scene = self.catalogue.get(name)
                 if scene is not None:

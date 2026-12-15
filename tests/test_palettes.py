@@ -350,7 +350,7 @@ class ApplyTest(PlatformTestCase):
         for bad in (
             {"entity_id": "light.test_lamp"},  # no palette
             {"entity_id": "light.test_lamp", "colors": ["#fff"], "stops": [{"pos": 0, "hex": "#fff"}, {"pos": 1, "hex": "#000"}]},
-            {"entity_id": "light.test_lamp", "colors": ["#fff"], "motion": "flow"},  # later
+            {"entity_id": "light.test_lamp", "colors": ["#fff"], "motion": "ripple"},  # not a body motion
             {"entity_id": "light.test_lamp", "stops": [{"pos": 3, "hex": "#fff"}, {"pos": 1, "hex": "#000"}]},
         ):
             with self.assertRaises(vol.Invalid):

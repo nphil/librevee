@@ -58,12 +58,13 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 - **Card resource.** `librevee-light-card.js` (served from `/librevee/`, like the heater card) is registered as a Lovelace module resource with `?v=<integration version>` the first time a lamp entry loads (storage mode only; otherwise add it by hand). Entries are updated in place on a version change.
 - **Manual edits clear the active look.** Any change made by hand (brightness, colour, zone, segments, ripple speed, raw frames) clears `active_look`, so `librevee.save_look` with `from_current` saves what is on now, not the scene it started from.
 - **Preview.** `librevee/preview/start|keep|stop` plays a scene, look, palette or AI look for 1 to 120 seconds (default 20) and puts the lamp back as it was (including off); any manual change keeps the user's change instead. The light's `preview` attribute is `{name, until}` while one runs. `librevee/effects/frames` returns a loop of colours the card draws for an item (`approximate: true` when it moves); see [`ai-effects.md`](ai-effects.md).
+- **Native effects.** An AI look or palette with a motion (`flow`, `breathe`, `twinkle`, `chase`, `step`) is encoded as the lamp's own effect (`effects/encoder.py`) and played with the custom selector `0x0192`; the lamp animates it by itself. The light's `active_look` is then `{kind: "native", name}` and the lamp state keeps the frames, so a preview or undo restores it. See [`ai-effects.md`](ai-effects.md).
 - **Zone lights.** `light.turn_on` on an off zone light switches that zone on (and the lamp drops the other zone per the two-of-three rule), with or without a colour.
 - **AI looks and palettes.** `librevee/ai/*` and `librevee/palettes/*` WebSocket commands serve the card; see [`ai-effects.md`](ai-effects.md) and [`palette-sources.md`](palette-sources.md). Optional model setup: **Add integration -> Librevee -> AI looks** (a Home Assistant AI Task entity or conversation agent with "Control Home Assistant" off; an OpenAI-compatible server is advanced; a Home Assistant AI Task entity); without it looks come from built-in rules.
 
 ## Scenes
 
-The scene list comes from Govee's public light-effect library (the one the app uses), fetched once per SKU and cached in `.storage/librevee.scenes_<sku>`. Scenes then work **offline from the cache**. When the cache is empty Librevee tries one download in the background; `button.<lamp>_refresh_scenes` re-fetches (on failure the cache is kept). A scene is played by an `a3` data stream followed by `33 05 04 <code>`, sent as one `ptReal` message when it fits. An unknown scene name (or one that cannot be built) is rejected with `ServiceValidationError` **before** anything is sent or the lamp is switched on.
+The scene list comes from Govee's public light-effect library (the one the app uses), fetched once per SKU and cached in `.storage/librevee.scenes_<sku>`. Scenes then work **offline from the cache**. When the cache is empty Librevee tries one download in the background; `button.<lamp>_refresh_scenes` re-fetches (on failure the cache is kept). A scene is played by an `a3` data stream followed by `33 05 04 <code>`, sent as one `ptReal` message when it fits. The H6072 stream is opcode `02` with the catalogue parameter; the H60B0 stream is opcode `5a` with the re-packed parameter (effect block, ripple block), as the lamp's firmware expects. An unknown scene name (or one that cannot be built) is rejected with `ServiceValidationError` **before** anything is sent or the lamp is switched on.
 
 ## Looks (saved states and DIY effects)
 
@@ -88,10 +89,11 @@ Each service runs **once per lamp**, however many of its lights are targeted (fo
 
 ## Verified and unverified
 
-Verified on real lamps (2026-12-14, LAN `ptReal`): scene stream on both lamps, including the longest H60B0 scene ("Carnival", 18 frames) sent as two messages 200 ms apart; replaying the app's 12-frame H60B0 snapshot as one message; H6072 segment colour and mask bit order (bit 7 = top); zone power frames; ripple speed and side-segment frames are copied from the app's own traffic.
+Verified on real lamps (2026-12-14, LAN `ptReal`): scene stream on both lamps (the H60B0 as opcode `5a` with a new effect and selector `0x0192`), including the longest H60B0 scene ("Carnival", 18 frames) sent as two messages 200 ms apart; replaying the app's 12-frame H60B0 snapshot as one message; H6072 segment colour and mask bit order (bit 7 = top); zone power frames; ripple speed and side-segment frames are copied from the app's own traffic.
 
 **Not verified on hardware (check before relying on them):**
 
+- **Native motions.** The effect bytes `effects/encoder.py` builds for `flow`, `breathe`, `twinkle`, `chase` and `step` follow the firmware reading; how they look on the lamps (speed, depth, chase direction) is not yet checked.
 - **Music mode.** The frame `33 05 13 <mode> <sensitivity>` is a guess and is built in one function (`frames.music`). The mode codes are the Developer API's option positions, not proven protocol values.
 - **Which zone the H60B0 drops** when a third is switched on (the model follows `models.ZONE_ON_TURNS_OFF`).
 - **H6072 segment count** (8 vs 10), the H6072 segment brightness frame (`33 05 15 02`), and the whole-lamp colour frame `33 05 15 01` used with all-segments mask for colour temperature.

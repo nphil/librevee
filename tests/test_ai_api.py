@@ -274,7 +274,7 @@ class ManagerTest(AiCase):
         res = await self.generate(lamp, mode="prompt", prompt="x")
         self.assertEqual(res["source"], "ai")
         self.assertEqual(res["spec"]["brightness_pct"], 100)
-        self.assertEqual(res["spec"]["parts"]["body"]["motion"], {"type": "none"})
+        self.assertEqual(res["spec"]["parts"]["body"]["motion"]["type"], "flow")
 
     async def test_timeout_http_error_and_always(self) -> None:
         self.configure(timeout=1)

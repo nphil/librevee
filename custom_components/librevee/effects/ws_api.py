@@ -15,7 +15,7 @@ from ..ai.ws_api import _fail, _lamp
 from ..palettes.ws_api import _HEX, _STOP
 from ..preview import DEFAULT_SECONDS, MAX_SECONDS
 from .items import loop_for, prepare_apply, result
-from .motion import MOTIONS
+from .encoder import NATIVE_MOTIONS
 
 ITEM_TYPES = ("scene", "look", "palette", "spec", "active")
 
@@ -26,7 +26,7 @@ ITEM = vol.Schema(
         vol.Optional("kind"): vol.In(("snapshot", "diy")),
         vol.Exclusive("colors", "palette"): vol.All([_HEX], vol.Length(min=1, max=32)),
         vol.Exclusive("stops", "palette"): vol.All([_STOP], vol.Length(min=2, max=32)),
-        vol.Optional("motion", default="static"): vol.In(("static", "none", *MOTIONS)),
+        vol.Optional("motion", default="static"): vol.In(("static", "none", *NATIVE_MOTIONS)),
         vol.Optional("speed"): vol.All(int, vol.Range(min=0, max=100)),
         vol.Optional("depth"): vol.All(int, vol.Range(min=0, max=100)),
         vol.Optional("dir"): vol.In(("cw", "ccw", "up", "down")),

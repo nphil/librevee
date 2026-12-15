@@ -279,7 +279,7 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
         s = self.lamp.state
         attrs: dict[str, Any] = {
             "state_source": "last_set" if self.lamp.model.zones else "devStatus",
-            "active_look": s.active,
+            "active_look": s.active and {"kind": s.active["kind"], "name": s.active["name"]},
             "looks": self.lamp.looks_by_kind(),
             "music_on": s.music_on,
             "preview": self.lamp.preview.info,

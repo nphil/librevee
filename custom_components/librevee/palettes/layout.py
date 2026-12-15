@@ -11,7 +11,7 @@ from typing import Any
 
 from .. import frames as fr
 from ..ai import palette as pal
-from ..ai.render import Render, _groups
+from ..ai.render import Render, _groups, native_frames
 from ..lamp import LibreveeLamp
 from ..models import ZONE_IDS
 
@@ -105,8 +105,14 @@ def segment_colors(
     return [floor(c) for c in colours]
 
 
-def render_palette(lamp: LibreveeLamp, stops: list[Stop], *, gradient: bool, **options: Any) -> Render:
-    """Frames and preview that paint `stops` on `lamp`. Brightness is left as it is."""
+def render_palette(
+    lamp: LibreveeLamp, stops: list[Stop], *, gradient: bool, motion: dict[str, Any] | None = None, **options: Any
+) -> Render:
+    """Frames and preview that paint `stops` on `lamp`. Brightness is left as it is.
+
+    With a `motion` (flow, breathe, twinkle, chase, step) the lamp plays its own effect over
+    the same colours (`engine` "native"); without one, or when it cannot, the look is still.
+    """
     report: dict[str, list[str]] = {"clamped": [], "dropped": [], "approximated": []}
     ring = bool(lamp.model.zones)
     n = lamp.segment_count
@@ -116,10 +122,16 @@ def render_palette(lamp: LibreveeLamp, stops: list[Stop], *, gradient: bool, **o
         "body": {"on": True, "colors": [list(c) for c in colours], "motion": {"type": "none"}}
     }
     frames: list[bytes] = []
+    smooth = options.get("layout") == "smooth" or (options.get("layout") is None and (gradient or len(stops) >= 5))
+    stop_rgb = [c for _, c in stops]
     if not ring:
+        native = native_frames(lamp, motion, [tuple(c) for c in colours], stop_rgb, None, report, smooth=smooth)
+        if native is not None:
+            preview["body"]["motion"] = dict(motion or {})
+            return Render(native, preview, report, None, "native")
         for (rgb, kelvin), idx in _groups(slots):
             frames.append(lamp.h6072_color_frame(rgb, kelvin, lamp.segment_mask(idx)))
-        return Render(frames, preview, report, None, "palette")
+        return Render(frames, preview, report, None, "static")
 
     # Ring + ripple (the most colourful swatch), or ring + bottom white when it is all grey.
     swatches = [c for _, c in stops]
@@ -133,15 +145,22 @@ def render_palette(lamp: LibreveeLamp, stops: list[Stop], *, gradient: bool, **o
         if use_ripple
         else "ripple left off (no colourful swatch; the bottom white is used)"
     )
+    ripple_rgb = floor(vivid)
+    native = native_frames(
+        lamp, motion, [tuple(c) for c in colours], stop_rgb, ripple_rgb if use_ripple else None, report, smooth=smooth
+    )
+    if native is not None:
+        frames.extend(native)
+        preview["body"]["motion"] = dict(motion or {})
     for zone in ("ripple", "side", "bottom"):
         if zone not in lit:
             frames.append(fr.zone_power(ZONE_IDS[zone], False))
     for zone in ("ripple", "side", "bottom"):
         if zone in lit:
             frames.append(fr.zone_power(ZONE_IDS[zone], True))
-    for (rgb, k), idx in _groups(slots):
-        frames.append(fr.side_color(rgb, k, lamp.segment_mask(idx)))
-    ripple_rgb = floor(vivid)
+    if native is None:
+        for (rgb, k), idx in _groups(slots):
+            frames.append(fr.side_color(rgb, k, lamp.segment_mask(idx)))
     if use_ripple:
         frames.append(fr.ripple_color(ripple_rgb, None))
         frames.append(fr.ripple_speed(RIPPLE_SPEED))
@@ -153,4 +172,4 @@ def render_palette(lamp: LibreveeLamp, stops: list[Stop], *, gradient: bool, **o
         "motion": {"type": "ripple", "speed": RIPPLE_SPEED},
     }
     preview["base"] = {"on": not use_ripple, "kelvin": kelvin}
-    return Render(frames, preview, report, None, "palette")
+    return Render(frames, preview, report, None, "native" if native is not None else "static")

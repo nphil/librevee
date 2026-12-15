@@ -7,11 +7,12 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .frames import parse_frame
+from .frames import parse_frame, upgrade_stream
 
 STORE_VERSION = 1
 KIND_DIY = "diy"
 KIND_SNAPSHOT = "snapshot"
+KIND_NATIVE = "native"  # not saved: the effect the AI or a palette last played (state only)
 KINDS = (KIND_DIY, KIND_SNAPSHOT)
 
 
@@ -31,7 +32,10 @@ class LooksStore:
 
     def frames(self, device_id: str, kind: str, name: str) -> list[bytes] | None:
         hexes = self._looks.get(device_id, {}).get(kind, {}).get(name)
-        return None if hexes is None else [bytes.fromhex(h) for h in hexes]
+        if hexes is None:
+            return None
+        # An H60B0 look saved with the old `02` upload is replayed as the `5a` upload.
+        return upgrade_stream([bytes.fromhex(h) for h in hexes])
 
     async def async_save(
         self, device_id: str, kind: str, name: str, frames: list[bytes]

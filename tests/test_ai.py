@@ -85,14 +85,17 @@ class SpecTest(unittest.TestCase):
         spec, _ = valid(raw, "H60B0")
         self.assertEqual([k for k, p in spec["parts"].items() if p["on"]], ["projector", "base"])
 
-    def test_lamp_without_parts_drops_them_and_motion_is_shown_still(self) -> None:
+    def test_lamp_without_parts_drops_them_and_unknown_motion_is_shown_still(self) -> None:
         raw = self.spec()
         raw["parts"]["body"]["motion"] = {"type": "flow", "speed": 50}
         spec, report = valid(raw, "H6072")
         self.assertEqual(list(spec["parts"]), ["body"])
-        self.assertEqual(spec["parts"]["body"]["motion"], {"type": "none"})
-        self.assertTrue(any("flow" in a for a in report["approximated"]))
+        self.assertEqual(spec["parts"]["body"]["motion"], {"type": "flow", "speed": 50, "depth": 50})
         self.assertTrue(any("projector" in d for d in report["dropped"]))
+        raw["parts"]["body"]["motion"] = {"type": "ripple"}  # the body has no ripple
+        spec, report = valid(raw, "H6072")
+        self.assertEqual(spec["parts"]["body"]["motion"], {"type": "none"})
+        self.assertTrue(any("ripple" in a for a in report["approximated"]))
 
     def test_colour_names_hex_and_garbage(self) -> None:
         raw = self.spec(palette=["Red", "#0F0", "not a colour", {"hex": "#00f"}, 7])
@@ -114,7 +117,7 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(spec["layout"] if "layout" in spec else spec["parts"]["body"]["look"]["type"], "gradient")
         self.assertEqual(spec["energy"], "medium")
         self.assertEqual(spec["brightness_pct"], 100)
-        self.assertEqual(spec["parts"]["body"]["motion"]["type"], "none")  # no animation encoder yet
+        self.assertEqual(spec["parts"]["body"]["motion"]["type"], "flow")
         with self.assertRaises(ValueError):
             spec_from_model({"palette": []}, "H60B0")
         with self.assertRaises(ValueError):

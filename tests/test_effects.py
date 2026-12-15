@@ -9,7 +9,6 @@ import unittest
 import voluptuous as vol
 
 from custom_components.librevee.effects import codec as c, items, sim
-from custom_components.librevee.effects import motion
 from custom_components.librevee.effects import ws_api as fx_ws
 from custom_components.librevee.scenes import Scene
 
@@ -93,23 +92,6 @@ class SimTest(unittest.TestCase):
         self.assertEqual(sim.render_effects([bottom, top], None, 4).frames[0][0], (0, 255, 0))
 
 
-class MotionTest(unittest.TestCase):
-    BASE = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
-
-    def test_each_motion_loops_seamlessly_and_stays_in_range(self) -> None:
-        for kind in motion.MOTIONS:
-            frames = motion.frames_for(self.BASE, kind, speed=50, depth=60)
-            self.assertLessEqual(len(frames), 200, kind)
-            self.assertTrue(all(len(f) == 4 and all(0 <= v <= 255 for c_ in f for v in c_) for f in frames), kind)
-            self.assertGreater(len({tuple(f) for f in frames}), 1, kind)  # it does move
-
-    def test_speed_sets_the_period_and_direction_flips_flow(self) -> None:
-        self.assertGreater(len(motion.frames_for(self.BASE, "flow", speed=0)), len(motion.frames_for(self.BASE, "flow", speed=100)))
-        fwd = motion.frames_for(self.BASE, "flow", speed=50)
-        rev = motion.frames_for(self.BASE, "flow", speed=50, reverse=True)
-        self.assertEqual(fwd[1], rev[-1])
-
-
 class FramesApiTest(AiCase):
     async def lamp_with_scenes(self, sku: str):
         lamp, _ = await self.lamp(sku)
@@ -171,7 +153,7 @@ class FramesApiTest(AiCase):
         self.assertEqual((len(still["frames"]), still["approximate"]), (1, False))
         moving = result(await self.frames({"type": "palette", "colors": ["#ff0000", "#0000ff"], "motion": "flow", "speed": 100}))
         self.assertTrue(moving["approximate"])
-        self.assertGreater(len(moving["frames"]), 1)
+        self.assertGreater(len(moving["frames"]), 1)  # drawn from the effect the lamp would play
         self.assertLessEqual(moving["loop_ms"], 10_000)
         self.assertEqual(error_code(await self.frames({"type": "palette"})), "invalid_format")
 
@@ -184,7 +166,7 @@ class FramesApiTest(AiCase):
         loop = result(await self.frames({"type": "spec", "spec": spec}))
         self.assertEqual(len(loop["frames"]), 1)
         moving = result(await self.frames({"type": "spec", "spec": {**spec, "parts": {"body": {"motion": {"type": "wave", "speed": 90, "depth": "deep"}}}}}))
-        self.assertTrue(moving["approximate"])  # the lamp plays it still for now, the card draws the intended motion
+        self.assertTrue(moving["approximate"])
         self.assertGreater(len(moving["frames"]), 1)
         self.assertEqual(error_code(await self.frames({"type": "spec", "spec": {"nonsense": 1}})), "invalid_format")
 

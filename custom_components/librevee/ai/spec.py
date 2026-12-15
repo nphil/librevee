@@ -17,7 +17,10 @@ LAYOUTS = ("gradient", "bands", "spots", "solid")
 ENERGIES = ("calm", "medium", "lively")
 LOOK_TYPES = ("solid", "gradient", "bands", "spots", "white")
 SPREADS = ("along", "mirror", "alternate", "random")
-MOTIONS = ("none", "flow", "breathe", "twinkle", "wave", "pulse", "ripple")
+MOTIONS = ("none", "flow", "breathe", "twinkle", "wave", "pulse", "chase", "step", "ripple")
+# What a model may ask for: `wave` and `pulse` exist only as close relatives of these.
+MODEL_MOTIONS = ("none", "flow", "breathe", "twinkle", "chase", "step")
+BODY_MOTIONS = ("none", "flow", "breathe", "twinkle", "wave", "pulse", "chase", "step")
 DIRECTIONS = ("cw", "ccw", "up", "down")
 PART_ORDER = ("body", "projector", "base")
 ROLES = ("dominant", "secondary", "accent", "highlight")
@@ -27,10 +30,6 @@ NIGHT_MAX_KELVIN = 4000
 # Lit parts of an H60B0 may be any two of three. Preferred pairs, best first.
 PAIR_PREFERENCE = (("body", "projector"), ("body", "base"), ("projector", "base"))
 RIPPLE_SPEED = {"calm": 12, "medium": 30, "lively": 55}
-
-# Animation is not offered until a native encoder exists: the model is only given "none". The
-# H60B0 ripple is the exception, it is a verified lamp feature (speed 0-100).
-ANIMATION_ENCODER = False
 
 
 @dataclass(frozen=True)
@@ -42,9 +41,9 @@ class PartCaps:
 
 
 CAPABILITIES: dict[str, dict[str, PartCaps]] = {
-    "H6072": {"body": PartCaps(("none",), 2000, 9000, True)},
+    "H6072": {"body": PartCaps(BODY_MOTIONS, 2000, 9000, True)},
     "H60B0": {
-        "body": PartCaps(("none",), 2700, 6500, True),
+        "body": PartCaps(BODY_MOTIONS, 2700, 6500, True),
         "projector": PartCaps(("none", "ripple"), 2700, 6500, True),
         "base": PartCaps(("none",), 2700, 6500, False),
     },
@@ -307,7 +306,7 @@ def llm_schema() -> dict[str, Any]:
             },
             "layout": {"type": "string", "enum": list(LAYOUTS)},
             "energy": {"type": "string", "enum": list(ENERGIES)},
-            "motion": {"type": "string", "enum": ["none"]},
+            "motion": {"type": "string", "enum": list(MODEL_MOTIONS)},
             "brightness_pct": {"type": "integer", "minimum": MIN_BRIGHTNESS, "maximum": 100},
         },
         "required": ["name", "reason", "palette", "layout", "energy", "motion", "brightness_pct"],
@@ -340,6 +339,6 @@ def spec_from_model(
         brightness_pct=_int(raw.get("brightness_pct"), 80),
         sku=sku,
         theme=theme,
-        motion=str(raw.get("motion") or "none") if ANIMATION_ENCODER else "none",
+        motion=str(raw.get("motion") or "none"),
     )
     return validate_spec(spec, sku, night=night)
