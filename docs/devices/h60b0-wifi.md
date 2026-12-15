@@ -45,7 +45,7 @@ Timing rules (observed):
 |---|---|
 | Incomplete frame timeout in the RX state machine | 500 ms, then the state machine resets |
 | Several frames in one read | handled; a left-over of 8 bytes or more is parsed again (`annother data need to parse`) |
-| Heartbeat | none found. There is no periodic ping in either direction. The Wi-Fi side sends `0xAC` (link state) when the Wi-Fi or cloud state changes, and polls with `0x81` / `0x82` only on demand (see 1.5) |
+| Heartbeat | No periodic Wi-Fi ping found. 0x81/0x82 are requests, 0xAC is link status. The controller **does** periodically request time (0xCA, §1.8) |
 | Controller wake line, when configured | `Govee_UartResponse_Send` (0x9b02aabc) calls `wake_up_ctr` (0x9b02c670) before and after each frame while holding the TX lock. It drives the line low, waits the configured delay, sends the frame, drives the line high, then waits another 50 ms. Valid configured delays are 1–254 ms; fallback is 10 ms. See section 2. |
 
 ### 1.3 Acknowledged commands: queues, retries, timeouts (observed)
@@ -75,51 +75,54 @@ Everything else is sent directly (no queue, no ack): the 0xA4-0xAF replies, 0x84
 | Cmd | Payload | Sent when / meaning |
 |---|---|---|
 | 0x81 | none | ask for device info. Reply 0xC0. Sent by the 1 s service loop `timer_service_thread_func` (0x9b026210) while the "check dev info" flag is set (after boot / link-up) |
-| 0x82 | none | ask for the full state. Reply 0xC1. Sent on cloud/LAN `status` and after a flag set by the service loop |
+| 0x82 | none | ask for full state (0xC1). Startup/service and cloud paths, not LAN `status` (`0x9b02b2d0`, calls at `0x9b02341c`, `0x9b02368e`, `0x9b024862`, `0x9b02639c`) |
 | 0x83 | N x 20 bytes | raw app frames (base64-decoded `ptReal` frames, concatenated, N up to 200). Acked by 0x63 / 0x64. `Govee_BleUart_SetPt` 0x9b02b3ac (queued) and `Govee_BleUart_SetPtNOWait` 0x9b02b60c (direct, used by LAN) |
 | 0x8c | 1 index byte + N x 20 bytes | `Govee_BleUart_SetPtIndex` 0x9b02b4d8, used instead of 0x83 when the controller advertises index mode |
-| 0x99 | u16 length, 1 index byte (0,1,2... and 0xFF for the last), up to 400 data bytes | multi-packet ptReal for 21 or more frames, `Govee_BleUart_SetPt_Subcontract` 0x9b02b724. It waits up to 10 s (100 x 100 ms) for the 0x83 ack |
-| 0x84 | 1 byte | result of a pt upload to the cloud (ack for controller 0x63/0x64), `FUN_9b02bdd4` |
+| 0x99 | u16 LE (data length + 1), index, data | `0x9b02b724`: full 400-byte chunks indexed from zero, then FF with remainder **even when empty** (`0x9b02b7ba..9b02b810`). Waits for 0x83's ack up to 100 × 100 ms. Capability, not evidence this controller accepts it |
+| 0x84 | 1 byte | cloud upload result for the guarded 0x64 path, `0x9b02bdd4` |
 | 0x86 | 1 byte (0/1) | on/off. Queued with ack (answer 0xC1) |
 | 0x87 | 1 byte (1-100) | brightness. Queued from MQTT, direct from LAN and Matter |
 | 0x88 | 5 bytes: R, G, B, colour-temperature high, low | colour / white. Same queue rules as 0x87 |
 | 0x8a, 0x8b, 0x8d | url/http pt data | large payload download results (senders 0x9b02e2fc, 0x9b02e3ac, 0x9b02e4d8, 0x9b02e948), pairs with controller 0x6a/0x6b/0x6d |
-| 0x23 | 6 bytes: epoch (u32), hours, minutes of the zone offset | clock sync after NTP success, only if the controller asked for it in `set_service` |
+| 0x23 | UTC seconds u32 LE, signed hours, signed remainder minutes | 0x13, or NTP success with 0xCF[6] set (`0x9b026288`, `0x9b02631e..9b026352`) |
 | 0x30 | raw bytes | LAN `razer` streaming data, base64-decoded and forwarded unchanged, no ack (`Govee_BleUart_SetRazerPt` 0x9b02b91c). `FUN_9b02b9a4` sends the fixed 6 bytes `BB 00 01 B3 00 09` (query razer state) |
-| 0x40 | | reply to controller 0xD0 (Matter BLE pt) |
+| 0x40 | type, result | 0xD0 completion; result initialized 0, failed check 2 (`0x9b029854..9b02994a`) |
 | 0x41 | fragments | Matter commissioning info for the controller (QR code, manual code and so on), see 1.7 |
-| 0x43 | 20 bytes: `02 01 <time> chk` or `01 01 <effect> chk` | Matter Identify cluster (`SetIdentifyTimeNoWait` 0x9b02b190, `SetEffectIdentifyNoWait` 0x9b02b1f0) |
+| 0x43 | 20 bytes: `02 01 time xor` or `01 01 effect xor`, rest zero | Matter Identify (`0x9b02b190`, `0x9b02b1f0`); XOR is at **offset 3** here, not offset 19 |
 | 0x72 | decoded bytes | MQTT `v1/ptreal/ble/common` forwarded raw (the log text says 0x47, the code sends 0x72) |
-| 0xA4 | 2 bytes | Wi-Fi status / set-wifi result. Also sent from `_on_wificonfig_event_callback` (0x9b028778), events 0 to 7 |
-| 0xA5, 0xA6 | | factory-reset ack and reset status |
-| 0xA8 | 0x24 bytes: hardware string, software string, Wi-Fi MAC | version reply. The service loop retries it once per second until it succeeds (fails if the MAC is all zero) |
-| 0xAA | 8 bytes | time reply (date, time, zone) |
-| 0xAB | | base-url reply |
-| 0xAC | 1 byte | link state (0 = no link, 2 = Wi-Fi and cloud up, a value for Wi-Fi only). Re-sent 3 times at 500 ms spacing when it changes |
+| 0xA4 | status, 00 | bad 0xC4 length: 01. `0x9b028778` with timeout clear: event 3 sends 00, events 2/4 send 04 (`0x9b02ad80` packs both bytes) |
+| 0xA5 / 0xA6 | one result byte / **empty** | 0xC5 completion (`0x9b028d06`) / 0xC6 factory reset before reboot (`0x9b02a086`) |
+| 0xA8 | 36 bytes: HW[8], SW[8], binary MAC[6], 14 reserved zeros | copies 7 chars per version. Boot requires nonzero MAC; 0xC8 answers directly (`0x9b028dd8`, `0x9b029b98`, `0x9b02a22e`) |
+| 0xAA | local second, minute, hour, day, month, full year LE16, weekday (Mon 1..Sun 7) | 0xCA or clock/offset refresh, only when time valid (`0x9b02a0a4`, `0x9b02b338`). No timezone field |
+| 0xAB | status, 00 | bad 0xCB URL length: 01. Config events 6/7: 00/01 with timeout clear (`0x9b02a308`, `0x9b0287d8`) |
+| 0xAC | 0 offline, 1 Wi-Fi only, 2 cloud up | 0xCC asks for 2 if both connected, else 0 (`0x9b02a358`). Change pushes require 0xCF[1]. Wake enabled selects three sends 500 ms apart, otherwise one (`0x9b02c778`, `0x9b02c574`, `0x9b02b308`) |
+| 0xDA | empty | after 0x4A (`0x9b02a86e`) |
 | 0xAD / 0xAE / 0xAF | `01 02` / `01` / `01` | replies to controller 0xCD / 0xCE / 0xCF |
 
 ### 1.5 Commands controller to Wi-Fi chip (observed handlers in `Govee_UartProtocol_Parse` 0x9b029c30)
 
 | Cmd | Meaning and handler |
 |---|---|
-| 0xC0 | device info reply (UUID string to MAC conversion, device id, sku) |
+| 0xC0 | identity: id[20], SKU[8], controller SW[8], HW[8], reserved[16]. `0x9b029e1c` adds colons between pairs of ID characters, stores changed fields, clears 0x81. Valid format also requests an OTA check (`0x9b029ec8`) |
 | 0xC1 | full state: header (byte 0 = header length, byte 1 = report flag, then on/off, brightness, device type, R, G, B, colour temperature) followed by 20-byte frames. `uart_protocol_upload_dev_info` 0x9b029a18 caches the header (RAM struct at 0x1001e760) and publishes MQTT `status` |
 | 0xC2 | brightness report `[flag, brightness]` |
 | 0xC3 | colour report `[flag, R, G, B, CT high, CT low]` |
 | 0x63, 0x64 | pt data to upload: split into 20-byte frames, base64, sent to the cloud as MQTT `ptReal` (`uart_protocol_update_pt` 0x9b029170, `uart_protocol_update_ble_pt` 0x9b02926c). 0x64 has an "upload busy" guard. Both ack the Wi-Fi 0x83 |
-| 0x03 | payload becomes the base64 field `pt` of an HTTP post (`ble_uart_packHttpPt_base64` 0x9b028d20, up to 0xC00 bytes) |
-| 0x6a, 0x6b, 0x6c, 0x6d | pt-url download / `ptUrl` upload plumbing (`update_wifi_pt` 0x9b0290cc, `FUN_9b029024`, `FUN_9b028f7c`) |
-| 0xC4 | set Wi-Fi credentials: ssid length (up to 32), ssid, password length (up to 64), password, extra bytes, Matter network flag. Bad lengths answer 0xA4 with an error |
-| 0xC5 | Wi-Fi config helper (`FUN_9b027918`, `FUN_9b0278dc`) |
+| 0x03 | replaces cached base64 `pt` (`0x9b02a7f2` → `0x9b028d20`); `status` uses this, not just a fixed string |
+| 0x6a, 0x6b, 0x6c, 0x6d | respectively bulk data request, `ptUrl` frames, index + `ptReal` frames, index + `ptUrl` frames (§1.7). Clear 0x8A..8D respectively |
+| 0xC4 | SSID and password each prefixed by one length byte (≤32, ≤64), run mode, environment, signed offset hour, signed minute, length-prefixed URL (≤128), `matter_net` flag. Bad credential lengths answer 0xA4. Parser `0x9b02a11a..9b02a22c`, signed fields in `0x9b03beea` |
+| 0xC5 | Wi-Fi config helper (`0x9b027918`, `0x9b0278dc`); controller sends one zero (`0x0102d8f4`) |
 | 0xC6 | factory reset |
-| 0xC7 | set time zone / time (hours x 60 + minutes) |
+| 0xC7 | two signed bytes; offset = hours × 60 + minutes (`0x9b02a2ea`) |
 | 0xC8 / 0xCA / 0xCB / 0xCC / 0xCD / 0xCE | get version (reply 0xA8) / get time (0xAA) / set base url (0xAB) / connection state (0xAC) / capability (0xAD) / (0xAE) |
-| 0xCF | `uart_protocol_set_service`, versions 1 to 5 of a service-config record: server selection, wake-pin enable and pin id, wake delay, time-sync request flag, and capability flags for "multi-packet ptReal" (0x99) and "index mode" (0x8c). Reply 0xAF |
+| 0xCF | `uart_protocol_set_service`, v1..5 (§2), reply 0xAF |
 | 0xD0 | Matter BLE pt: N x 20-byte frames, `?` (0x3F) header, index byte (0 = first, 0xFF = last), 17 data bytes, XOR in byte 19. Reassembled in `Govee_UartProtocol_MatterPt_Parse` (0x9b0296c8). Used to hand Matter factory/commissioning data to this chip (see section 5) |
 | 0xD1 | request for Matter info (`Govee_BleUart_ReqMatter` 0x9b02bb70): XOR checksum in the last payload byte; for `payload[1]=1`, `payload[2]` selects QR code (1), flags (2), manual pairing data (3), GID (4), Matter ID (5), QR manual data (6) or rotating ID (7). `payload[1]=3` asks for a function list. Reply fragments use 0x41 |
 | 0xE2 | BLE pt for the cloud: published as `v1/ptreal/ble/common` JSON (cmd, sku, chip, gid, device, firmware versions, transaction `bt_<n>`, data) |
 | 0xF1 | HTTP pt: `[type, path length (up to 0x40), path, u16 LE data length, data]` (`uart_protocol_update_pt_http` 0x9b02be6c) |
-| 0x13, 0x4a | `FUN_9b0265c4`, `FUN_9b025024` (reply 0xDA), not needed for light control |
+| 0x13 | payload unused; sets the pending 0x23 flag (`0x9b02a7e8` → `0x9b0265c4`) |
+| 0x4A | byte 0 on/off → MQTT `UpdateNightEase` (`0x9b02a868` → `0x9b025024`), replies 0xDA |
+| 0xD3 | accepted and ignored (dispatch table `0x9b029d1c` → `0x9b029ebe`); Freqchip sends this from its Identify handler (`0x0100bdce`) |
 
 Unknown commands are logged as `cmd invaild from ble` and dropped.
 
@@ -153,7 +156,31 @@ In the other direction the 1 s service loop compares the cached controller state
 
 ### 1.7 Matter data over the same UART
 
-**Observed:** the controller can deliver Matter provisioning records to this chip, and ask for pairing info. The Wi-Fi chip also has its own cloud certificate provisioning path (section 5). `Govee_UartProtocol_MatterCert_Write` (0x9b0293a8) writes provisioning data; `Govee_Uart_CheckCert` (0x9b0295d8) and `Govee_Uart_CheckGID` (0x9b02ba20) compare MD5 values. `FUN_9b02aba4` fragments the info replies: 12 payload bytes in the first fragment and up to 16 in each following fragment, with 10 ms gaps and a 500 ms pause after every five packets.
+**Observed:** 0xD0 first `3F` record uses byte 3 = count, 4 = type, 5..6 = data length LE. In `0x9b029854` the completed record selects certificate write (1 → `0x9b0293a8`), certificate check (2 → `0x9b0295d8`), UUID (3 → `0x9b037e58`) or GID check (4 → `0x9b02ba20`). The two checks use MD5. This provisioning route is distinct from cloud provisioning (§5). In the other direction `0x9b02aba4` sends 0x41 as `00 countLE16 last_size kind data[≤13]`, then `index data[≤17]`, final index FF for multi-frame records. The 13th byte is copied separately at `0x9b02ac36`. Continuation pacing is 10 ms with a 500 ms pause each fifth packet. Do not expose these commands on a LAN API.
+
+**Observed provisioning bridge, not a light command:** [Android common pairing](../protocol.md#android-side-of-pairing-and-updates) uses multipart BLE command 11. Controller dispatch entry `0x0104d564` → `0x0102b8ac` converts the phone's order **mode, hour, environment, minute** to the C4 order above, narrows a big-endian two-byte domain length to one byte, and appends Wi-Fi type (`0x0102b910..0102b9e0` → `0x0102d930`). The Realtek swaps the middle pair back. When A4 arrives, `0x0102c91c` builds BLE `EE 11 00` for success or `EE 11 01 reason` on failure. Thus receiving BLE pieces is not the same as joining Wi-Fi. Do not log pairing traffic or emulate provisioning success.
+
+**Observed bulk transport:** 0x8A advertises `00 1E 00 00 00 sizeLE32 00 50` optionally followed by a length byte and metadata (`0x9b02e2fc`, `0x9b02e3ac`). 0x6A `00 offsetLE32 lengthLE16` requests a slice, 01 releases it (`0x9b02a820`). 0x8A data reply `01 lengthLE16 bytes`, or single-byte error 02 (over 0x5000), 03 (outside data), 04 (unavailable) at `0x9b02e4d8`. This is a **service** ceiling, not a safe UART frame size. 0x8B and 0x8D carry downloaded data without/with a leading index (`0x9b02ea8c`, `0x9b02eb96`); return handlers `0x9b0290cc`, `0x9b029024`, `0x9b028f7c` distinguish 0x6B/6C/6D. No flash operation follows from the name `ptUrl`.
+
+### 1.8 Cross-check against controller 1.00.15
+
+**Observed (static, not a wire recording):** `0x9b…` below is Realtek, `0x010…` is the [Freqchip controller](h60b0-light-controller.md). The Realtek service loop is **not** the Lyra order. While version is pending `0x9b0262ba` waits 1 s then tries A8. A separate initially-set byte (`0x100007a0`) causes queued 82 then direct 30/B3 (`0x9b026396`). If identity is outstanding `0x9b0263a8` waits 1 s then queues 81; another loop delay at `0x9b026458` and ack waits add time. A controller can also initiate C0 after identity creation (`0x01012248` → `0x0102d91e`). Do not deadlock waiting for C0 before answering C8 or CA.
+
+| Controller evidence | Meaning |
+|---|---|
+| `0x0102d7c4`, table `0x0104d788` | General dispatch: 81 → `2d768`, 82 → `2d8e4`, 83 → `2d548`, 86 → `2d518`, 87 → `2d508`, 88 → `2d46c`, A4 → `2d468`, A5 → `2d818`, A6 → `2d462`, A8 → `2d42c`, AA → `2d3fc`, AE → `2d3f8`, AB → `2d3f4` (offsets from `0x01000000`). Separate callbacks: 40/41 `0x0100c220`, 43 `0x0100bd38`, 30 `0x0102e710`. No 8C/99 in that general table |
+| `0x0102d768`, `0x0102d42c` | C0 is 60 bytes. A8 consumes only its first 22 bytes; version/MAC getters request C8 on cache miss (`0x01012692`, `0x010126de`, `0x0101276e`) |
+| `0x0102d3d2` → `0x01001b50`, `0x01001a00`, `0x0102d75e` | Registers empty CA: every two 1 s ticks while time unset, then a 43,200-tick interval (12 h). AA uses hour/minute/second and weekday (`0x0102d3fc` → `0x01001aa4`). Repeated CA is clock recovery, **not** a failed heartbeat |
+| `0x0102d548`, `0x0102d46c` | 83 feeds the shared app command queue (`0x01007758`); 88 uses the colour path (`0x010288e0`), with special handling for RGB (1,1,1) and nonzero Kelvin. No prerequisite A8/CF/link-state unlock in those handlers. This does not prove readiness before controller initialization |
+| `0x0102d844`, `0x0102d8e4` | 82 sets a shared one-shot marker. With it set, reporting consumes it and uses flag 0; otherwise 1. Writes can share the marker. Neither a matched transaction ID nor a reliable indication of a physical button press |
+
+**Full report:** `0x0102d59c` → `0x0102caf0`, packed by `0x01007830`. The H60B0 SKU row at `0x0104db0c` gives nine logical slots and pact bytes `00 01 02`. C1 starts `0D flag power brightness 00 01 02 mode R G B K_hi K_lo`. That is **13 bytes total**, not 13 after the length byte. Then, in order:
+
+1. `AA 05` mode record. Only in mode 05 insert `AA A5` groups 1, 2, 3 (`ceil(9/4)`, `0x0102d654`, `0x0102d732`). Each has a group number and up to four brightness/R/G/B tuples. Keep the ninth slot separate from the eight ring segments; ignore padding.
+2. `AA 11`, `AA 12`, `AA 23` (FF and four timer records of flags, hour, minute, repeat; bit 0 enable, bit 7 action), `AA 42`, `AA 41`. Thus six or nine XOR-checked 20-byte records; C1 payload 133 or 193 bytes. Do not hard-code those sizes for other versions.
+3. `AA 42` data, excluding the opcode pair (`0x0102cd0c`): byte 0 bits 7..4 master/ripple/ring/bottom power, 1..2 ripple Kelvin BE, 3 speed, 4..5 bottom Kelvin BE, 6 bottom brightness. This is richer than LAN `devStatus`. Use [controller features](unused-hardware.md) and [app evidence](govee-app.md) to qualify each field; do not infer current animation pixels from saved settings.
+
+**Limits:** the controller parser and sender (`0x010051d8`, `0x01005498`) have their own limits (length check below 0x335, partial timeout about 2 s, TX payload cap 0x32D). A 512-byte receive buffer and no demonstrated indexed/subcontract negotiation are reasons not to treat the Wi-Fi library's 200-frame array as a usable batch size.
 
 ## 2. Pins and peripherals
 
@@ -164,7 +191,7 @@ In the other direction the 1 s service loop compares the cached controller state
 | Wake GPIO, output | ID 0–7 selects `2, 3, 4, 7, 11, 17, 18, 19`, respectively | **Observed** table at VA 0x9b80e258; **inferred** Ameba names PA2, PA3, PA4, PA7, PA11, PA17, PA18, PA19. These are alternatives, not eight outputs. Actual pin not established. |
 | Light PWM, ADC, I²C, general-purpose SPI | No application-level pin assignment found | **Observed** the Govee application calls its GPIO initializer (0x9b01e130) from `Govee_SystemService_SetWakeUp` (0x9b02c588); no other Govee application initializer for these peripherals was identified. This does not rule out SDK pin use for flash, radio or debug. |
 
-**Observed:** controller command 0xCF configures services. `payload[7]` selects the settings format (versions 1–5); the wake enable and pin ID are at `[9]` and `[10]`, and later fields can set the wake delay. `Govee_SystemService_SetWakeUp` configures one output and idles it high. `Govee_UserConfig_Init` (0x9b02665c) loads the persisted settings: wake enabled at record offset +0x0C, pin ID at +0x10, delay at +0x15, controller time-sync flag at +0x16, multi-packet and indexed passthrough flags at +0x17/+0x18, and LAN enable at +0x3C.
+**Observed:** 0xCF at `0x9b02a3f8..9b02a5ba`: **frame** byte 7 is **payload** byte 0. Layouts are cumulative: v1 `[version, push_link, wake_enable, pin_id]`; v2 adds `[state_filter, wake_delay_ms]`; v3 adds `[sync_epoch]`; v4 adds `[subcontract_99]`; v5 adds `[indexed_8C]` (4/6/7/8/9 bytes). A common AF 01 reply is not proof of an understood version. `Govee_SystemService_SetWakeUp` idles high. `Govee_UserConfig_Init` (`0x9b02665c`) loads persisted wake enable at +0x0C, pin ID +0x10, delay +0x15, epoch flag +0x16, multi-packet/index +0x17/+0x18, LAN +0x3C. **Unknown:** which of these optional services the board uses. Do not select pins from untrusted input.
 
 **Inferred:** the controller owns LED drivers, segment effects and the lamp's button handling. No Realtek application assignment for a lamp button, LED output, controller reset, boot strap or power switch was identified. The Realtek chip owns Wi-Fi, cloud and Matter, and has Bluetooth functions of its own (section 6).
 
@@ -195,7 +222,7 @@ Every request is JSON `{"msg":{"cmd":"<name>","data":{...}}}`. Unknown names are
 | `devStatus` | none | reply with state (3.3) |
 | `turn` | `value` (0/1) | UART 0x86 direct |
 | `brightness` | `value` (number, sent as one byte; the app range is 1-100) | UART 0x87 direct |
-| `colorwc` | `color` {`r`,`g`,`b`}, `colorTemInKelvin` | UART 0x88 direct, 5 bytes R,G,B,kelvin high,kelvin low (byte order inferred) |
+| `colorwc` | `color` {`r`,`g`,`b`}, `colorTemInKelvin` | UART 0x88 direct, 5 bytes R,G,B,kelvin high,low (`0x9b02b298`) |
 | `ptReal` | `command`: array of up to **200** base64 strings (each one 20-byte app frame) | UART 0x83 direct (`SetPtNOWait`), then a 20 ms sleep |
 | `razer` | `pt`: one base64 string of raw razer bytes | UART 0x30 direct, no length limit other than the datagram |
 | `package_test_sw` | `state` 1 / 0 | start / stop a packet-loss test (logs the drop ratio) |
@@ -208,12 +235,12 @@ Note on the 1024-byte datagram limit: a base64 frame is 28 characters plus quote
 | Reply `cmd` | `data` fields |
 |---|---|
 | `scan` | `ip`, `device`, `sku`, `bleVersionHard`, `bleVersionSoft`, `wifiVersionHard`, `wifiVersionSoft` |
-| `status` | `onOff`, `brightness`, `pt` (a base64 `BB 00 01 B3 00 09` default string, not live zone data) |
+| `status` | `onOff`, `brightness`, `pt` (base64 of last 0x03; default `BB 01 00 B2 00 08` if absent) |
 | `devStatus` | `onOff`, `brightness`, `color` {`r`,`g`,`b`}, `colorTemInKelvin` |
 | `online` | empty |
 | `turn`, `brightness`, `colorwc`, `ptReal`, `razer` | **no reply at all** |
 
-**Observed:** `devStatus` is filled from the cached controller header only. **Zone or segment state (ripple, side ring, bottom, per-segment colours) cannot be read back over LAN.** `status.pt` is a fixed default string. In contrast, cloud `status`/`ptReal` can carry controller app frames from 0xC1/0x63/0x64, and the controller's own Bluetooth can report settings (see [app capture](govee-app.md)).
+**Observed:** `devStatus` uses the cached controller header. `status.pt` reads the cached pointer at +0x20 (`0x9b02d59e`); only the null path uses `0x9b029978` and the literal at `0x9b80d18c`. Its default length bytes differ from the live B2 packet (§3.5). Neither LAN response carries the C1 tail. Cloud `status`/`ptReal` can carry controller app frames from C1/63/64; Bluetooth can also report settings ([app capture](govee-app.md)).
 
 ### 3.4 Rate limit and the reported ~150 ms drop
 
@@ -222,13 +249,20 @@ Note on the 1024-byte datagram limit: a base64 frame is 28 characters plus quote
 - **Observed:** the cloud path is different: one acknowledged command at a time, with up to 1 s to hear back on each try.
 - **Observed:** the 200 ms constant in `FUN_9b02c81c` is only the razer statistics counter ("set razer data timeout"); it does not drop data.
 - **Inferred:** a busy controller or a full UDP receive queue can explain loss; neither is proven. If the controller enables 0xCF wake, its configured wait and the extra 50 ms are added per frame while holding the UART lock. For example, 45 ms of wake delay plus 50 ms of post-send delay, 35 ms on the wire and the 20 ms LAN sleep total about 150 ms. A UART capture including the wake line would separate these causes. The only limits proved on the Realtek side are the 1,024-byte datagram buffer and 200-frame parse cap.
+- **Observed:** radio paths include conditional power-save disable on Bluetooth reset (`0x9b0012d0` → `0x9b007274` → `0x9b10e760`) and enable/resume (`0x9b00127c`, `0x9b0012a2` → `0x9b007270` → `0x9b10e71c`, also `0x9b0e0da0`). Effective mode after association/reconnect is unmeasured. A slow **cached** poll need not involve UART at all.
 - **Inferred from the code:** batching frames into one datagram lowers per-datagram overhead, up to the buffer limit. A controller-side cap could still be lower. `razer` is a separate one-way streaming path, not a delivery guarantee.
 
 ### 3.5 Razer streaming mode
 
-`razer` data is forwarded unchanged to the controller as 0x30 (no ack, no reply). The chip only watches the pace: every LAN datagram re-arms a 60 s timer (`FUN_9b03e664(timer, 60)`), checked each time the 10 s receive timeout fires. When it has expired, or when LAN control is switched off, the chip sends the exit-razer frame `BB 00 01 B1 00 0B` (base64 `uwABsQAL`) to the controller on its own (observed in `FUN_9b02c894` and the unicast thread). The enable frame (`BB 00 01 B1 01 0A`) and the colour-data layout are controller matters and are not in this chip. [inference] for the enable frame bytes.
+**Observed:** `razer.pt` is decoded unchanged into 0x30 (no queued ack or UDP write response). LAN dispatch re-arms a 60 s timer (`0x9b03e664`), checked on 10 s receive timeouts. Expiry or disabling LAN sends `BB 00 01 B1 00 0B` (`0x9b02c894` and unicast thread). Non-stream traffic can delay exit.
+
+**Controller evidence:** `0x0102e710` checks XOR and `BB`, dispatches via `0x0104d994` with big-endian data length: `BB len_hi len_lo op data xor`. B1 `01` enters, `00` exits (`0x0102e8a4`, `0x0102e940`); B3 `00` queries (`0x0102e9a0`). The controller returns **outer 03**, inner `BB 00 01 B2 state xor` (`0x0102e830`); 0 stopped, 1 active, 2 start failure. No B2 per colour frame.
+
+**Observed:** B0 consumes a boolean, colour count, then colour bytes (`0x0102e540`). The board's count limit is **nine**, not 16 (`0x0102ea78` reads SKU +0x0E; `0x0102e5a2` rejects larger values). Counts 2, 3 and 5 have special distribution logic. `0x0102e654` renders via `0x01027ab0`. **Unknown:** usable mapping for each flag/count on an actual lamp; a nine-colour cap is not proof of nine individually controllable physical zones.
 
 ## 4. Cloud: MQTT, HTTPS and saved settings
+
+**Android cross-check:** DEX 027 `ConfigH60B0.a` (`0x2fbbc`), `H60B0ApplicationImp.create` (`0x2fce0`) and `ChooseWifiActivity` (`0x301d4`) link common pairing and the BLE Wi-Fi chooser. In `com.govee.h60b0`, `IotSwitchCmdBuilder.c` (`0x4e8ac`) and `AbsEffectOp4BleIot.applyBrightness` (`0x4d3e4`) use shared `base2light.kt.iot` turn and brightness models. `applyPtControllers` (`0x4d6bc`) checks BLE/Wi-Fi support and constructs `CmdPtReal`; `applySceneEffect` (`0x4d8d0`) builds DIY/scene messages. DEX 006 `getCmd` implementations (`0x2ebed8`, `0x2eb59c`, `0x2cc4b4`) give `turn`, `brightness`, `ptReal`. The controller-specific colour and speed helpers are in `SameModelCmdOp4H60B0` (`0x4eaa0..0x4ed48`). This is not a complete list of UDP verbs: `colorwc` is independently proven by the Realtek handler. Nearby DEX 027 `h6071` commands do not establish H60B0 support.
 
 ### Broker, topics and messages
 
@@ -342,6 +376,9 @@ Source: `python3 tools/prepare_esphome_ota.py` output on this image, plus header
 ### 7.3 Govee updater: download, validation and boot
 
 1. **Observed — version check:** `_ota_check_version_task` (0x9b03b4c0) waits for Wi-Fi. It POSTs to `wifiCheckVersion` or a stored HTTPS `otaUrl`; the factory path is separate and uses HTTP. The JSON includes `chip`, `sku`, `wifiVersionHard`, `wifiVersionSoft`, `bleVersionHard`, `bleVersionSoft`, `device`, `timezoneID`, `yearDST`, `supportDST`, `matterid` and `gid`. A successful response supplies `checkVersion` with `needUpdate`, `versionSoft`, `downloadUrl`, `md5` and `size` (0x9b03a9fc, 0x9b03bccc). The app starts when `needUpdate` is `true` and `size` fits; no local higher-version comparison was found there.
+   - `0x9b03b4f2` sets 180 + 0..59 s jitter; `0x9b03b574` re-arms with the interval (initially 14,400 s at `0x10000920`) plus jitter. Immediate checks exist; this is not a guaranteed minimum delay.
+   - `0x9b03b640` separates factory environment 3 from normal operation. `0x9b03b7e2` checks the stored URL for `https`; fallback `0x9b03b84c` builds `https://<device host>/device/rest/devices/v1/wifiCheckVersion`. Normal call uses port 443 and a CA argument (`0x9b03b734..9b03b76c`). The HTTP factory string does **not** demonstrate a normal HTTP install route.
+   - `0x9b03aa60..9b03ab16` checks status `200`, parses the named fields, rejects oversize and compares `needUpdate` with `true`. `0x9b032312..9b032354` treats running serial ≤10000 as invalid for **display**; above that, the final five decimal digits form `d.dd.dd`. This is not the boot selector.
 2. **Observed — download:** `process_ota` (0x9b027924) erases the destination in 4 KiB sectors (`HAL_Ota_EraseUpdateRegion`, 0x9b03b264 → 0x9b008460) and streams the file via HTTP(S) with a byte-range request (0x9b03ae8c, format at VA 0x9b813c45). The fetcher hashes downloaded bytes before flash staging (0x9b03afc4). It can resume at the saved byte count; a change of remote version resets progress (0x9b027924). `HAL_Ota_SavaData` (0x9b03b290) writes at the inactive slot plus the byte count. The first 32 bytes are held back from flash until validation succeeds.
 3. **Observed — validation:** received byte count is tracked against `size`, the final four bytes carry the little-endian additive checksum, and flash read-back is summed without those four or the held-back 32 header bytes. The same 32 header bytes are subtracted from the expected sum (`HAL_Ota_DoChecksum`, 0x9b03b2f0). The MD5 comparison expects a 16-character field and compares it to positions 8–23 of the 32-character computed MD5 (disassembly at 0x9b03b1e2–0x9b03b218); it does not compare all 32 characters. The 32 × `0x87` pad was observed in this file, not checked separately by this updater.
 4. **Observed — commit and reboot:** `HAL_Ota_UpdateSignature` (0x9b03b2c4 → 0x9b0084dc) writes the held-back 32 bytes in two halves, the first half last. This is a header commit, not cryptographic signing on the lamp. The Govee service waits for lamp-off before rebooting (0x9b026210). `HAL_Ota_GetUpdateAddr` (0x9b0323a8) uses `sys_update_ota_prepare_addr` (0x9b01e6f4); the ROM boot-info accessor (0x9b0dce00 → ROM table 0x770+0x14) supplies slot offsets at struct +4/+8, serials at +0x0C/+0x10 and active index at +0x16. Index 1 writes slot 2; index 2 writes slot 1. `HAL_Ota_GetSWVersion` formats the running slot's serial as the software version (0x9b0322f0).
@@ -362,7 +399,7 @@ Source: `python3 tools/prepare_esphome_ota.py` output on this image, plus header
 
 1. UART0 at 115200 8N1, the `55 01` frame format with four-byte length and sum8, receive timeout/stream parsing, and one acknowledged request at a time. Honor wake configuration from 0xCF and reply 0xAF.
 2. Whole-lamp on/off, level and colour via 0x86/0x87/0x88; pass existing 20-byte zone frames through 0x83, and streaming effects through 0x30 if needed. Handle 0x63/0x64 acknowledgements; support indexed/multi-packet mode if the controller advertises it and the component exposes batch transfers.
-3. Query device info/status with 0x81/0x82, parse 0xC0 and 0xC1/0xC2/0xC3, and use the controller's updates as the state source. Send Wi-Fi/link status and version (`0xA4`, `0xAC`, `0xA8`); answer time requests with 0xAA and send periodic clock sync via 0x23 only when requested. Do not invent zone read-back when the controller only provided a global state.
+3. Query identity/status, decode C0/C1/C2/C3 and 63/64, and serve A8, AA and AC per §1.4. Send 23 on request, not as a heartbeat. Never fake cloud connectivity, accept C4 credentials, or acknowledge a reset as successful. See the [component design, install gates and rollback](esphome-lamps.md).
 
 ### Open questions / needs hardware
 
