@@ -32,6 +32,10 @@ class BootGuardComponent : public Component {
   void set_max_failed(uint8_t v) { this->max_failed_ = v; }
   void set_confirm_after_ms(uint32_t v) { this->confirm_after_ms_ = v; }
   void set_require_wifi(bool v) { this->require_wifi_ = v; }
+  /// Called by LibreveeLamp::setup() (skipped during ESPHome safe mode) so safe mode never confirms a boot.
+  void set_normal_boot() { this->normal_boot_ = true; }
+  /// Explicit owner-triggered rollback to the untouched fallback slot (clears only this slot's +0xE8 byte).
+  bool rollback_to_stock();
 
   /// Copies the status line out once per change.
   bool take_status(std::string &out) {
@@ -50,6 +54,7 @@ class BootGuardComponent : public Component {
   uint8_t max_failed_{12};
   uint32_t confirm_after_ms_{120000};
   bool require_wifi_{false};
+  bool normal_boot_{false};
   std::unique_ptr<core::FlashIo> flash_;
   std::unique_ptr<core::BootGuard> guard_;
   uint32_t confirm_at_ms_{0};

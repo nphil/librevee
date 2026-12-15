@@ -40,8 +40,11 @@ void LibreveeLamp::setup() {
     this->link_ok_bs_->publish_state(false);
   if (this->flash_ts_ != nullptr && this->flash_.configured())
     this->flash_ts_->publish_state("idle");
-  if (this->guard_ != nullptr && this->guard_ts_ != nullptr)
-    this->guard_ts_->publish_state(this->guard_->status());
+  if (this->guard_ != nullptr) {
+    this->guard_->set_normal_boot();
+    if (this->guard_ts_ != nullptr)
+      this->guard_ts_->publish_state(this->guard_->status());
+  }
   if (this->patch_ts_ != nullptr && !this->probe_patched_)
     this->patch_ts_->publish_state("not probed (probe_patched_controller is off)");
   if (this->mic_switch_ != nullptr)
@@ -101,6 +104,16 @@ void LibreveeLamp::start_flash_backup() {
     return;
   }
   this->flash_.open_window(millis());
+}
+
+void LibreveeLamp::rollback_to_stock() {
+  if (this->guard_ == nullptr) {
+    ESP_LOGW(TAG, "Rollback refused: boot_guard is not configured");
+    return;
+  }
+  this->guard_->rollback_to_stock();
+  if (this->guard_ts_ != nullptr)
+    this->guard_ts_->publish_state(this->guard_->status());
 }
 
 // --- UART receive -------------------------------------------------------------------------

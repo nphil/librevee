@@ -1525,7 +1525,8 @@ class BootGuard {
       return this->inert_(GuardWhy::GEOMETRY);
     uint8_t other = static_cast<uint8_t>(3 - loaded);
     this->own_ = c.start[loaded];
-    uint32_t other_start = c.start[other];
+    this->other_ = c.start[other];
+    uint32_t other_start = this->other_;
     uint64_t own_end = static_cast<uint64_t>(this->own_) + c.slot_len;
     uint64_t other_end = static_cast<uint64_t>(other_start) + c.slot_len;
     bool inside = this->own_ >= c.window_start && own_end <= c.window_end && other_start >= c.window_start &&
@@ -1607,6 +1608,15 @@ class BootGuard {
     this->streak_ = 0;
     this->state_ = GuardState::CONFIRMED;
     return true;
+  }
+
+  /// Explicit owner-triggered rollback to the verified fallback slot (clears only this slot's +0xE8 byte).
+  /// Refuses unless run() verified the boot table, geometry and fallback, and re-verifies the fallback right
+  /// before clearing +0xE8.
+  bool rollback_now() {
+    if (this->state_ != GuardState::ARMED && this->state_ != GuardState::CONFIRMED)
+      return false;
+    return this->roll_back_() == GuardState::ROLLED_BACK;
   }
 
   GuardState state() const { return this->state_; }
@@ -1801,7 +1811,15 @@ class BootGuard {
   }
 
   GuardState roll_back_() {
-    // Last look at the two things that make this safe, then clear the single bit.
+    // Re-verify the fallback slot right before clearing our own header byte.
+    uint8_t other_type = 0;
+    uint8_t own_key[IMG_KEY_LEN], other_key[IMG_KEY_LEN];
+    if (!this->io_.read(this->other_ + IMG_TYPE_OFFSET, &other_type, 1) ||
+        !this->io_.read(this->own_ + IMG_KEY_OFFSET, own_key, IMG_KEY_LEN) ||
+        !this->io_.read(this->other_ + IMG_KEY_OFFSET, other_key, IMG_KEY_LEN))
+      return this->fail_(GuardWhy::FLASH);
+    if (other_type != IMG_TYPE_VALID || memcmp(own_key, other_key, IMG_KEY_LEN) != 0)
+      return this->fail_(GuardWhy::NO_FALLBACK);
     uint8_t zero = 0x00;
     if (!this->program_(this->own_ + IMG_TYPE_OFFSET, &zero, 1))
       return this->fail_(GuardWhy::FLASH);
@@ -1815,6 +1833,7 @@ class BootGuard {
   GuardState state_{GuardState::NOT_RUN};
   GuardWhy why_{GuardWhy::NONE};
   uint32_t own_{0};
+  uint32_t other_{0};
   uint32_t own_len_{0};
   uint32_t counter_{0};
   bool counter_set_{false};

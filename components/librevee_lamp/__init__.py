@@ -18,7 +18,7 @@ from esphome.components import socket, time as time_, uart
 from esphome import automation
 import esphome.final_validate as fv
 from esphome.const import CONF_ID, CONF_PORT, CONF_TIME_ID
-from esphome.core import CORE, TimePeriod
+from esphome.core import CORE, CoroPriority, TimePeriod, coroutine_with_priority
 
 CODEOWNERS = ["@nphil"]
 DEPENDENCIES = ["uart", "network"]
@@ -201,7 +201,23 @@ FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
 )
 
 
+@coroutine_with_priority(CoroPriority.PREFERENCES)
 async def to_code(config):
+    # Register BootGuard BEFORE safe_mode (CoroPriority.APPLICATION) so safe mode can never
+    # deadlock BootGuard during a crash loop or manual power-cycle rollback. BootGuard only
+    # confirms healthy boots once LibreveeLamp::setup() (after safe_mode) calls set_normal_boot().
+    guard = None
+    if CONF_BOOT_GUARD in config:
+        bg = config[CONF_BOOT_GUARD]
+        guard = cg.new_Pvariable(bg[CONF_ID])
+        await cg.register_component(guard, bg)
+        cg.add(guard.set_profile(cg.RawExpression(f'esphome::librevee_lamp::core::profile_by_name("{config[CONF_MODEL]}")')))
+        cg.add(guard.set_max_failed(bg[CONF_MAX_FAILED_BOOTS]))
+        cg.add(guard.set_confirm_after_ms(bg[CONF_CONFIRM_AFTER]))
+        cg.add(guard.set_require_wifi(bg[CONF_REQUIRE_WIFI]))
+
+    await cg.past_safe_mode()
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await uart.register_uart_device(var, config)
@@ -229,14 +245,7 @@ async def to_code(config):
         fb = config[CONF_FLASH_BACKUP]
         cg.add(var.set_flash_backup(fb[CONF_TOKEN], fb[CONF_PORT], fb[CONF_WINDOW]))
 
-    if CONF_BOOT_GUARD in config:
-        bg = config[CONF_BOOT_GUARD]
-        guard = cg.new_Pvariable(bg[CONF_ID])
-        await cg.register_component(guard, bg)
-        cg.add(guard.set_profile(cg.RawExpression(f'esphome::librevee_lamp::core::profile_by_name("{config[CONF_MODEL]}")')))
-        cg.add(guard.set_max_failed(bg[CONF_MAX_FAILED_BOOTS]))
-        cg.add(guard.set_confirm_after_ms(bg[CONF_CONFIRM_AFTER]))
-        cg.add(guard.set_require_wifi(bg[CONF_REQUIRE_WIFI]))
+    if guard is not None:
         cg.add(var.set_boot_guard(guard))
 
 

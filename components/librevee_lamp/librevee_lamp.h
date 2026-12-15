@@ -90,6 +90,7 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_zone_switch(uint8_t zone, switch_::Switch *s) { this->zone_switch_[zone - 1] = s; }
 
   void start_flash_backup();
+  void rollback_to_stock();
 
   /// Direct frame stream (patched controller only): 24 ring bytes (8 x RGB), two ripple channels,
   /// warm and cold white. Refused, with a counter, unless the controller answered E3 as patched.
@@ -249,6 +250,11 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
 class FlashBackupButton : public button::Button, public Parented<LibreveeLamp> {
  protected:
   void press_action() override { this->parent_->start_flash_backup(); }
+};
+
+class RollbackToStockButton : public button::Button, public Parented<LibreveeLamp> {
+ protected:
+  void press_action() override { this->parent_->rollback_to_stock(); }
 };
 
 /// One of the three H60B0 lighting zones. The state shown is what the lamp reports, never a guess.

@@ -371,6 +371,29 @@ int main(int argc, char **argv) {
       } else if (cmd == "confirm") {
         bool ok = guard != nullptr && guard->confirm();
         printf("confirm %d %s\n", ok, guard ? STATES[static_cast<int>(guard->state())] : "NOT_RUN");
+      } else if (cmd == "rollback") {
+        bool ok = guard != nullptr && guard->rollback_now();
+        printf("rollback %d %s %s\n", ok, guard ? STATES[static_cast<int>(guard->state())] : "NOT_RUN",
+               guard ? WHYS[static_cast<int>(guard->why())] : "NONE");
+      } else if (cmd == "load" && n.size() >= 1) {
+        // load OFFSET PATH: copy a real binary image into fake flash at OFFSET
+        std::istringstream lw(line);
+        std::string tmp_cmd, tmp_off, path;
+        lw >> tmp_cmd >> tmp_off >> path;
+        FILE *fp = fopen(path.c_str(), "rb");
+        if (!fp)
+          return 3;
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz <= 0 || n[0] + static_cast<size_t>(sz) > flash.mem.size()) {
+          fclose(fp);
+          return 3;
+        }
+        size_t got = fread(flash.mem.data() + n[0], 1, static_cast<size_t>(sz), fp);
+        fclose(fp);
+        if (got != static_cast<size_t>(sz))
+          return 3;
       } else if (cmd == "byte" && n.size() >= 1) {
         printf("byte %02X\n", flash.mem[n[0]]);
       } else if (cmd == "changed") {
