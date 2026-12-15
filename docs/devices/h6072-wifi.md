@@ -443,7 +443,7 @@ User-config bytes (observed): +0 / +8 / +0x38 marker `0x11031920` after a factor
 
 ### 6.8 How the controller chip is updated
 
-- **Observed:** no explicit controller firmware relay was identified. The UART tables contain no dedicated erase/write/verify, version-select or bootloader command, and this OTA contains only Wi-Fi-chip code. `bleVersionHard/Soft` are reported to the server (§4.3, §6.1), not evidence of delivery.
+- **Observed:** no explicit controller firmware relay was identified. The UART tables contain no dedicated erase/write/verify, version-select or bootloader command, and this OTA contains only Wi-Fi-chip code. `bleVersionHard/Soft` are reported to the server (§4.3, §6.1), not evidence of delivery. **Observed (2026-12-15 re-check of the file):** the three sub-images account for the whole 770,500 bytes (last payload ends `0xBC190`), entropy is that of compressed or code data throughout, and there are no `Freq`, `FR80`, `8018`, `EasyFlash` or `GoveeHomeHard` strings, so no controller image is embedded and the Wi-Fi image cannot reveal the controller's chip family.
 - The controller's own Bluetooth is the likely update route (inferred, as for other Govee lamps whose "BLE" version is the lamp MCU's). A controller DFU tunnelled through MQTT `ptReal` (opaque 20-byte frames, 1.5) cannot be excluded from this image alone, but no such flow exists in the Wi-Fi application's own logic.
 
 ---

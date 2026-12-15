@@ -118,7 +118,7 @@ These are the SDK's development commands left enabled. Nothing gates them except
 - **ROM dump (done):** `08` over `0x00000000–0x0001FFFF` returned the 128 KB boot ROM (`firmware/H60B0_controller_rom_2026-12-15.bin`, git-ignored). §3 gives what it shows; §15 runs it in the simulator.
 - **RAM-only trials (inferred technique):** `07` can place code in free RAM and redirect one of the firmware's RAM function pointers to it. The change disappears at the next power cycle, so a new behaviour (for example a boost mode) can be tried on the real lamp with no flash write.
 - **Security (inferred):** anyone in Bluetooth range who has the public key can read the lamp's stored secrets (Wi-Fi password, bonding keys) and run code on it. Worth knowing; a custom firmware should remove `06–08` after the backup is taken, or gate them behind a button press.
-- **Inferred, H6072:** if its controller uses the same update code (the app treats it the same), `06` is a no-account way to obtain the H6072 controller image. That needs a Bluetooth session with the lamp and nphil's approval.
+- **Inferred, H6072:** if its controller uses the same update code (the app treats it the same), `06` is a no-account way to obtain the H6072 controller image. That needs a Bluetooth session with the lamp and nphil's approval. **Official-source search (2026-12-15, no lamp contact):** the stock H6072 Wi-Fi image contains no controller image, no Freqchip strings and no controller-update UART command, so the controller is not delivered through the Wi-Fi module ([H6072 Wi-Fi §6.8](h6072-wifi.md#68-how-the-controller-chip-is-updated)). The only app route to a controller image is the account-gated `bff-app/v1/devices/upgrade/ble/check` (answers *login required* without a token); the older no-auth `checkVersion` returns an empty offer for H6072 at every version tried (`0.00.00` to `2.04.10`, hardware `3.02.00`). Not obtainable without the owner's Govee login, so no official image exists in `firmware/`.
 
 ## 6. What bricks it, and recovery
 
@@ -210,7 +210,7 @@ Keep the stock frame `55 01 <len:u32le> <cmd> <payload> <sum8>` ([`h60b0-light-c
 - Controller board: exact chip marking, LED and motor driver parts and loads. The H60B0 backup covers 1 MiB; its boot ROM is a separate 128 KiB file.
 - Serial boot on the real board: where the PA2/PA3 pads are, and the real length of the window (§3 derives about 30 ms from the ROM code).
 - Input current per zone and at full bottom white, and the bottom board's temperature.
-- H6072 controller image, LED count and compatibility. No H6072 backup was obtained.
+- H6072 controller image, LED count and compatibility. No H6072 backup was obtained, and no official image is reachable without a Govee account token (see §5 H6072 note). Chip family rests on the app's version mapping only.
 - Whether stock firmware uses UART commands `E0–E7`: **no.** The stock dispatch table at `0x4d788` has 13 commands (`81 82 83 86 87 88 A4 A5 A6 A8 AA AE AB`), so `E0–E3` are free; `E4–E7` are not used by the stock table either.
 
 ## 15. Development environment and patch 2
