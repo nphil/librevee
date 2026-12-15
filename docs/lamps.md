@@ -43,7 +43,7 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 | `switch.<lamp>_ripple_light`, `_side_light`, `_bottom_light` | | yes | Same state model as the zone lights: always agree |
 | `number.<lamp>_ripple_flow` | | yes | Ripple speed 0–100 (0 stops it) |
 | `select.<lamp>_scene` | yes | | Built-in scenes; attributes `categories` = `{category: [scene names]}` and `icons` = `{scene name: picture URL}` (from the cached catalogue only, nothing is fetched for them; not recorded in history). "None" re-sends colour and brightness |
-| `select.<lamp>_diy_scene`, `select.<lamp>_snapshot` | yes | | Saved looks of that kind |
+| `select.<lamp>_diy_scene`, `select.<lamp>_snapshot` | yes | | Saved looks of that kind; attribute `previews` = `{look name: up to 8 [r, g, b]}` (the look's first picture, for the card's tiles) |
 | `select.<lamp>_music_mode`, `switch.<lamp>_music_mode`, `number.<lamp>_music_sensitivity` | yes | | Music mode (unverified, see below) |
 | `button.<lamp>_refresh_scenes` | yes | | Re-download the scene list |
 | `binary_sensor.<lamp>_connected` | yes | | Link state; `host` attribute |

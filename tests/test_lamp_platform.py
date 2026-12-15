@@ -222,6 +222,8 @@ class ServiceTest(PlatformTestCase):
             await self.call("rename_look", "light.test_lamp", name="Mine", new_name="X")
         await self.call("save_look", "light.test_lamp", name="Other", frames=["33 30 02 01"], kind="diy")
         self.assertEqual(self.hass.states.get("select.test_lamp_diy_scene").attributes["options"], ["None", "Other"])
+        shown = self.hass.states.get("select.test_lamp_diy_scene").attributes["previews"]["Other"]  # for the card's tile
+        self.assertTrue(shown and all(len(c) == 3 and all(isinstance(x, int) for x in c) for c in shown), shown)
         await self.call("delete_look", "light.test_lamp", name="Yours")
         self.assertEqual(self.hass.states.get("select.test_lamp_snapshot").attributes["options"], ["None"])
 

@@ -1722,6 +1722,11 @@ const PAL_MOTIONS = [
 ];
 
 // Deterministic picture for items without an image: two hues from the name, or the look's own colours.
+// The integration names saved looks "snapshot" and "diy"; the card says "snap" and "diy".
+function wsItem(item) {
+  return item?.type === "look" && item.kind === "snap" ? { ...item, kind: "snapshot" } : item;
+}
+
 function tileArt(name, colors) {
   if (Array.isArray(colors) && colors.length) {
     const cs = colors.map(readRgbList).filter(Boolean);
@@ -4039,7 +4044,7 @@ class LibreveeLightCard extends HTMLElement {
     }
     this._updateExplore(this._v, true);
     try {
-      const res = await this._hass.callWS({ type: "librevee/palettes/search", source: c.source, sort: c.sort, query: this._ui.q.trim(), tag: c.tag, page: c.page });
+      const res = await this._hass.callWS({ type: "librevee/palettes/search", source: c.source, sort: c.sort, query: this._ui.q.trim(), tag: c.tag, page: c.page - 1 });
       if (req !== c.req) return;
       const items = (Array.isArray(res?.items) ? res.items : []).map(palNorm).filter(Boolean);
       c.items = append ? c.items.concat(items) : items;
@@ -4282,7 +4287,7 @@ class LibreveeLightCard extends HTMLElement {
       body: {
         on: true,
         look: { type: it.kind === "swatches" && s.spread === "bands" ? "bands" : "gradient", colors: cols.map((_, i) => i), spread: "along" },
-        motion: s.motion === "none" ? { type: "none" } : { type: s.motion, speed: Math.round(s.speed), dir: "fwd", depth: 60 },
+        motion: s.motion === "none" ? { type: "none" } : { type: s.motion, speed: Math.round(s.speed), dir: "cw", depth: 60 },
       },
     };
     if (MODELS[this._model].zones) {
@@ -4386,7 +4391,7 @@ class LibreveeLightCard extends HTMLElement {
   _pvItemFromDraft(d) {
     if (d.spec && typeof d.spec === "object" && d.spec.palette) return { type: "spec", spec: d.spec };
     const cols = (d.stops?.length ? d.stops : d.segments.filter(Boolean)).slice(0, 8).map(rgbToHex);
-    return { type: "palette", name: d.name || "", colors: cols, spread: "smooth" };
+    return { type: "palette", name: d.name || "", colors: cols, layout: "smooth" };
   }
 
   // Resolves true (previewing), false (failed, said so) or "unsupported" (the integration has no preview).
@@ -4403,7 +4408,7 @@ class LibreveeLightCard extends HTMLElement {
     this._pvPaint();
     this._update();
     try {
-      const res = await this._pvWs("start", { item, seconds: PREVIEW_SECONDS });
+      const res = await this._pvWs("start", { item: wsItem(item), seconds: PREVIEW_SECONDS });
       if (tok !== this._pvTok || !this._pv) return true;
       const until = this._pvUntil(res?.until);
       this._pv.id = res?.preview_id || null;
@@ -4575,10 +4580,10 @@ class LibreveeLightCard extends HTMLElement {
     else if (v.on && v.scene) item = { type: "scene", name: v.scene };
     else if (v.on && v.look) item = { type: "look", name: v.look.name, kind: v.look.kind };
     if (!item?.type) return null;
-    if (item.type === "scene") return { key: `scene:${item.name}`, params: { scene: item.name } };
-    if (item.type === "look") return { key: `look:${item.kind || ""}:${item.name}`, params: { look: item.name, ...(item.kind ? { kind: item.kind } : {}) } };
-    if (item.type === "spec" && item.spec) return { key: `spec:${JSON.stringify(item.spec)}`, params: { spec: item.spec } };
-    if (item.type === "palette") return { key: `palette:${JSON.stringify(item)}`, params: { palette: item } };
+    if (item.type === "scene") return { key: `scene:${item.name}`, item: { type: "scene", name: item.name } };
+    if (item.type === "look") return { key: `look:${item.kind || ""}:${item.name}`, item: { type: "look", name: item.name, ...(item.kind ? { kind: item.kind } : {}) } };
+    if (item.type === "spec" && item.spec) return { key: `spec:${JSON.stringify(item.spec)}`, item: { type: "spec", spec: item.spec } };
+    if (item.type === "palette") return { key: `palette:${JSON.stringify(item)}`, item };
     return null;
   }
 
@@ -4607,7 +4612,7 @@ class LibreveeLightCard extends HTMLElement {
     let p = cache.get(tgt.key);
     if (!p) {
       p = this._hass
-        .callWS({ type: "librevee/effects/frames", entity_id: this._map.primary, ...tgt.params })
+        .callWS({ type: "librevee/effects/frames", entity_id: this._map.primary, item: wsItem(tgt.item) })
         .then((res) => this._framesNorm(res))
         .catch((err) => {
           if (err?.code === "unknown_command" || err?.code === "not_loaded") this._framesOk = false;
