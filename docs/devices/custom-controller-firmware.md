@@ -201,7 +201,7 @@ Keep the stock frame `55 01 <len:u32le> <cmd> <payload> <sum8>` ([`h60b0-light-c
 
 1. **Emulator first (built, §15).** Load the image in [Unicorn](https://www.unicorn-engine.org/) at `0x01000000`, copy its RAM sections (four copy records at the table `0x0104fb3c`, from file `0x4fb98`, `0x4fc18`, `0x4fc64`, `0x5225c`, plus one zero-fill region `0x20003970–0x20005c3c`), and stub ROM calls by address from the SDK symbol list (the real ROM dump is also loaded for the boot rule and for checking the stubs, §15). Run single functions, not the whole system: the mixer, the zone setter, the LED writer, the UART parser. Compare stock against patched outputs over every input (all CCT values, all zone masks, random frames).
 2. **Checksum tool test:** `govee_crc(stock[0x100:])` must equal `0xE49531FE` (already verified), and a patched image must pass the lamp's own `0x20001868` run in the emulator.
-3. **RAM trial on the lamp** (needs approval): use `07` to install the patch in RAM, measure input current and LED temperature (IR thermometer) for 30 minutes per mode, then power-cycle.
+3. **RAM trial on the lamp: dropped 2026-12-15.** The plan was to install the patch in RAM over Bluetooth (`07`), measure input current and LED temperature for 30 minutes per mode, then power-cycle. No safe RAM area was established, there is no proven recovery and no spare lamp, so the half-built RAM build of `tools/controller_patch.py` was deleted. Rebuild it only if a spare lamp or a test-free recovery route appears.
 4. **Flash** only after the PA2/PA3 recovery path is confirmed on that board.
 5. **After flashing:** confirm the update service works by re-installing the same image; then run 24 hours with effects, streaming and power cycles.
 
