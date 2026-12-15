@@ -181,22 +181,9 @@ Needs owner approval to commission the lamp and to turn on `enable_test_net_dcl`
    - The lamp reboots but still reports `1.06.24`: the image was written but the old slot booted, so the serial rule is wrong for this lamp. **Stop; do not send ESPHome.** Keep the logs.
    - The lamp does not return in 10 minutes: power-cycle it three times and wait. There is no wireless way back. If it stays dead, the stock-identical image failed the boot checks, which would also have doomed an ESPHome image; recovery then needs the wired route.
 
-### H6072: through the Govee HTTP update path (as the heater)
+### H6072: HTTP update path ruled out on stock `2.06.02` (2026-12-15)
 
-Built on the heater's flasher. `tools/ota_and_mqtt_server.py` gained `--sku` (default `H7131`, so heater use is unchanged). Plain HTTP is accepted by the lamp's fetch module for environments 0-2 ([h6072-wifi.md §6.1-6.3](h6072-wifi.md#61-check-observed)); the environment this lamp actually uses is **unknown**.
-
-1. **Before:** record the `scan` reply's `wifiVersionSoft` (expected `2.06.02`) and that lamp, app and cloud work.
-2. **Serve:** on a LAN host, with ports 80, 443 and the MQTT test port free:
-   ```bash
-   python3 tools/ota_and_mqtt_server.py --bind-ip <LAN_IP> --sku H6072 \
-     --fw firmware/H6072_stock_reinstall_test.ota.bin --require-soft 2.06.02 --version-soft 2.06.99
-   ```
-3. **Point the lamp at it:** a temporary DNS override of `app.govee.com` (production) to `<LAN_IP>` on the router. The lamp asks about 3 to 4 minutes after Wi-Fi comes up (power-cycle it to start the clock), then every 4 h. The Govee phone app also uses that name, so keep the window short.
-4. **Expect in the server log:** a `POST .../wifiCheckVersion` with `sku=H6072`, an `OTA OFFER` line, then `GET` with `Range` headers until `size 770500`. If the POST never arrives, the lamp uses another environment or host: no harm, remove the override and stop.
-5. **Then:** the lamp reboots by itself. **Remove the DNS override and stop the server straight away.**
-6. **Pass:** `wifiVersionSoft` reads `2.06.99` and lamp, app and cloud work as before. **Fail** cases are as for the H60B0: the old version after the reboot means the serial rule is wrong (stop), a lamp that never returns means a failed boot check.
-
-Not covered: the lamp's own MQTT update path is not used and would need the cloud.
+**Observed by disassembly (`h6072-wifi.md` §6.1) and confirmed live (zero hits after 5+ min on main LAN with `app.govee.com` redirected):** unlike the H7131 space heater, H6072 Wi-Fi `2.06.02` defaults to **AWS IoT MQTT OTA** (TLS verified against Amazon Root CA 1). The HTTP `wifiCheckVersion` task (`0x9b022308`) is gated behind RAM byte `0x10008417`, which is set **only** if AWS IoT MQTT explicitly replies with `"channelType": 0` (`channelRollback true`, `0x9b02b8a6`). Its only other caller (`0x9b021eec`, factory test mode) calls `0x9b0332c4(1)` which forces `iot_env = 3` (HTTPS to `factory-device.govee.com`, also verified against Amazon Root CA 1). **Consequence:** replacing stock `2.06.02` on the H6072 Wi-Fi chip cannot be done via the H7131 DNS-override method; it requires wired serial flashing (which also yields a complete pre-flash 2 MB backup and recovery).
 
 ## H6072 build
 
