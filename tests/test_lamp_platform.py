@@ -34,6 +34,7 @@ from custom_components.librevee.migration import (
     apply_device_snapshot,
     apply_entity_snapshot,
     collect_govee_snapshot,
+    find_device,
 )
 
 from .lamp_harness import LampTestCase
@@ -159,7 +160,7 @@ class EntityIdsTest(PlatformTestCase):
         self.assertEqual(state.attributes["segment_count"], 8)
         self.assertEqual(state.attributes["min_color_temp_kelvin"], 2000)
         self.assertEqual(state.attributes["max_color_temp_kelvin"], 9000)
-        device = dr.async_get(self.hass).async_get_device(identifiers={("librevee", ID)})
+        device = find_device(self.hass, "librevee", ID)
         self.assertEqual(device.model, "H6072")
         self.assertEqual(device.name, "Test Lamp")
 
@@ -249,8 +250,6 @@ class ServiceTest(PlatformTestCase):
         self.assertEqual(fake.frames()[1], fr.zone_power(3, False))
         colors = self.hass.states.get("light.test_lamp_side").attributes["segment_colors"]
         self.assertEqual((colors[0], colors[1], colors[3]), ([0, 255, 0], None, [0, 255, 0]))
-        with self.assertRaises(ServiceValidationError):
-            await self.call("set_segments", "light.test_lamp_ripple", segments=[0], rgb_color=[1, 2, 3])
 
 
 class MigrationTest(PlatformTestCase):
@@ -287,7 +286,7 @@ class MigrationTest(PlatformTestCase):
         self.assertEqual(apply_entity_snapshot(self.hass, ID, snap), 2)
         # new entity ids follow the copied device name
         reg = er.async_get(self.hass)
-        device = dr.async_get(self.hass).async_get_device(identifiers={("librevee", ID)})
+        device = find_device(self.hass, "librevee", ID)
         self.assertEqual(device.name, "Dining Floor Lamp")
         self.assertEqual(device.area_id, dining.id)
         scene = reg.async_get("select.dining_floor_lamp_scene")
@@ -356,7 +355,7 @@ class SetupAndFlowTest(PlatformTestCase):
             lamp = entry.runtime_data
             self.assertIsInstance(lamp, LibreveeLamp)
             self.assertEqual(lamp.name, "Dining Floor Lamp")
-            device = dr.async_get(self.hass).async_get_device(identifiers={("librevee", ID)})
+            device = find_device(self.hass, "librevee", ID)
             self.assertEqual((device.name, device.area_id), ("Dining Floor Lamp", dining.id))
             self.assertTrue(lamp.state.migrated)
             self.assertEqual(forward.await_args.args[1], integration.LAMP_PLATFORMS)

@@ -10,7 +10,9 @@ Code: `custom_components/librevee/` (`lan.py`, `frames.py`, `lamp.py`, `scenes.p
 
 - **Name:** the device name is what entity ids are made from (`light.<name>`, `select.<name>_scene`, ...). If the old `govee` integration still has a device with the same identifier, its name (user-set name wins), area and any user-set entity names and icons are offered/copied on first setup. This happens once and sends nothing to the lamp.
 - **Options:** status check interval (default 30 s) and, for the H6072, the number of segments (1 to 8, default 8).
-- **IP changes:** while a lamp is silent, Librevee scans again every 60 s and follows it to a new address.
+- **IP changes:** while a lamp is silent, Librevee scans again every 60 s and follows it to a new address. A scan reply is matched by **device id**, so a lamp that moved is found even if its old address now belongs to another device.
+- **Entity ids:** they are fixed to the old Govee ones (`light.<name>`, `light.<name>_side`, `switch.<name>_side_light`, ...; `lamp_entity_specs()` in `models.py` is the full list). Librevee creates the registry entries with those ids itself before the platforms add entities, so an assigned area or Home Assistant's newer naming (2026.12 adds the area) never changes them. Ids you rename later are left alone. If an id is still held by something else (typically the old Govee entities), Librevee does **not** fall back to `_2`: it logs a warning, raises a Repairs notice (`entity_ids_taken`) and fixes the id on the next reload once the other entity is gone.
+- **Port 4002:** the shared UDP client opens both sockets or none. If the port cannot be bound (another program uses it exclusively) a configured lamp stays in "retrying" (`ConfigEntryNotReady`) and the config flow says it cannot listen (`cannot_listen`) instead of showing an empty list.
 
 ## How state works
 
@@ -24,8 +26,10 @@ The lamp only reports power, brightness and colour (`devStatus`), and the H60B0 
 
 ## LAN layer
 
+- **Identity:** a lamp only counts as connected, and receives commands, after a scan reply from its address carried **its own device id** (`devStatus` replies carry no id). Until then only identity probes (unicast scans) and status requests go out and queued commands wait. A reply with another id disconnects the lamp and pauses writes. Every 10th status poll re-checks the id, and a lost lamp must prove itself again.
+- One shared client serves all lamps; acquiring/releasing it and creating the looks store are serialised by locks, and the client is published only after it started.
 - Discovery: multicast `239.255.255.250:4001` plus unicast scans to known IPs; replies on `4002`.
-- Commands go to `<ip>:4003`. One queue per lamp: at least **150 ms** between messages, at most **12 frames** per `ptReal` message (longer lists are split), a newer queued item with the same key replaces the older one (and queues last), so slider drags do not pile up.
+- Commands go to `<ip>:4003`. One queue per lamp: at least **150 ms** between messages, at most **12 frames** per `ptReal` message (longer lists are split), a newer queued item with the same key replaces the older one (and queues last), so slider drags do not pile up. Keys are per kind of change (colour, brightness, or colour + brightness together, per zone), so a colour-only update never replaces a queued colour + brightness one; changes that include a power frame are never replaced.
 - `devStatus` every 30 s and about 1 s after each command.
 
 ## Entities
@@ -51,13 +55,19 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 
 ## Scenes
 
-The scene list comes from Govee's public light-effect library (the one the app uses), fetched once per SKU and cached in `.storage/librevee.scenes_<sku>`. Scenes then work **offline from the cache**. When the cache is empty Librevee tries one download in the background; `button.<lamp>_refresh_scenes` re-fetches (on failure the cache is kept). A scene is played by an `a3` data stream followed by `33 05 04 <code>`, sent as one `ptReal` message when it fits.
+The scene list comes from Govee's public light-effect library (the one the app uses), fetched once per SKU and cached in `.storage/librevee.scenes_<sku>`. Scenes then work **offline from the cache**. When the cache is empty Librevee tries one download in the background; `button.<lamp>_refresh_scenes` re-fetches (on failure the cache is kept). A scene is played by an `a3` data stream followed by `33 05 04 <code>`, sent as one `ptReal` message when it fits. An unknown scene name (or one that cannot be built) is rejected with `ServiceValidationError` **before** anything is sent or the lamp is switched on.
 
 ## Looks (saved states and DIY effects)
 
 A look is a named list of raw frames, stored in `.storage/librevee.looks` per lamp and kind (`snapshot` or `diy`) and shown in `select.<lamp>_snapshot` / `select.<lamp>_diy_scene` and in the light's `looks` attribute. This is the same idea as the app's snapshot, which is simply a list of ordinary commands.
 
+- **Applying a look updates the model.** The frames are read back into the state (master brightness, zone power with the lamp's two-of-three rule, ripple speed, ring/segment colours, kelvin and brightness; H6072 segment colour/brightness), so the entities show what the look did. Fields a look does not mention keep their value. A frame Librevee cannot read makes the affected state unknown (H60B0 zone power becomes unknown, H6072 segments are cleared) rather than guessed. Scene data and music frames are ignored.
+- **Segments are saved faithfully.** Each segment keeps its own colour *or* colour temperature and its own brightness (both models). `from_current` rebuilds them: the whole-lamp/zone colour first, then grouped per-segment colour and brightness frames. A later whole-lamp or whole-zone colour clears the per-segment colours; a zone brightness change clears the per-segment brightness.
+
 ## Services (domain `librevee`, target: a lamp light entity)
+
+Each service runs **once per lamp**, however many of its lights are targeted (for example a device target). Targeting the heater's night light gives a `ServiceValidationError`.
+
 
 | Service | Fields | Does |
 | --- | --- | --- |
@@ -65,7 +75,7 @@ A look is a named list of raw frames, stored in `.storage/librevee.looks` per la
 | `apply_look` | `name`, `kind` | Plays a saved look |
 | `rename_look` | `name`, `new_name`, `kind` | Renames |
 | `delete_look` | `name`, `kind` | Deletes |
-| `set_segments` | `segments` (0-based list), one of `rgb_color` / `color_temp_kelvin`, optional `brightness_pct` | H6072: target the lamp light. H60B0: target the **side** light |
+| `set_segments` | `segments` (0-based list), one of `rgb_color` / `color_temp_kelvin`, optional `brightness_pct` | Goes to the lamp's segmented light (H6072: the lamp light; H60B0: the side ring) whichever of the lamp's lights you target |
 | `send_frames` | `frames` (hex list) | Advanced: send raw frames, paced and batched. A frame is 20 bytes; up to 19 bytes are padded and get the XOR checksum added |
 
 ## Verified and unverified

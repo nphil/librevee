@@ -27,6 +27,8 @@ from custom_components.librevee.room_sensor import (
     room_temperature_c,
 )
 
+from .lamp_harness import load_registries
+
 CLIMATE = "climate.plant_room_spacey"
 ROOM = "sensor.plant_room_smart_temperature"
 ACTION = "plant_room_spacey_set_room_temperature"
@@ -37,8 +39,7 @@ class RoomSensorTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         hass = HomeAssistant(self._tmp.name)
-        for registry in (fr, lr, ar, dr, er):
-            await registry.async_load(hass)
+        await load_registries(hass)
         hass.set_state(CoreState.running)
         self.hass = hass
 

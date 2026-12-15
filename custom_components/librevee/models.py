@@ -38,3 +38,31 @@ MODELS: dict[str, LampModel] = {
     "H6072": LampModel("H6072", "Lyra floor lamp", 2000, 9000, False, _H6072_MUSIC),
     "H60B0": LampModel("H60B0", "Uplighter floor lamp", 2700, 6500, True, _H60B0_MUSIC),
 }
+
+
+def lamp_entity_specs(model: LampModel) -> list[tuple[str, str, str]]:
+    """Every entity a lamp gets: (domain, unique-id key, entity-id suffix).
+
+    The entity id is `<domain>.<device name slug>` plus `_<suffix>`; these are the ids the
+    old `govee` integration used, which automations and scripts refer to. Kept next to the
+    platforms' keys by a test that compares them with the real entity ids.
+    """
+    specs = [
+        ("light", "light", ""),
+        ("select", "scene", "scene"),
+        ("select", "diy_scene", "diy_scene"),
+        ("select", "snapshot", "snapshot"),
+        ("select", "music_mode", "music_mode"),
+        ("switch", "music_mode", "music_mode"),
+        ("number", "music_sensitivity", "music_sensitivity"),
+        ("button", "refresh_scenes", "refresh_scenes"),
+        ("binary_sensor", "connected", "connected"),
+        ("sensor", "wifi_firmware", "wi_fi_firmware"),
+        ("sensor", "controller_firmware", "controller_firmware"),
+    ]
+    if model.zones:
+        for zone in ZONES:
+            specs.append(("light", zone, zone))
+            specs.append(("switch", f"{zone}_light", f"{zone}_light"))
+        specs.append(("number", "ripple_flow", "ripple_flow"))
+    return specs

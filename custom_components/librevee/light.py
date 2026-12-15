@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from homeassistant.components.light import (
@@ -14,9 +16,10 @@ from homeassistant.components.light import (
     LightEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_platform
+from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 import voluptuous as vol
 
@@ -108,48 +111,63 @@ def _async_setup_lamp(lamp: LibreveeLamp, async_add_entities: AddEntitiesCallbac
     async_add_entities(entities)
 
     platform = entity_platform.async_get_current_platform()
-    platform.async_register_entity_service(
-        "set_segments",
-        {
+    kinds = vol.Optional("kind", default=KIND_SNAPSHOT)
+    services: dict[str, dict[Any, Any]] = {
+        "set_segments": {
             vol.Required("segments"): vol.All(cv.ensure_list, [vol.All(vol.Coerce(int), vol.Range(min=0))]),
             vol.Exclusive("rgb_color", "colour"): _RGB,
             vol.Exclusive("color_temp_kelvin", "colour"): vol.All(vol.Coerce(int), vol.Range(min=1000, max=10000)),
             vol.Optional("brightness_pct"): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
         },
-        "async_set_segments",
-    )
-    platform.async_register_entity_service(
-        "send_frames", {vol.Required("frames"): _FRAMES}, "async_send_frames"
-    )
-    platform.async_register_entity_service(
-        "save_look",
-        {
+        "send_frames": {vol.Required("frames"): _FRAMES},
+        "save_look": {
             vol.Required("name"): cv.string,
             vol.Exclusive("frames", "source"): _FRAMES,
             vol.Exclusive("from_current", "source"): cv.boolean,
-            vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS),
+            kinds: vol.In(KINDS),
         },
-        "async_save_look",
-    )
-    platform.async_register_entity_service(
-        "apply_look",
-        {vol.Required("name"): cv.string, vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS)},
-        "async_apply_look",
-    )
-    platform.async_register_entity_service(
-        "rename_look",
-        {
+        "apply_look": {vol.Required("name"): cv.string, kinds: vol.In(KINDS)},
+        "rename_look": {
             vol.Required("name"): cv.string,
             vol.Required("new_name"): cv.string,
-            vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS),
+            kinds: vol.In(KINDS),
         },
-        "async_rename_look",
-    )
-    platform.async_register_entity_service(
-        "delete_look",
-        {vol.Required("name"): cv.string, vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS)},
-        "async_delete_look",
-    )
+        "delete_look": {vol.Required("name"): cv.string, kinds: vol.In(KINDS)},
+    }
+    for name, schema in services.items():
+        platform.async_register_entity_service(name, schema, _lamp_service(f"async_{name}"))
+
+
+# Services act on a whole lamp. A device with several lights, or several lights of one lamp, may
+# be targeted: the first light of each lamp does the work, the others do nothing.
+_HANDLED_CALLS: deque[tuple[ServiceCall, set[str]]] = deque(maxlen=32)
+
+
+def _first_for_lamp(call: ServiceCall, lamp: LibreveeLamp) -> bool:
+    for seen_call, lamps in _HANDLED_CALLS:
+        if seen_call is call:
+            break
+    else:
+        lamps = set()
+        _HANDLED_CALLS.append((call, lamps))
+    if lamp.device_id in lamps:
+        return False
+    lamps.add(lamp.device_id)
+    return True
+
+
+def _lamp_service(method: str) -> Callable[[Entity, ServiceCall], Awaitable[None]]:
+    async def handler(entity: Entity, call: ServiceCall) -> None:
+        if not isinstance(entity, _LampServices):
+            raise ServiceValidationError(
+                f"{entity.entity_id} is not a lamp light; this service only works on Govee lamp lights"
+            )
+        if not _first_for_lamp(call, entity.lamp):
+            return
+        data = {k: v for k, v in call.data.items() if k not in cv.ENTITY_SERVICE_FIELDS}
+        await getattr(entity, method)(**data)
+
+    return handler
 
 
 def _brightness_pct(kwargs: dict[str, Any]) -> int | None:
@@ -166,10 +184,6 @@ class _LampServices:
     """Entity services shared by the lamp's lights (they act on the whole lamp)."""
 
     lamp: LibreveeLamp
-    _segment_zone: str | None = None
-
-    def _segment_target_ok(self) -> bool:
-        return self.lamp.segmented_zone == self._segment_zone
 
     async def async_set_segments(
         self,
@@ -178,12 +192,6 @@ class _LampServices:
         color_temp_kelvin: int | None = None,
         brightness_pct: int | None = None,
     ) -> None:
-        if not self._segment_target_ok():
-            target = self.lamp.segmented_zone
-            raise ServiceValidationError(
-                "Segments live on the "
-                + (f"{ZONE_NAMES[target]} light of this lamp" if target else "main light of this lamp")
-            )
         await self.lamp.async_set_segments(
             segments, rgb=rgb_color, kelvin=color_temp_kelvin, brightness_pct=brightness_pct
         )
@@ -236,7 +244,6 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
         self._attr_max_color_temp_kelvin = lamp.model.max_kelvin
         # The H6072 reports power/brightness/colour; the H60B0 does not, so it is "last set".
         self._attr_assumed_state = lamp.model.zones
-        self._segment_zone = None
 
     @property
     def is_on(self) -> bool | None:
@@ -280,10 +287,14 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             attrs["zones"] = self.lamp.zone_attributes()
         else:
             attrs["segment_count"] = self.lamp.segment_count
-            attrs["segment_colors"] = s.segments
+            attrs["segment_colors"] = self.lamp.segment_colors()
         return attrs
 
     async def async_turn_on(self, **kwargs: Any) -> None:
+        effect = kwargs.get(ATTR_EFFECT)
+        scene = effect not in (None, "off", "None") and ATTR_EFFECT in kwargs
+        if scene:
+            self.lamp.check_scene(effect)  # unknown scene: fail before anything is queued
         kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
         await self.lamp.async_turn_on(
             brightness_pct=_brightness_pct(kwargs),
@@ -291,11 +302,10 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             kelvin=kelvin,
         )
         if ATTR_EFFECT in kwargs:
-            effect = kwargs[ATTR_EFFECT]
-            if effect in (None, "off", "None"):
-                await self.lamp.async_clear_effect()
-            else:
+            if scene:
                 await self.lamp.async_apply_scene(effect)
+            else:
+                await self.lamp.async_clear_effect()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.lamp.async_turn_off()
@@ -310,7 +320,6 @@ class LibreveeZoneLight(_LampServices, LampEntity, LightEntity):
     def __init__(self, lamp: LibreveeLamp, zone: str) -> None:
         super().__init__(lamp, zone, ZONE_NAMES[zone])
         self.zone = zone
-        self._segment_zone = zone
         self._attr_min_color_temp_kelvin = 2700
         self._attr_max_color_temp_kelvin = 6500
         self._attr_supported_color_modes = (
@@ -348,7 +357,7 @@ class LibreveeZoneLight(_LampServices, LampEntity, LightEntity):
         attrs: dict[str, Any] = {"state_source": "last_set", "zone": self.lamp.zone_attributes()[self.zone]}
         if self.zone == self.lamp.segmented_zone:
             attrs["segment_count"] = self.lamp.segment_count
-            attrs["segment_colors"] = self.lamp.state.segments
+            attrs["segment_colors"] = self.lamp.segment_colors()
         return attrs
 
     async def async_turn_on(self, **kwargs: Any) -> None:

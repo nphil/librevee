@@ -77,6 +77,40 @@ class ZoneState:
 
 
 @dataclass
+class SegmentState:
+    """One segment's own colour (RGB or a white temperature) and brightness; None: not set."""
+
+    rgb: Rgb | None = None
+    kelvin: int | None = None
+    brightness: int | None = None
+
+    def shade(self) -> Rgb | None:
+        if self.kelvin is not None:
+            return approx_rgb(self.kelvin)
+        return self.rgb
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "rgb": None if self.rgb is None else list(self.rgb),
+            "kelvin": self.kelvin,
+            "brightness": self.brightness,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> SegmentState:
+        if data is None:
+            return cls()
+        if isinstance(data, list):  # the first versions stored a bare [r, g, b]
+            return cls(rgb=(int(data[0]), int(data[1]), int(data[2])))
+        rgb = data.get("rgb")
+        return cls(
+            rgb=None if rgb is None else (int(rgb[0]), int(rgb[1]), int(rgb[2])),
+            kelvin=data.get("kelvin"),
+            brightness=data.get("brightness"),
+        )
+
+
+@dataclass
 class LampState:
     power: bool | None = None
     brightness: int = 100
@@ -88,8 +122,9 @@ class LampState:
     music_on: bool = False
     music_mode: str | None = None
     music_sensitivity: int = 50
-    segments: list[list[int] | None] = field(default_factory=list)
+    segments: list[SegmentState] = field(default_factory=list)
     migrated: bool = False  # the old `govee` names/areas were already copied
+    pending_ids: dict[str, str] = field(default_factory=dict)  # unique id -> legacy entity id not free yet
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -103,8 +138,9 @@ class LampState:
             "music_on": self.music_on,
             "music_mode": self.music_mode,
             "music_sensitivity": self.music_sensitivity,
-            "segments": self.segments,
+            "segments": [seg.as_dict() for seg in self.segments],
             "migrated": self.migrated,
+            "pending_ids": self.pending_ids,
         }
 
     @classmethod
@@ -121,8 +157,9 @@ class LampState:
         state.music_on = bool(data.get("music_on", False))
         state.music_mode = data.get("music_mode")
         state.music_sensitivity = int(data.get("music_sensitivity", state.music_sensitivity))
-        state.segments = list(data.get("segments") or [])
+        state.segments = [SegmentState.from_dict(v) for v in (data.get("segments") or [])]
         state.migrated = bool(data.get("migrated", False))
+        state.pending_ids = dict(data.get("pending_ids") or {})
         return state
 
 
@@ -171,6 +208,7 @@ class LibreveeLamp:
         self._lan = LanLamp(
             client,
             host,
+            device_id=device_id,
             poll_interval=float(
                 self.options.get(CONF_POLL_INTERVAL, DEFAULT_LAMP_POLL_INTERVAL_S)
             ),
@@ -217,7 +255,7 @@ class LibreveeLamp:
             if s.zones["bottom"].kelvin is None:
                 s.zones["bottom"].kelvin = self.model.min_kelvin
         count = self.segment_count
-        s.segments = (list(s.segments) + [None] * count)[:count]
+        s.segments = (list(s.segments) + [SegmentState() for _ in range(count)])[:count]
         if s.music_mode not in self.model.music_modes:
             s.music_mode = self.model.music_modes[0]
 
@@ -303,9 +341,21 @@ class LibreveeLamp:
 
     @callback
     def _handle_seen(self, device: LanDevice) -> None:
-        if device.device_id == self.device_id and device.versions != self.versions:
+        if device.device_id != self.device_id:
+            return
+        if device.versions != self.versions:
             self.versions = dict(device.versions)
             async_dispatcher_send(self.hass, self.signal)
+        if device.ip != self.host and not self.connected:
+            self._adopt_host(device.ip)  # the id matched: the lamp has a new address
+
+    def _adopt_host(self, ip: str) -> None:
+        _LOGGER.info("%s moved from %s to %s", self.name, self.host, ip)
+        self.host = ip
+        self._lan.set_ip(ip)
+        self._lan.request_status()
+        if self._on_host_changed is not None:
+            self._on_host_changed(ip)
 
     async def _async_rediscover(self) -> None:
         """While the lamp is silent, look for it: it may have a new IP address."""
@@ -315,13 +365,8 @@ class LibreveeLamp:
                 return
             found = await self._client.async_scan(3.0, [self.host])
             device = found.get(self.device_id)
-            if device is not None and device.ip != self.host:
-                _LOGGER.info("%s moved from %s to %s", self.name, self.host, device.ip)
-                self.host = device.ip
-                self._lan.set_ip(device.ip)
-                self._lan.request_status()
-                if self._on_host_changed is not None:
-                    self._on_host_changed(device.ip)
+            if device is not None and device.ip != self.host and not self.connected:
+                self._adopt_host(device.ip)
 
     async def _async_fetch_quietly(self) -> None:
         try:
@@ -364,6 +409,7 @@ class LibreveeLamp:
             if rgb is not None or kelvin is not None:
                 s.rgb, s.kelvin = (rgb, None) if rgb is not None else (s.rgb, kelvin)
                 self._lan.send_message(msg_color(s.rgb, s.kelvin), key="color")
+                self._clear_segments(colours=True)  # a whole-lamp colour replaces segment colours
                 s.active = None
                 self._leave_music()
         self.commit()
@@ -389,15 +435,23 @@ class LibreveeLamp:
     def _play(self, kind: str, name: str, frames: list[bytes]) -> None:
         self._ensure_power()
         self._lan.send_frames(frames, key="look")
+        self._interpret_frames(frames)
         self.state.active = {"kind": kind, "name": name}
         self._leave_music()
         self.commit()
 
-    async def async_apply_scene(self, name: str) -> None:
+    def check_scene(self, name: str) -> list[bytes]:
+        """The frames of a scene, or `ServiceValidationError`: call before changing anything."""
         scene = self.catalogue.get(name)
         if scene is None:
             raise ServiceValidationError(f"Unknown scene {name!r}")
-        self._play("scene", name, scene.frames())
+        try:
+            return scene.frames()
+        except ValueError as err:
+            raise ServiceValidationError(f"Scene {name!r} cannot be played: {err}") from err
+
+    async def async_apply_scene(self, name: str) -> None:
+        self._play("scene", name, self.check_scene(name))
 
     async def async_apply_look(self, kind: str, name: str) -> None:
         frames = self.looks.frames(self.device_id, kind, name)
@@ -440,26 +494,54 @@ class LibreveeLamp:
                 out.extend(self._zone_color_frames(zone, z.rgb, z.kelvin, z.brightness))
             if s.zones["ripple"].on is not None:
                 out.append(fr.ripple_speed(s.ripple_speed))
+            if s.zones["side"].on is True:
+                out.extend(self._segment_override_frames())
         else:
             out.extend(self._segment_snapshot())
         if len(out) < 2:
             raise ServiceValidationError("Nothing to save yet: this lamp has no last-set look")
         return out
 
+    def _clear_segments(self, *, colours: bool = False, levels: bool = False) -> None:
+        for seg in self.state.segments:
+            if colours:
+                seg.rgb = seg.kelvin = None
+            if levels:
+                seg.brightness = None
+
+    def segment_colors(self) -> list[list[int] | None]:
+        """Segment colours for the light attributes (a white temperature shows as its RGB)."""
+        return [None if (c := seg.shade()) is None else list(c) for seg in self.state.segments]
+
+    def _segment_override_frames(self) -> list[bytes]:
+        """Frames that give single segments their own colour/white and brightness."""
+        colours: dict[tuple[Rgb | None, int | None], list[int]] = {}
+        levels: dict[int, list[int]] = {}
+        for index, seg in enumerate(self.state.segments):
+            if seg.kelvin is not None:
+                colours.setdefault((None, seg.kelvin), []).append(index)
+            elif seg.rgb is not None:
+                colours.setdefault((seg.rgb, None), []).append(index)
+            if seg.brightness is not None:
+                levels.setdefault(seg.brightness, []).append(index)
+        out: list[bytes] = []
+        for (rgb, kelvin), indices in colours.items():
+            mask = self.segment_mask(indices)
+            if self.model.zones:
+                out.append(fr.side_color(approx_rgb(kelvin) if kelvin else rgb or (0, 0, 0), kelvin, mask))
+            else:
+                out.append(self._h6072_color_frame(rgb or (0, 0, 0), kelvin, mask))
+        for pct, indices in levels.items():
+            mask = self.segment_mask(indices)
+            out.append(
+                fr.side_brightness(pct, mask) if self.model.zones else fr.segments_brightness(pct, mask)
+            )
+        return out
+
     def _segment_snapshot(self) -> list[bytes]:
         s = self.state
-        mask_all = self.all_segments_mask
-        base = (s.rgb, s.kelvin)
-        groups: dict[Rgb, list[int]] = {}
-        for index, colour in enumerate(s.segments):
-            if colour is not None:
-                groups.setdefault((colour[0], colour[1], colour[2]), []).append(index)
-        out: list[bytes] = []
-        if not groups:
-            out.append(self._h6072_color_frame(base[0], base[1], mask_all))
-        for rgb, indices in groups.items():
-            out.append(self._h6072_color_frame(rgb, None, self.segment_mask(indices)))
-        return out
+        out = [self._h6072_color_frame(s.rgb, s.kelvin, self.all_segments_mask)]
+        return out + self._segment_override_frames()
 
     def _h6072_color_frame(self, rgb: Rgb, kelvin: int | None, mask: int) -> bytes:
         white = approx_rgb(kelvin) if kelvin else (0, 0, 0)
@@ -508,6 +590,134 @@ class LibreveeLamp:
 
     async def async_send_frames(self, frames: list[bytes]) -> None:
         self._lan.send_frames(frames)
+        self._interpret_frames(frames)
+        self.state.active = None
+        self.commit()
+
+    # -- model update from raw frames (looks, raw sends) ---------------------------------
+
+    def _interpret_frames(self, frames: list[bytes]) -> None:
+        """Bring the model in line with what these frames do to the lamp.
+
+        Frames only change the fields they name; what they do not mention keeps its value. A
+        frame we cannot read may have changed anything: then zone power (H60B0) or the segment
+        settings (H6072) become unknown.
+        """
+        understood = all([self._interpret_frame(f) for f in frames])
+        if not understood:
+            if self.model.zones:
+                for zone in self.state.zones.values():
+                    zone.on = None
+            else:
+                self.state.segments = [SegmentState() for _ in self.state.segments]
+
+    def _interpret_frame(self, f: bytes) -> bool:
+        s = self.state
+        if f[0] in (0xA3, 0xAA) or f[:3] in (b"\x33\x05\x04", b"\x33\x05\x13"):
+            return True  # scene data / scene select / keep-alive / music: no readable fields
+        if f[:2] == b"\x33\x04":
+            s.brightness = max(1, min(100, f[2]))
+            return True
+        if f[:2] == b"\x33\x01":
+            s.power = bool(f[2])
+            return True
+        if self.model.zones:
+            return self._interpret_zone_frame(f)
+        return self._interpret_lyra_frame(f)
+
+    def _interpret_zone_frame(self, f: bytes) -> bool:
+        s = self.state
+        if f[:2] == b"\x33\x30":
+            zone = next((k for k, v in ZONE_IDS.items() if v == f[2]), None)
+            if zone is None:
+                return False
+            s.zones[zone].on = bool(f[3])
+            if f[3]:
+                s.zones[ZONE_ON_TURNS_OFF[zone]].on = False
+            return True
+        if f[:3] != b"\x33\x05\x2c":
+            return False
+        zid, op = f[3], f[4]
+        if zid == fr.ZONE_RIPPLE:
+            z = s.zones["ripple"]
+            if op == 1:
+                z.rgb = (f[5], f[6], f[7])
+                z.kelvin = int.from_bytes(f[8:10], "big") or None
+            elif op == 2:
+                z.brightness = max(1, min(100, f[5]))
+            elif op == 3:
+                s.ripple_speed = min(100, f[5])
+            else:
+                return False
+            return True
+        if zid == fr.ZONE_BOTTOM:
+            z = s.zones["bottom"]
+            if op == 1:
+                z.kelvin = int.from_bytes(f[5:7], "big") or z.kelvin
+            elif op == 2:
+                z.brightness = max(1, min(100, f[5]))
+            else:
+                return False
+            return True
+        if zid == fr.ZONE_SIDE:
+            z = s.zones["side"]
+            if op == 1:
+                rgb, kelvin = (f[5], f[6], f[7]), int.from_bytes(f[8:10], "big") or None
+                indices = fr.side_mask_indices(f[10], len(s.segments))
+                if len(indices) == len(s.segments):
+                    z.rgb, z.kelvin = rgb, kelvin
+                    self._clear_segments(colours=True)
+                else:
+                    for i in indices:
+                        s.segments[i].rgb, s.segments[i].kelvin = (None, kelvin) if kelvin else (rgb, None)
+            elif op == 2:
+                pct = max(1, min(100, f[5]))
+                indices = fr.side_mask_indices(f[6], len(s.segments))
+                if len(indices) == len(s.segments):
+                    z.brightness = pct
+                    self._clear_segments(levels=True)
+                else:
+                    for i in indices:
+                        s.segments[i].brightness = pct
+            else:
+                return False
+            return True
+        if zid == 5:  # the app's per-slot form of the side ring (9 slots, we model the first 8)
+            if op == 3 and 1 <= f[5] <= 3:
+                for j in range(4):
+                    slot = (f[5] - 1) * 4 + j
+                    if slot < len(s.segments):
+                        s.segments[slot].rgb = (f[6 + 3 * j], f[7 + 3 * j], f[8 + 3 * j])
+                        s.segments[slot].kelvin = None
+                return True
+            if op == 2:
+                for slot, seg in enumerate(s.segments):
+                    seg.brightness = max(1, min(100, f[5 + slot]))
+                return True
+        return False
+
+    def _interpret_lyra_frame(self, f: bytes) -> bool:
+        s = self.state
+        if f[:3] != b"\x33\x05\x15":
+            return False
+        indices = fr.lyra_mask_indices(f[12] if f[3] == 1 else f[5], len(s.segments))
+        if f[3] == 1:
+            rgb, kelvin = (f[4], f[5], f[6]), int.from_bytes(f[7:9], "big") or None
+            if len(indices) == len(s.segments):
+                if kelvin:
+                    s.kelvin = max(self.model.min_kelvin, min(self.model.max_kelvin, kelvin))
+                else:
+                    s.rgb, s.kelvin = rgb, None
+                self._clear_segments(colours=True)
+            else:
+                for i in indices:
+                    s.segments[i].rgb, s.segments[i].kelvin = (None, kelvin) if kelvin else (rgb, None)
+            return True
+        if f[3] == 2:
+            for i in indices:
+                s.segments[i].brightness = max(1, min(100, f[4]))
+            return True
+        return False
 
     # -- zones (H60B0) -----------------------------------------------------------------
 
@@ -550,6 +760,7 @@ class LibreveeLamp:
         if kelvin is not None:
             kelvin = max(2700, min(6500, int(kelvin)))
             rgb = None
+        recolour = rgb is not None or kelvin is not None
         frames: list[bytes] = []
         if on is False:
             frames.append(fr.zone_power(ZONE_IDS[zone], False))
@@ -567,7 +778,7 @@ class LibreveeLamp:
                 z.kelvin = kelvin
             if brightness_pct is not None:
                 z.brightness = max(1, min(100, int(brightness_pct)))
-            if rgb is not None or kelvin is not None:
+            if recolour:
                 frames.extend(
                     self._zone_color_frames(
                         zone, z.rgb, z.kelvin, z.brightness if brightness_pct is not None else None
@@ -575,10 +786,20 @@ class LibreveeLamp:
                 )
             elif brightness_pct is not None:
                 frames.extend(self._zone_color_frames(zone, z.rgb, z.kelvin, z.brightness)[-1:])
-        # Only colour/brightness-only updates may replace each other (slider drags); anything
-        # that carries the zone's on/off frame must always arrive.
+            if zone == "side":  # a whole-ring change replaces what single segments had
+                if recolour:
+                    self._clear_segments(colours=True)
+                if brightness_pct is not None:
+                    self._clear_segments(levels=True)
+        s.active = None
+        # Only operations that fully replace each other share a key (slider drags). A frame list
+        # that carries the zone's on/off frame is never replaced, and colour+brightness must not
+        # be swallowed by a later colour-only update.
         has_power = any(f[:2] == b"\x33\x30" for f in frames)
-        part = "color" if rgb is not None or kelvin is not None else "brightness"
+        if recolour and brightness_pct is not None:
+            part = "color+brightness"
+        else:
+            part = "color" if recolour else "brightness"
         self._lan.send_frames(frames, key=None if has_power else f"zone-{zone}-{part}")
         self.commit()
 
@@ -623,10 +844,13 @@ class LibreveeLamp:
                 out.append(fr.segments_brightness(brightness_pct, mask))
         self._ensure_power()
         self._lan.send_frames(out)
-        if shade is not None:
-            for i in segments:
-                self.state.segments[i] = list(shade)
-            self.state.active = None
+        for i in segments:
+            seg = self.state.segments[i]
+            if shade is not None:
+                seg.rgb, seg.kelvin = (None, kelvin) if kelvin else (rgb, None)
+            if brightness_pct is not None:
+                seg.brightness = max(1, min(100, int(brightness_pct)))
+        self.state.active = None
         self._leave_music()
         self.commit()
 

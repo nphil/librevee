@@ -67,6 +67,16 @@ def lyra_segment_mask(indices: list[int]) -> int:
     return mask
 
 
+def side_mask_indices(mask: int, count: int = 8) -> list[int]:
+    """Inverse of `side_segment_mask`."""
+    return [i for i in range(count) if mask >> i & 1]
+
+
+def lyra_mask_indices(mask: int, count: int = 8) -> list[int]:
+    """Inverse of `lyra_segment_mask`."""
+    return [i for i in range(count) if mask >> (7 - i) & 1]
+
+
 def parse_frame(text: str) -> bytes:
     """Parse a hex string into a valid 20-byte frame.
 
