@@ -103,6 +103,7 @@ class AiManager:
                 "model": s.model if s else None,
                 "vision": bool(provider and getattr(provider, "vision", False)),
                 "json_schema": bool(s and s.json_mode in ("auto", "json_schema")),
+                "control": getattr(provider, "control", None),  # conversation agent that can control the home
                 "last_ok": self.last["ok"],
                 "last_latency_ms": self.last["latency_ms"],
             },

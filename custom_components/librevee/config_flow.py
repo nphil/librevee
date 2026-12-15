@@ -16,6 +16,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .ai.providers import AiSettings, create_provider
+from .ai.providers.ha_conversation import BUILT_IN_AGENT, has_control
 from .const import (
     AI_KIND_CONVERSATION,
     AI_KIND_OPENAI,
@@ -85,18 +86,28 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
     )
 
 
-PREFERRED_AGENT = "conversation.qwen3_vl_4b"
-
-
 def default_ai_choice(hass: Any) -> dict[str, Any]:
-    """What the AI form starts with: the first AI Task entity; else the local llama.cpp
-    agent if it exists; else an AI Task choice left empty. Nothing is enabled by this."""
+    """What the AI form starts with: the first AI Task entity; else the first conversation agent
+    that cannot control Home Assistant (never the built-in one); else an AI Task choice left
+    empty. Nothing is enabled by this."""
     tasks = sorted(hass.states.async_entity_ids("ai_task"))
     if tasks:
         return {CONF_AI_KIND: AI_KIND_TASK, CONF_AI_ENTITY: tasks[0]}
-    if hass.states.get(PREFERRED_AGENT) is not None:
-        return {CONF_AI_KIND: AI_KIND_CONVERSATION, CONF_AI_ENTITY: PREFERRED_AGENT, CONF_AI_LOCAL: True}
+    for agent in sorted(hass.states.async_entity_ids("conversation")):
+        if agent != BUILT_IN_AGENT and has_control(hass, agent) is False:
+            return {CONF_AI_KIND: AI_KIND_CONVERSATION, CONF_AI_ENTITY: agent, CONF_AI_LOCAL: True}
     return {CONF_AI_KIND: AI_KIND_TASK}
+
+
+def control_warning(hass: Any, choice: dict[str, Any]) -> str:
+    """A sentence for the settings form when the chosen conversation agent can control the home."""
+    entity = str(choice.get(CONF_AI_ENTITY) or "")
+    if choice.get(CONF_AI_KIND) == AI_KIND_CONVERSATION and has_control(hass, entity):
+        return (
+            f"Warning: {entity} can control Home Assistant. Pick an agent with that option switched off "
+            "if you can."
+        )
+    return ""
 
 
 def _ai_schema(defaults: dict[str, Any]) -> vol.Schema:
@@ -201,8 +212,10 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_create_entry(
                     title="Librevee AI", data={CONF_AI: True}, options=user_input
                 )
+        choice = user_input or default_ai_choice(self.hass)
         return self.async_show_form(
-            step_id="ai", data_schema=_ai_schema(user_input or default_ai_choice(self.hass)), errors=errors
+            step_id="ai", data_schema=_ai_schema(choice), errors=errors,
+            description_placeholders={"control_warning": control_warning(self.hass, choice)},
         )
 
     # -- heater hub (unchanged behaviour) ------------------------------------------------
@@ -384,5 +397,6 @@ class LibreveeAiOptionsFlow(OptionsFlow):
                 return self.async_create_entry(title="", data=user_input)
         current = user_input or {**self.config_entry.data, **self.config_entry.options}
         return self.async_show_form(
-            step_id="init", data_schema=_ai_schema(current), errors=errors
+            step_id="init", data_schema=_ai_schema(current), errors=errors,
+            description_placeholders={"control_warning": control_warning(self.hass, current)},
         )

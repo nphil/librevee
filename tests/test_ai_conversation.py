@@ -11,11 +11,11 @@ from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.librevee.ai.providers import AiSettings, ProviderError
 from custom_components.librevee.ai.providers.ha_conversation import flatten
-from custom_components.librevee.config_flow import PREFERRED_AGENT, _async_check_ai, default_ai_choice
+from custom_components.librevee.config_flow import _async_check_ai, control_warning, default_ai_choice
 
 from .test_ai_api import GOOD, AiCase
 
-AGENT = "conversation.qwen3_vl_4b"
+AGENT = "conversation.librevee_lights_designer"
 
 
 def speech(text: str, kind: str = "query_answer") -> dict[str, Any]:
@@ -65,11 +65,21 @@ class ConversationProviderTest(ConversationCase):
         res = await self.generate(lamp, mode="prompt", prompt="x", seed=2)
         self.assertEqual((res["source"], res["fallback_reason"], len(self.calls)), ("rules", "ai_invalid", 2))
 
-    async def test_an_agent_that_acts_is_refused_and_the_rules_answer(self) -> None:
+    async def test_action_done_text_reply_is_a_normal_answer(self) -> None:
+        # Agents without control also answer plain text with `action_done` (seen on a real llama.cpp agent).
         lamp, _ = await self.lamp()
-        self.replies = [speech("Turned on the light", kind="action_done")]
+        self.replies = [speech(json.dumps(GOOD), kind="action_done")]
         res = await self.generate(lamp, mode="prompt", prompt="warm light", seed=1)
-        self.assertEqual((res["source"], res["fallback_reason"], len(self.calls)), ("rules", "ai_agent_acted", 1))  # no retry
+        self.assertEqual((res["source"], res["fallback_reason"], len(self.calls)), ("ai", None, 1))
+
+    async def test_an_agent_with_control_is_flagged_not_refused(self) -> None:
+        lamp, _ = await self.lamp()
+        self.hass.states.async_set(AGENT, "unknown", {"supported_features": 1})
+        self.assertTrue(self.ai.status()["provider"]["control"])
+        res = await self.generate(lamp, mode="prompt", prompt="x", seed=1)
+        self.assertEqual(res["source"], "ai")
+        self.hass.states.async_set(AGENT, "unknown", {"supported_features": 0})
+        self.assertFalse(self.ai.status()["provider"]["control"])
 
     async def test_errors_and_timeout_fall_back(self) -> None:
         lamp, _ = await self.lamp()
@@ -108,8 +118,13 @@ class SettingsDefaultsTest(AiCase):
         self.assertEqual(default_ai_choice(self.hass), {"ai_kind": "ai_task"})
         self.hass.states.async_set("conversation.home_assistant", "unknown")
         self.assertEqual(default_ai_choice(self.hass), {"ai_kind": "ai_task"})  # the built-in agent cannot do JSON
-        self.hass.states.async_set(PREFERRED_AGENT, "unknown")
-        self.assertEqual(default_ai_choice(self.hass)["ai_entity"], PREFERRED_AGENT)
+        self.hass.states.async_set("conversation.with_control", "unknown", {"supported_features": 1})
+        self.assertEqual(default_ai_choice(self.hass), {"ai_kind": "ai_task"})  # an agent with control is not picked
+        self.hass.states.async_set("conversation.z_no_control", "unknown", {"supported_features": 0})
+        self.hass.states.async_set(AGENT, "unknown")  # no feature attribute: no control
+        self.assertEqual(default_ai_choice(self.hass)["ai_entity"], AGENT)
+        self.assertEqual(control_warning(self.hass, {"ai_kind": "conversation", "ai_entity": AGENT}), "")
+        self.assertIn("with_control", control_warning(self.hass, {"ai_kind": "conversation", "ai_entity": "conversation.with_control"}))
         self.hass.states.async_set("ai_task.b", "unknown")
         self.hass.states.async_set("ai_task.a", "unknown")
         self.assertEqual(default_ai_choice(self.hass), {"ai_kind": "ai_task", "ai_entity": "ai_task.a"})
