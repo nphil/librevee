@@ -41,13 +41,28 @@ Detailed hardware and command maps stay in [`h60b0-light-controller.md`](h60b0-l
 | `0x00` | Govee checksum (SDK: `reserved_data`) | `0xE49531FE`; checked by the update finish (§4). |
 | `0x04` | `image_size` (bank size) | `0x69000` |
 | `0x0C` | entry | `0x010306E5` |
-| `0x18` | `firmware_version` | `0` in the file; the lamp overwrites it during the update (§4). |
+| `0x18` | `firmware_version` | `0` in the file; the lamp overwrites it during the update (§4). The ROM compares this 32-bit word between the two banks (below). |
 | `0x2C` | `system_option` | `0x4F` (bit 14 clear: serial boot on the default pins) |
-| `0x4A` | `handshake_to` | `30` (serial-boot handshake window, unit not documented) |
+| `0x4A` | `handshake_to` | `30` (serial-boot window: 30 poll steps of about 1 ms each, below) |
 | `0x4B` | `boot_uart_pc_en_magic` | `0` (would be `0x55` to move serial boot to PC6/PC7) |
-| `0x58` | check word | `0x51525251` |
+| `0x58` | check word | `0x51525251`; the ROM refuses a bank without it |
 
-**Boot.** **Observed (SDK user guide §1.6.2):** at power-up the ROM boot loader first tries to talk to a PC tool over UART on PA2 (chip receive) and PA3 (chip transmit); after a successful handshake it can program flash. Otherwise it starts the application. **Observed (startup `0x010306e4`):** the application re-reads the header option and returns those pins to normal use. **Inferred (SDK `ota.c`):** the ROM starts the bank whose header is valid and has the higher `firmware_version`. The ROM itself is not in the image, so whether it checks anything else (check word, checksum) is unknown until it is dumped (§5).
+**Boot (observed in the ROM dump, `firmware/H60B0_controller_rom_2026-12-15.bin`, 128 KB, SHA-256 starts `ec53a969`; addresses below are ROM addresses; the ROM runs in Unicorn in the tests, §15).** After reset (vector `0x821`) the ROM main (`0x193FC`) calls the boot select `0x21A4`, copies 0x5C header bytes to RAM `0x20000080`, sets the stack from header `0x14`, and calls the image entry (header `0x0C`) with stages 0, 2, 3 and 4. It arms the ROM watchdog only if header `0x2C` bit 10 is set (inferred; this image has `0x4F`, so it does not). The ROM vector table is the only one the application uses (the image never writes `VTOR`); its fault vectors are endless `b .` loops.
+
+*Which bank* (`0x2398`, the image locator; it reads the flash through the window at `0x01000000`):
+
+1. Bank A's header must have marker `0x33333333` at `0x08` (`0x11111111` means a two-stage image whose application header sits behind a first stage, not used here) **and** the check word `0x51525251` at `0x58`. Otherwise the ROM finds **no image**, and ignores bank B even if it is perfect: **bank A's header is the anchor.**
+2. Bank B's header is at A + `image_size` (`0x69000`, from A's header offset `0x04`). If B lacks the check word `0x51525251`, bank A boots.
+3. If both are valid, the ROM compares the 32-bit word at `0x18` of each, unsigned. **A ≥ B: bank A boots (a tie goes to A). A < B: bank B boots.** Bank B is run by writing three registers at `0x50000014` (A's window base `0x01000000`), `0x50000018` (size `0x69000`) and `0x5000001C` (B's address `0x01069000`), which makes the flash window show B at `0x01000000` (the register roles are inferred from when they are written; the SDK describes the same remap).
+4. **Never checked by the ROM:** the checksum at offset 0, the image body, the size field beyond locating B. A bank whose body is garbage but whose two header words are right is booted.
+
+Today bank A has version 2 and bank B version 1, so A boots; the update service writes `running + 1` into the bank it installs (§4), which is why the newest install always wins.
+
+*Serial boot window* (`0x21A4`, handshake `0x2278`, byte read `0x26F0`). On **every** power-up and reset, before the application starts, the ROM sets up UART 0 (`0x50050000`, 115200 baud, table at `0x1FC70`) on **PA2 and PA3** (function 5) and sends the 8 ASCII bytes `freqchip`. It then waits for 8 bytes: each poll step waits 10 × 100 cycles of the system clock (about 1 ms) and reads without blocking. The wait is `handshake_to` (header `0x4A`) steps, clamped to 5..250 (`0xFE` together with header `0x2C` bit 9 skips the window; this image has 30 and bit 9 clear, so about 30 ms; the millisecond figure is derived from the delay loop, not measured). If the 8 bytes are exactly `FR801HOK` the ROM answers `ok` and runs its download command loop (7-byte request header: command, 32-bit argument, 16-bit length). Any other 8 bytes end the window at once (no retry), a partial magic just waits. The PC tool therefore repeats `FR801HOK` while the lamp is power-cycled. PC6/PC7 are used instead only if header `0x4B` is `0x55` and `0x2C` bit 14 is set (not here). The dispatcher (`0x2438`) has commands for writing and reading memory and flash, an unlock (`MAGIC`), erase, CRC and MD5, running a function at an address, changing the baud rate, ending the session and reading the flash ID; their exact encodings were not decoded or run, the vendor tool (§6) speaks them.
+
+*If no image is found* (bank A invalid) the ROM still offers the window (30 steps), then **resets itself** (`0x195D0`, a system-reset request) and repeats forever. **There is no fallback bank, no boot counter, no trial boot and no checksum in the ROM.** A chosen image that crashes is chosen again at every boot (higher version wins every time); the ROM never switches to the other bank by itself.
+
+**Observed (startup `0x010306e4`):** the application re-reads the header option and returns the serial pins to normal use.
 
 **Observed (header `0x2C`, string `wdt_rest` at file `0x4dfa0` next to a PC/LR fault print):** a watchdog reset handler exists. Its timeout was not decoded.
 
@@ -91,7 +106,7 @@ def govee_crc(data, table):      # table = standard CRC-32 table (0x77073096, ..
 - **Observed:** no signature, no key, no hash other than the checksum above; the checksum is computed by the lamp from the received data and the image's own first word, so a modified image only needs that word recomputed.
 - **Observed:** no downgrade protection. The version field is bumped automatically, so an older image installs like a newer one.
 - **Observed:** size limit `image_size` (420 KB); the stock image uses 331 KB, leaving about 90 KB free inside the bank for added code.
-- **Inferred:** the ROM may check the `0x58` check word; keep it.
+- **Observed (ROM):** the ROM refuses a bank without the check word `0x51525251` at `0x58` and the marker `0x33333333` at `0x08`; keep both. It does not look at the checksum (§3).
 - **Observed (app):** the app downloads the file, enables notifications, sends `03`, `04`, the chunks (10 ms gaps, waits for the tenth-chunk acknowledgement) and `09`. An update tool can follow the same sequence.
 
 ## 5. The maintenance commands (06, 07, 08)
@@ -99,7 +114,7 @@ def govee_crc(data, table):      # table = standard CRC-32 table (0x77073096, ..
 These are the SDK's development commands left enabled. Nothing gates them except the Bluetooth codec, whose key is the same in every H60B0 image ([`h60b0-light-controller.md`](h60b0-light-controller.md) §6); the H6072 link is plain.
 
 - **Full backup without flashing (observed capability):** `06` over `0x000000–0x0FFFFF` reads both banks, the settings and the Bluetooth storage. About 1,800 reads of up to ~580 bytes (the `ff00` attribute holds 600).
-- **ROM dump (observed capability):** `08` over `0x00000000–0x0001FFFF` returns the 128 KB boot ROM, which answers the open boot questions in §3 and makes faithful emulation possible.
+- **ROM dump (done):** `08` over `0x00000000–0x0001FFFF` returned the 128 KB boot ROM (`firmware/H60B0_controller_rom_2026-12-15.bin`, git-ignored). §3 gives what it shows; §15 runs it in the simulator.
 - **RAM-only trials (inferred technique):** `07` can place code in free RAM and redirect one of the firmware's RAM function pointers to it. The change disappears at the next power cycle, so a new behaviour (for example a boost mode) can be tried on the real lamp with no flash write.
 - **Security (inferred):** anyone in Bluetooth range who has the public key can read the lamp's stored secrets (Wi-Fi password, bonding keys) and run code on it. Worth knowing; a custom firmware should remove `06–08` after the backup is taken, or gate them behind a button press.
 - **Inferred, H6072:** if its controller uses the same update code (the app treats it the same), `06` is a no-account way to obtain the H6072 controller image. That needs a Bluetooth session with the lamp and Nitin's approval.
@@ -108,13 +123,13 @@ These are the SDK's development commands left enabled. Nothing gates them except
 
 | Failure | Result | Recovery |
 | --- | --- | --- |
-| Wrong checksum, interrupted transfer, power loss before `09` | Header never written; old image keeps running. | None needed (observed logic). |
-| Image boots but crashes or hangs before Bluetooth starts | ROM keeps picking it (higher version). **Bricked over the air.** | Serial boot on PA2/PA3 at power-up, or SWD on PC6/PC7. |
-| Image runs but the update service is broken or removed | Same as above. | Same. Every custom image must keep `fe00` working. |
+| Wrong checksum, or an interrupted transfer into the bank that is **not** the anchor (bank B while A runs) | Header never written; the ROM sees no valid header in B and boots A. | None needed (rule observed in the ROM, §3). |
+| Power loss or reset during an update **of bank A** (only while B runs) | `03` erases the bank in 4 KB sectors (inferred: from the start, so the header goes first), so A has no header: the ROM finds no image, ignores a good bank B, and resets in a loop (each cycle offers the serial window). | Serial boot on PA2/PA3 (below): rewrite A, or write B's image again. Stock updates alternate banks the same way, so the exposure is not new. |
+| Image boots but crashes or hangs, or its update service is broken or removed (every custom image must keep `fe00` working) | **No automatic fallback.** The higher version is chosen at every boot. A fault stops in the ROM's `b .` loop; a watchdog reset (if the image arms one) repeats the same boot. | If Bluetooth and the update service still work: install the stock file again (§15). Otherwise serial boot on PA2/PA3: erase the 4 KB sector at `0x69000` (B has no header, A boots) or rewrite bank B. |
 | Bad `07` write | Crash or odd behaviour until restart. | Power cycle (RAM only). |
 | Erasing `0xD2000+` or `0xFD000` | Lost settings or Bluetooth identity. | Restore from the `06` backup. |
 
-**Inferred:** PC6 doubles as an LED data line on the H60B0, so SWD may be unusable once the firmware runs; PA2/PA3 serial boot is the primary recovery. Before the first flash write, find the PA2/PA3 (and 3.3 V, GND) pads on the controller board and confirm the boot handshake with Freqchip's download tool (SDK `tools/FR8010H_Download_Tool.exe`).
+**Inferred:** PC6 doubles as an LED data line on the H60B0, so SWD may be unusable once the firmware runs; PA2/PA3 serial boot is the primary recovery. The serial protocol and window are in §3 (a tool must send `FR801HOK` repeatedly while the lamp is power-cycled). Before the first flash write, find the PA2/PA3 (and 3.3 V, GND) pads on the controller board and confirm the boot handshake with Freqchip's download tool (SDK `tools/FR8010H_Download_Tool.exe`).
 
 ## 7. The LED engine (H60B0, observed unless marked)
 
@@ -183,7 +198,7 @@ Keep the stock frame `55 01 <len:u32le> <cmd> <payload> <sum8>` ([`h60b0-light-c
 
 ## 13. Test plan
 
-1. **Emulator first (built, §15).** Load the image in [Unicorn](https://www.unicorn-engine.org/) at `0x01000000`, copy its RAM sections (four copy records at the table `0x0104fb3c`, from file `0x4fb98`, `0x4fc18`, `0x4fc64`, `0x5225c`, plus one zero-fill region `0x20003970–0x20005c3c`), and stub ROM calls by address from the SDK symbol list (later: use the real ROM dump). Run single functions, not the whole system: the mixer, the zone setter, the LED writer, the UART parser. Compare stock against patched outputs over every input (all CCT values, all zone masks, random frames).
+1. **Emulator first (built, §15).** Load the image in [Unicorn](https://www.unicorn-engine.org/) at `0x01000000`, copy its RAM sections (four copy records at the table `0x0104fb3c`, from file `0x4fb98`, `0x4fc18`, `0x4fc64`, `0x5225c`, plus one zero-fill region `0x20003970–0x20005c3c`), and stub ROM calls by address from the SDK symbol list (the real ROM dump is also loaded for the boot rule and for checking the stubs, §15). Run single functions, not the whole system: the mixer, the zone setter, the LED writer, the UART parser. Compare stock against patched outputs over every input (all CCT values, all zone masks, random frames).
 2. **Checksum tool test:** `govee_crc(stock[0x100:])` must equal `0xE49531FE` (already verified), and a patched image must pass the lamp's own `0x20001868` run in the emulator.
 3. **RAM trial on the lamp** (needs approval): use `07` to install the patch in RAM, measure input current and LED temperature (IR thermometer) for 30 minutes per mode, then power-cycle.
 4. **Flash** only after the PA2/PA3 recovery path is confirmed on that board.
@@ -192,7 +207,7 @@ Keep the stock frame `55 01 <len:u32le> <cmd> <payload> <sum8>` ([`h60b0-light-c
 ## 14. Open questions
 
 - Controller board: chip marking, flash size, PA2/PA3 and SWD pads, LED and motor driver parts, PWM loads.
-- ROM: bank choice rule and any boot checks (answered by the `08` ROM dump).
+- Serial boot on the real board: where the PA2/PA3 pads are, and the real length of the window (§3 derives about 30 ms from the ROM code).
 - Input current per zone and at full bottom white, and the bottom board's temperature.
 - H6072 controller image (via `06`, or a logged-in update check), its LED count and whether its update code matches.
 - Whether stock firmware uses UART commands `E0–E7`: **no.** The stock dispatch table at `0x4d788` has 13 commands (`81 82 83 86 87 88 A4 A5 A6 A8 AA AE AB`), so `E0–E3` are free; `E4–E7` are not used by the stock table either.
@@ -207,7 +222,8 @@ Everything in this section runs in an emulator. Nothing here has been flashed, s
 python3 -m venv ~/.cache/venvs/controller-sim
 ~/.cache/venvs/controller-sim/bin/pip install unicorn keystone-engine pytest
 # stock image: captures/h60b0-ble-ota-2026-12-14/GoveeHomeHard_H60B0_3.05.01_1.00.15 (git-ignored)
-# optional: firmware/H60B0_controller_flash_full_2026-12-15.bin (git-ignored) enables the flash backup tests
+# optional, git-ignored: firmware/H60B0_controller_flash_full_2026-12-15.bin (flash backup tests)
+#                        firmware/H60B0_controller_rom_2026-12-15.bin (real-ROM tests)
 ~/.cache/venvs/controller-sim/bin/python -m pytest tests/controller_sim        # about 8 s, skips what is missing
 ~/.cache/venvs/controller-sim/bin/python tools/controller_patch.py STOCK -o PATCHED
 ~/.cache/venvs/controller-sim/bin/python tools/controller_patch.py PATCHED --check --stock STOCK
@@ -217,13 +233,14 @@ python3 -m venv ~/.cache/venvs/controller-sim
 | --- | --- |
 | `tools/controller_sim/sim.py` | `ControllerSim`: maps the image, its RAM sections and the SRAM, intercepts ROM calls by SDK symbol name (`rom_symbols.json`, from the SDK's `syscall.txt`), logs every peripheral register write, and runs one firmware function at a time (`call`). Virtual clock for the timer helper. |
 | `tools/controller_sim/stubs.py` | Python stand-ins for the ROM functions the code reaches (memcpy family, allocator, port mux, GPIO, critical sections, NVIC, the BLE timer). |
+| `tools/controller_sim/rom.py` | `RomBoot`: the real ROM in Unicorn with a flash image behind it: runs the ROM's own bank choice (`0x2398`), the whole boot select (`0x21A4`) and the serial handshake (`0x2278`); delay loops and the UART status register are modelled, everything else is plain memory. |
 | `tools/controller_sim/harness.py` | `LampSim`: board and LED-library start-up, the set call, ring slots and PWM readout, mixer, zone setter, UART frame delivery to the registered callbacks, the firmware's loop-task runner. |
 | `tools/controller_patch.py` | Patch 2 (includes patch 1): stock image in, patched image out, checksum recomputed; `--check` verifies an image. |
-| `tests/controller_sim/` | The tests below. |
+| `tests/controller_sim/` | The tests below; `test_rom.py` needs the ROM dump, `test_flash_backup.py` the flash backup. |
 
 ### How the simulator works
 
-It does not boot the lamp. Booting enters a ROM handshake loop that only a real chip answers. Instead the harness runs the firmware's own board initialisation (`0x0100E648`, which builds three outputs: ring, ripple pair, bottom pair) and the LED library's wake callback (`0x0100220C`), then calls individual functions. ROM calls are looked up by address in the symbol table and answered by Python stubs. The queue/actor layer the stock UART handlers post to (`0x010288E0`) is not emulated; the harness pretends the light actor exists and records the posts.
+It does not boot the lamp. Booting enters a ROM handshake loop that only a real chip answers. Instead the harness runs the firmware's own board initialisation (`0x0100E648`, which builds three outputs: ring, ripple pair, bottom pair) and the LED library's wake callback (`0x0100220C`), then calls individual functions. ROM calls are looked up by address in the symbol table and answered by Python stubs. Given the ROM dump (`ControllerSim(image, rom=…, native=[names])`), the named ROM functions run as the ROM's own code instead; this is used for the memory helpers (memcpy, memset, memclr, memcmp), and the same stock command scenario gives identical results either way. The boot decision and the serial window are not part of this firmware simulation: `RomBoot` (`rom.py`) runs them on the ROM alone. The queue/actor layer the stock UART handlers post to (`0x010288E0`) is not emulated; the harness pretends the light actor exists and records the posts.
 
 ### Proven in simulation
 
@@ -240,6 +257,10 @@ It does not boot the lamp. Booting enters a ROM handshake loop that only a real 
 - **Lease:** the lease runs out after `lease_ms`, the patch then stops forcing frames and posts the stock "state changed" message once; repeated E0 frames extend it; `lease_ms` above 1000 is capped at 1000; `lease_ms = 0` ends it at once. Without E-commands the patch writes no register and posts nothing.
 - **Effect gate:** with a lease active, calls of the LED set function made the way the stock renderer makes them are dropped (a "running effect" writing between two ticks cannot change the frame); without a lease they pass through unchanged (same arguments, same result as the stock image); after the lease the effect's writes take effect again. The five gated call sites are every call of that function in the stock image.
 - **Microphone (E2 / E1):** the stock audio analysis (`0x01007E50`, in its task `0x01008110`) is run on synthetic PCM: the PCM ring buffer is built in simulated RAM and filled through the firmware's own writer, the analysis and the stock consumer list run unchanged. With E2 off no E1 is sent. With E2 on, E1 frames carry exactly the analysis' level (`mean|sample| >> 5`), a beat flag that is 1 for a loud burst and 0 for a steady tone, and the peak since the last report (a one-tick burst shows as `level 5, beat 1, peak 236`); at most one per 100 ms (15..20 in 2 s of ticks); E2 off removes the consumer again (stock consumer list empty) and it can be re-enabled. E2 query/set replies as documented in §11.
+
+- **ROM boot rule** (real ROM, §3): higher `0x18` version wins, a tie keeps A, the comparison is the whole 32-bit word unsigned; B boots through the three remap writes (`0x01000000`, `0x69000`, `0x01069000`); B without the check word never boots; A without a valid header gives no image whatever B holds; the checksum and body are never read; the real backup boots A, the modelled install (B version 3) boots B, and a rollback (A version 4) boots A again.
+- **Serial window** (real ROM): every boot sends `freqchip` and waits `handshake_to` poll steps (clamped 5..250; `0xFE` with option bit 9 skips it); `FR801HOK` is answered `ok`; wrong bytes end the window at once; with no valid image the ROM waits the window and then requests a reset.
+- **ROM stand-ins:** the memcpy, memset, memclr and memcmp stubs agree with the ROM's own code on random inputs (memcmp compared by sign; the ROM returns the byte difference).
 
 ### What patch 2 is
 
@@ -266,12 +287,22 @@ Checked against `firmware/H60B0_controller_flash_full_2026-12-15.bin` (1 MB):
 
 The patch applies to bank A's image as found in flash (the checksum covers `0x100` onward, so the version byte does not matter), appends about 0.7 KB inside the erased space, and refuses any other image, including bank B's. The patched image is 339,092 bytes and fits either bank.
 
-1. The lamp runs bank A (version 2), so op `01` returns bank B (`0x69000`) as the update target.
-2. Send the patched file over BLE (through the Home Assistant proxy, no Wi-Fi involvement): `03` erase, `04` start, data chunks, `09` finish. The lamp checks the checksum, then writes the header with `firmware_version = running + 1 = 3`. This overwrites 1.00.12 in bank B; stock 1.00.15 in bank A is not written and stays the fallback.
-3. **Roll back:** send the stock 1.00.15 file the same way. It goes to the then inactive bank (A) with version 4 and runs from there. An update interrupted at any point before `09` leaves the lamp on the old image (the header is written last).
-4. **If the patched image starts but its Bluetooth update service does not work, or it crashes before Bluetooth starts,** the ROM still picks the higher version (bank B), and there is no over-the-air way back: serial boot on PA2/PA3 (§6) is the recovery, which rewrites bank B. **Unverified:** the ROM's bank choice has not been checked against a ROM dump (none exists); the rule "higher version wins" is the update service's logic as read from the stock firmware (§3, §4). The patch never touches the update service, the header or the bank A image, so a lamp that boots the patched image can always be updated again.
+**The rule that decides this** (observed in the ROM, §3): the ROM boots the bank with the higher `firmware_version` and never looks at the checksum or the body; bank A's header is the anchor, and there is no fallback. The plan follows from it.
 
-`tests/controller_sim/test_flash_backup.py` (skipped when the backup is absent) checks the bank facts above and models steps 1–2: bank A unchanged, settings and everything after `0xD2000` unchanged, bank B header version 3 > 2, checksum valid.
+1. The lamp runs bank A (version 2), so op `01` returns bank B (`0x69000`) as the update target.
+2. **Install:** send the patched file over BLE (through the Home Assistant proxy, no Wi-Fi involvement): `03` erase, `04` start, data chunks, `09` finish. The lamp checks the checksum, then writes the header with `firmware_version = running + 1 = 3`. This overwrites 1.00.12 in bank B; stock 1.00.15 in bank A is never written, so it stays valid and anchors the boot. Until `09` finishes, bank B has no valid header and the ROM keeps booting A; so a failed or interrupted install changes nothing.
+3. After `09` the lamp reboots; the ROM compares 3 against 2 and runs bank B (remapped to `0x01000000`).
+4. **Roll back (patched image still answers Bluetooth):** send the stock 1.00.15 file the same way. It goes to the then inactive bank, A, with version 4, and the ROM runs it from there. This is the one step that rewrites the anchor: power loss or a reset between its erase and its `09` leaves bank A without a header, and then the lamp does not boot at all (reset loop, only the serial window answers) even though bank B is fine. Do it with steady power, with the lamp not otherwise being used, and keep the PA2/PA3 recovery ready first. The same applies to every later update once B runs (each one writes A).
+
+**How a bad patched image behaves (plainly):**
+
+- **Transfer fails, wrong checksum, or power is lost during the install:** the lamp stays on stock 1.00.15 (bank A).
+- **It installs and boots, but is broken in a way that still lets Bluetooth work:** no change to the rule; it keeps booting. Roll back with step 4.
+- **It crashes or hangs before Bluetooth is up:** the lamp does not recover by itself. The ROM picks bank B at every power-up (a fault stops in the ROM's endless loop; if the image arms the watchdog the lamp restarts and repeats the same boot). The lamp looks dead, or reboots in a loop. The only way back is serial boot: every power-up offers the window (about 30 ms; §3) on PA2/PA3 at 115200 baud, so with the pads reached and the vendor tool repeating `FR801HOK` during a power-cycle, erase the sector at `0x69000` (bank B then has no header and the ROM boots 1.00.15) or write the stock image to bank B. No settings are touched.
+
+**Before the first install:** confirm the PA2/PA3 pads, 3.3 V and GND on the board and that the vendor tool gets `ok` from the ROM (that proves the recovery path). **Unverified on hardware:** everything here comes from the ROM code and the simulation; the window length, the flash remap registers' real effect and the update service's erase order have not been seen on the lamp.
+
+`tests/controller_sim/test_flash_backup.py` (skipped when the backup is absent) checks the bank facts above and models steps 1–2: bank A unchanged, settings and everything after `0xD2000` unchanged, bank B header version 3 > 2, checksum valid. `tests/controller_sim/test_rom.py` (skipped when the ROM dump is absent) runs the real ROM over those bank layouts: install boots B, rollback boots A, a bad B never boots, an invalid A boots nothing.
 
 ### Needs the real lamp (not shown by the simulator)
 
