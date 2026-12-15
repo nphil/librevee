@@ -2,6 +2,8 @@
 
 **Librevee** is an extensible, 100% local, zero-cloud platform for liberating Govee smart appliances on Home Assistant without taking hardware apart.
 
+**Resuming lighting work:** read [`docs/HANDOFF.md`](docs/HANDOFF.md) first, then `captures/HANDOFF.md` if present in the original checkout (private, ignored). They distinguish released, deployed, local-only and simulated work. Preserve local edits and private evidence. A build, backup or historical test plan is not authorization to install. No HA restart, release, pairing, live lamp test, firmware write or network change without specific owner approval. Both floor lamps remain on stock firmware.
+
 The **Govee H7131 Smart Space Heater** is the first supported device; the **H6072 and H60B0 floor lamps** are supported over Govee's LAN API (the **H6095** Star Light Projector is in as an untested, power/brightness/colour-only model: `LampModel.verified` / `basic` in `models.py`, [`docs/devices/h6095.md`](docs/devices/h6095.md)). The repository layout is deliberately structured as a multi-device platform so future Govee devices (floor lamps, strip/ambient lights, fans, air purifiers, and additional heaters) plug in cleanly under the same Home Assistant integration, per-model ESPHome external components (`components/librevee_<model>/`), device configs (`esphome/`), firmware tooling (`tools/`), and Lucent UI cards (`custom_components/librevee/www/`).
 
 ## Repository Layout

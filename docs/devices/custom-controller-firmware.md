@@ -1,16 +1,17 @@
 # Custom light-controller firmware: feasibility and design
 
-Design study, 2026-12-15, for changing or replacing the firmware on the lamps' **light controller** (the Bluetooth chip that drives the LEDs, motor and buttons). The Wi-Fi chip is a separate project: [`esphome-lamps.md`](esphome-lamps.md). Nothing here was sent to a lamp; it comes from the H60B0 controller image `GoveeHomeHard_H60B0_3.05.01_1.00.15`, the Freqchip FR801xH SDK, its datasheet and user guide, and the Govee Home app code. **Observed** means seen in one of those, with an address (image base `0x01000000`; "file" offsets from the start of the image). **Inferred** means a conclusion that still needs hardware.
+Research checkpoint, 2026-12-15. The light controller drives the LEDs, motor and buttons. The [Wi-Fi module](esphome-lamps.md) is a separate computer. Evidence includes the H60B0 1.00.15 application, Freqchip documentation, app classes, a private read-only controller flash and ROM backup, and offline simulation. **Observed** in a file or emulator does not mean installed on hardware. **Inferred** claims need independent confirmation.
+
+**No custom controller firmware has been installed.** The [current handoff](../HANDOFF.md) supersedes earlier experiment and deployment proposals below. No reliable no-opening recovery is known. Do not attempt RAM trials or firmware writes on the installed lamps.
 
 Detailed hardware and command maps stay in [`h60b0-light-controller.md`](h60b0-light-controller.md); this document is the plan built on them.
 
 ## 1. Summary
 
-- **Both lamps use a Freqchip FR801xH-family controller.** H60B0: observed in the image. H6072: observed in the app, which maps controller hardware versions starting `3.` to Freqchip and treats H6072 `3.02.00` exactly like the H60B0 for updates (§2). The H6072 image itself was not obtained.
-- **The update path accepts a modified image.** It checks only a Govee checksum stored in the image's first word, which anyone can recompute (§4). There is no signature and no downgrade protection.
-- **The update service also has unguarded maintenance commands** that read any flash address, read any memory address and write any RAM address (§5). They make a full backup, a ROM dump and RAM-only experiments possible without flashing anything.
-- **The one way to brick it:** an image that boots but breaks Bluetooth before the update service runs. Recovery then needs the chip's serial boot loader on pins PA2/PA3, whose pads on the lamp boards are not located yet (§6).
-- **Recommended route:** small binary patches (§8, option A), tested in emulation, then in RAM, then flashed. A full replacement firmware (§9, option B) is possible with the public SDK but is much more work for little extra gain.
+- **H60B0:** the application identifies a Freqchip FR801xH-family controller. The active application matches the captured stock version except for a version counter. The older bank and boot ROM are preserved. This is not a tested restore.
+- **H6072:** the app's hardware-family mapping suggests a related controller, but no image or flash map is available. Do not transfer the Uplighter's assumptions.
+- **Boot risk:** the ROM-backed simulator shows that the old bank is not an automatic rescue after a crash. Losing Bluetooth may remove the only accessible update path. There is no proven unused working memory for an in-place trial.
+- **Current scope:** offline simulation and validation of lighting behaviour within stock limits. Hardware timing, power, thermal headroom and independent recovery remain unverified.
 
 ## 2. Which chip each lamp uses
 
@@ -206,10 +207,10 @@ Keep the stock frame `55 01 <len:u32le> <cmd> <payload> <sum8>` ([`h60b0-light-c
 
 ## 14. Open questions
 
-- Controller board: chip marking, flash size, PA2/PA3 and SWD pads, LED and motor driver parts, PWM loads.
+- Controller board: exact chip marking, LED and motor driver parts and loads. The H60B0 backup covers 1 MiB; its boot ROM is a separate 128 KiB file.
 - Serial boot on the real board: where the PA2/PA3 pads are, and the real length of the window (§3 derives about 30 ms from the ROM code).
 - Input current per zone and at full bottom white, and the bottom board's temperature.
-- H6072 controller image (via `06`, or a logged-in update check), its LED count and whether its update code matches.
+- H6072 controller image, LED count and compatibility. No H6072 backup was obtained.
 - Whether stock firmware uses UART commands `E0–E7`: **no.** The stock dispatch table at `0x4d788` has 13 commands (`81 82 83 86 87 88 A4 A5 A6 A8 AA AE AB`), so `E0–E3` are free; `E4–E7` are not used by the stock table either.
 
 ## 15. Development environment and patch 2

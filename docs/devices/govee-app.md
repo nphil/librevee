@@ -4,6 +4,8 @@
 
 **Evidence:** `bt/btsnoop_hci_261214_190056.log` (Bluetooth HCI connections 3 and 9 for H60B0, 5 for H6072; confirmed by firmware version replies), `net.pcap`, `logcat.txt`, Android 7.8.10 APKs, and relevant files under `app_data_after.tgz`. These owner captures are private; the examples below omit identifiers and credentials. External observations are attributed to their source and were not repeated on the lamps. **Observed** means recorded in one of these sources; **inferred** means the interpretation or model support still needs checking.
 
+**Scope update (2026-12-15):** the initial package was packed, but selected runtime classes were subsequently available. See the [H6095 study](h6095.md) and [controller comparison](custom-controller-firmware.md) for findings based on those classes. References below to missing code describe gaps in the particular capture, not a need to collect the whole app again.
+
 ## 1. Bluetooth transport and updater
 
 ### GATT and encryption
@@ -150,7 +152,7 @@
 
 ## Community and shared effects
 
-Tested 2026-12-15 with plain unauthenticated GETs only (no account, no login, no writes, nothing sent to a lamp). The native app's own gallery and community code is not readable (packed loader), so its exact requests and sort options are unknown. Only the three saved web views (forum, AI Lighting Bot, DIY-video share page) were read.
+Tested 2026-12-15 with plain unauthenticated GETs only (no account, no login, no writes, nothing sent to a lamp). Only the three saved web views (forum, AI Lighting Bot, DIY-video share page) were examined for this survey. The native gallery's exact requests and sort options remain unverified.
 
 | Source | Request | Auth | What it gives | Local playback |
 | --- | --- | --- | --- | --- |
@@ -174,8 +176,8 @@ The older community login host `community-api.govee.com` named in govee2mqtt doe
 
 ## Open questions
 
-1. Identify the controller download path and why the version-check service issued no offer for the fabricated ID; obtain the H6072 controller image and an alternate H60B0 release without touching the lamps or their account state.
+1. An earlier H60B0 application was recovered from the private controller backup. The H6072 controller image remains unavailable; prefer official firmware information. An update offer is not proof of recovery.
 2. Verify the advertisement rule and firmware cutoff for BLE encoding. Confirm OTA transfer recovery and what the `05` report checks; a successful capture cannot establish failure handling or signature verification.
 3. Map H60B0 batch records `41`, `42`, `a5`, `11`, `12`, `23` and the `2c` mode payload to real controls, especially per-zone power, ripple speed, and bottom/side white limits. Verify H6072 segment indexing and masks on relevant hardware revisions.
-4. Find the precise native scene request, DIY editor serialization, community authentication, and the actual packet formats for scheduling, saved settings and music. The opaque Android loader prevents attributing those to app methods in this build.
+4. Distinguish known lamp scene payloads from unverified app workflows: DIY editor serialization, native community browsing, scheduling, saved settings and music still have gaps.
 5. Confirm the native Android LAN/cloud selection rule and which state the app reads back after each kind of write. Do not infer a factory command from an unknown opcode.

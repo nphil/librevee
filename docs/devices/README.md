@@ -1,15 +1,17 @@
-# Device research: Govee floor lamps (H6072, H60B0)
+# Device research: Govee H6072, H60B0 and H6095
 
-Static analysis of the stock firmware and the Govee app for two lamps, done 2026-12-14 to plan full local control and a firmware replacement. **This is research on the stock firmware; the lamps are supported over the LAN API by the integration, see [`../lamps.md`](../lamps.md).** Each document tags its claims as observed in the binary (with addresses) or inferred, and ends with the questions that need hardware.
+Start with the [lighting handoff](../HANDOFF.md) for release status, evidence and open decisions. The [LAN integration](../lamps.md) runs on stock lamp firmware. The studies below combine stock image analysis, app code, traffic captures and offline simulation. An observation in code is not the same as a result on hardware.
 
 | Document | Covers |
 | --- | --- |
 | [`h6072-wifi.md`](h6072-wifi.md) | H6072 Lyra, Wi-Fi chip (RTL8720CF): UART link to the light controller, pins, LAN API, cloud, Bluetooth, update path, what an ESPHome component needs |
 | [`h60b0-wifi.md`](h60b0-wifi.md) | H60B0 Uplighter, Wi-Fi chip (RTL8720CM, Matter 1.3): the same, plus the Matter data and the flash map |
 | [`h60b0-light-controller.md`](h60b0-light-controller.md) | H60B0 light controller (Freqchip FR801xH BLE SoC): LED outputs, ripple motor, buttons, command frames, effects, Bluetooth, its own update |
-| [`h6095.md`](h6095.md) | H6095 Star Light Projector (Nebula): research only (product page, community projects, Govee app code, scene catalogue), what Librevee sends, what is unverified, first-test checklist |
-| [`esphome-lamps.md`](esphome-lamps.md) | ESPHome lamp firmware: design (UART startup and recovery, Librevee-compatible UDP, native API, smooth playback, protected flash map, install gates, rollback and simulator plan) and the H6072 build (files, how to build, first-boot checklist, return to stock) |
-| [`govee-ha-integration.md`](govee-ha-integration.md) | The `lasswellt/govee-homeassistant` integration (v2026.12.1) that currently runs the lamps: what it sends, where scenes, DIY and snapshots come from, quirks to copy or avoid |
+| [H6095 Nebula](h6095.md) | Experimental basic integration and card, app evidence, disabled scene path and first-test checklist |
+| [ESPHome lamp firmware](esphome-lamps.md) | Both Wi-Fi builds, controller startup, LAN compatibility, candidate storage maps and recovery requirements. Neither installed. |
+| [Lighting-controller study](custom-controller-firmware.md) | H60B0 boot evidence and offline simulator; controller experiments are not an installation plan |
+| [Effects](effect-format.md) | Scene and custom animation formats, playback model and verification limits |
+| [Previous HA integration](govee-ha-integration.md) | `lasswellt/govee-homeassistant` v2026.12.1, used before migration: source of compatibility requirements, not a runtime dependency |
 | [`govee-app.md`](govee-app.md) | Govee Home 7.8.10: Bluetooth encryption and update sequence (decoded from a capture), state read-back, scene data sources, firmware endpoints, feature inventory |
 | [`unused-hardware.md`](unused-hardware.md) | What each lamp's hardware can do that the integration does not expose (ripple direction, on-lamp wake/sleep/timers, gradient, mic, buttons, Matter, sensors): evidence, how to expose it, value, risk, ranked shortlist |
 
@@ -17,10 +19,10 @@ How the firmware images were obtained: [`../protocol.md`](../protocol.md#6-getti
 
 ## The picture so far
 
-- **Two chips per lamp.** A Realtek Wi-Fi chip (network, cloud, Matter) and a separate light controller with its own Bluetooth radio (LEDs, motor, buttons, effects). They talk over a UART at 115200 baud with `55 01` framed messages; this is a different dialect from the H7131 heater's `55 10` link. The Wi-Fi chip only relays: 20-byte app frames go through command `0x83`, and it never sees pixel data.
-- **Replacing the Wi-Fi firmware keeps the lamp's effects**, because they run on the controller. A replacement must speak the UART dialect, handle the controller's service requests and treat reports as state, not as transaction acknowledgements. Design: [`esphome-lamps.md`](esphome-lamps.md).
-- **H6072 install route:** format-compatible with the heater path, but its partition table, boot fallback and controller startup are unverified. Use a recoverable spare and a wired restore path first.
-- **H60B0 install route:** not ready. Its normal update check uses HTTPS, generic LibreTiny storage overlaps Matter factory data, and slot offsets come from unread boot metadata. Preserve all original high flash.
+- **Two chips per lamp.** A Realtek Wi-Fi chip (network services, plus Matter on the H60B0) and a separate light controller with Bluetooth (LEDs, buttons, effects and the H60B0 motor) communicate over a serial link at 115200 baud. The lamp protocol is distinct from the H7131 heater's. Ordinary effects are relayed to the controller for playback; live colour streaming is a different path.
+- **Native effects run on the lighting controller.** Preserving them with replacement Wi-Fi depends on compatible startup, request handling and state reports. This has not been demonstrated on either lamp.
+- **H6072 Wi-Fi:** built and packaged. Similarity to the heater is not proof of installation or fallback. The partition table, controller startup and recovery remain open.
+- **H60B0 Wi-Fi:** built and packaged. The stock Matter update client is a candidate delivery path, not proof of installation. The generic storage layout overlaps Matter factory data; the proposed replacement layout is also unverified. Both models must meet the [installation gates](esphome-lamps.md#installation-gates-and-rollback).
 - **More than the app offers (found in the H60B0 controller):** a factory command that sets the ripple motor's direction as well as speed, a factory mode that writes raw RGB, a "Razer" streaming mode for frame-by-frame colour data, and firmware brightness ceilings on the PWM outputs (the ripple pair is capped near 70 %). The side ring has 8 addressable positions in hardware; there is nothing finer to unlock. Any use of the factory paths needs hardware tests and care with the ceilings, which are probably thermal limits.
 - **State read-back:** the LAN API cannot return zone or segment state. Over Bluetooth the H60B0 answers a batch read and the H6072 answers `aa a5 <group>` segment reads. Over UART the controller pushes status frames (`0xC1`–`0xC3`), which is what a replacement firmware would use.
 - **Bluetooth:** H60B0 app traffic is encrypted (AES-128 on whole blocks, RC4 for the rest, session key from an `E7 01`/`E7 02` handshake); H6072 traffic is plain with an XOR checksum. The H60B0 controller's own update runs over the same encrypted channel and ends with a CRC32 check.
@@ -29,7 +31,7 @@ How the firmware images were obtained: [`../protocol.md`](../protocol.md#6-getti
 
 ## Verified on the real lamps (2026-12-14, stock firmware, LAN `ptReal` from a server on the same network)
 
-Each item was sent from Home Assistant's side and confirmed by eye at the lamp; nothing went through Govee's cloud or app.
+Hardware observations below are distinct from app captures. Rows marked as decoded from the app are not direct Librevee hardware tests.
 
 | What | Result |
 | --- | --- |
@@ -52,5 +54,5 @@ Smooth effects and streaming depend on the lamp's Wi-Fi link more than on anythi
 ## Known gaps
 
 - No copy of the H6072 light-controller firmware (Govee's check offered no update for it), so its hardware map is missing.
-- The Govee app's code is packed; the app document rests on the capture, the app's stored data and public projects, not on decompiled code. Some settings commands and the inner layout of DIY effect data are unverified.
+- The original Android package was packed. Later analysis used recovered app classes as well as captures, including the [projector classes](h6095.md). This does not establish the entire app workflow, community service or all device settings.
 - Physical wiring (which pads carry the UART, debug and boot pins) is not known for either lamp.

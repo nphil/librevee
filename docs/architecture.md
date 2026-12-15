@@ -4,9 +4,10 @@ Librevee is designed as an extensible **multi-device local Govee platform** for 
 
 ```
 /data/home/librevee/
-├── custom_components/librevee/        # Shared HA hub: local MQTT (:18883), /ota, device entities, card registration
-│   └── www/librevee-heater-card.js    # Bundled Lucent card (auto-discovers MQTT or ESPHome entities)
-├── components/librevee_<model>/       # Per-model ESPHome 2026.11+ external components (first: librevee_h7131)
+├── custom_components/librevee/        # HA integration: heater hub plus independent per-lamp LAN entries
+│   ├── www/librevee-heater-card.js    # Discovers MQTT or ESPHome entities
+│   └── www/librevee-light-card.js     # Local lamp controls, effects and previews
+├── components/                       # librevee_h7131 and shared experimental librevee_lamp
 ├── esphome/librevee-<model>.yaml      # Ready-to-use ESPHome Device Builder YAML per model
 ├── tools/                             # Reproducible firmware patchers, AmebaZ2 OTA packager, temporary flasher
 └── firmware/                          # Reference stock rollback and patched-stock OTA binaries
@@ -14,7 +15,13 @@ Librevee is designed as an extensible **multi-device local Govee platform** for 
 
 ---
 
-## Two Local Firmware Paths
+## Stock LAN lamps
+
+The [lamp integration](lamps.md) shares a local UDP client across per-device entries. The light card uses Home Assistant entities and WebSocket commands; the backend owns preview expiry and each lamp's command queue. The lighting controller plays native effects independently of the browser. The optional catalogue and AI providers are not in the ordinary control path.
+
+The [lighting handoff](HANDOFF.md) separates this supported path from the experimental Wi-Fi and controller firmware. A LAN-only model does not need a new ESPHome component, firmware packager or heater hub entry.
+
+## Two Local Firmware Paths for the H7131
 
 Every H7131 can run on one of two completely cloud-free firmware stacks, and you can transition wirelessly from **Option A** to **Option B** with zero disassembly.
 

@@ -7,7 +7,7 @@
 | [H6072 Lyra, RTL8720CF](h6072-wifi.md) | Stock 2.06.02 is 770,500 bytes, 147,004 below the updater ceiling. Same chip and image family as [H7131](../esphome.md); normal version check uses HTTP. No Lyra controller image. | First candidate for a **recoverable spare**. Neither the physical map, controller startup nor boot of a custom image has been verified. |
 | [H60B0 Uplighter, RTL8720CM](h60b0-wifi.md) | Stock 1.06.24 is 1,543,940 bytes, 356,604 below its own updater ceiling. The [controller image](h60b0-light-controller.md) explains the handoff. Normal Realtek update check uses HTTPS, but the stock Matter update client takes any image served to it over Matter. | A stage-0 ESPHome image is built (578,692 bytes). The stock Matter updater would write it to the other slot with no vendor, product or version check on the lamp (observed in code, not run). Boot of it, the real partition table and fallback are unverified. See [H60B0 Matter OTA route](#h60b0-matter-ota-route). |
 
-The byte counts above are **stock** measurements, not room available to extend ESPHome. The new application replaces, rather than appends to, one slot. The [updater evidence](../protocol.md#what-the-two-stock-updaters-actually-check) and [Android evidence](../protocol.md#android-side-of-pairing-and-updates) distinguish a version offer, file validation, slot selection and controller update. None substitutes for the other three.
+Stock application sizes do not measure room to extend ESPHome. The new application replaces, rather than appends to, one slot. The [updater evidence](../protocol.md#what-the-two-stock-updaters-actually-check) and [Android evidence](../protocol.md#android-side-of-pairing-and-updates) distinguish a version offer, file validation, slot selection and controller update. None substitutes for the other three.
 
 ## One light engine, two front ends
 
@@ -92,7 +92,7 @@ The [stock Lyra measurement](README.md) is median 57 ms, p90 152 ms, worst 449 m
 
 ## Verification plan
 
-All items are **planned**, not results. Automated tests use only a simulator or loopback, never a real lamp.
+This is the broader acceptance plan. The host core and controller simulator have [recorded offline results](../HANDOFF.md#how-to-verify-without-hardware); hardware and recovery checks remain outstanding. Automated tests use only simulation or loopback, never a real lamp.
 
 1. **Host simulation** like `tests/firmware/`: compile the production parser, service and scheduler against fake UART, GPIO and monotonic time. Replay both boot orders, unsolicited C0, C8/CA before identity, late sync, negative fractional zone, DST/weekday changes, malformed CF, missing replies, controller-only restart and reconnect. Assert no light writes on setup, restore, recovery or network changes; no unapproved pin toggles.
 2. **Wire fixtures:** split at every boundary, concatenate, corrupt header/length/checksums, include `55 01` inside a payload, test 0/1015/1016 and u32 overflow, timeouts and tick wrap. Compare `frames.py` vectors for top/bottom masks, bottom white, mutually exclusive zones, snapshots, both A3 encodings, C1 lengths 133/193 and late C2/C3/63. Drop, duplicate or reorder every multipart boundary; no stale selector or repeated writes.
@@ -102,7 +102,7 @@ All items are **planned**, not results. Automated tests use only a simulator or 
 
 ## Step 0: stock re-install test (before any ESPHome image)
 
-**Prepared offline, not run on any lamp.** The idea: push the lamp's own stock Wi-Fi image back to it through the route that will later carry ESPHome, changed in nothing except a higher serial. If the lamp installs it, reboots into the other slot and works as before, the delivery route and the slot switch are proven with no functional change. It does **not** remove the boot risk of the later ESPHome image (see the boot rules below) and it does **not** prove fallback. It needs the same owner acceptance as the ESPHome install: no independent wired recovery exists for either lamp.
+**Prepared offline only. This is a firmware write, not a preflight check.** The proposed re-install changes the stock package's version metadata. A successful test could establish delivery and slot switching, not custom boot, safe storage or fallback. The [installation gates](#installation-gates-and-rollback) apply even to this experiment. No independent recovery has been established for either installed lamp.
 
 ### How the boot stage chooses a slot
 
@@ -185,7 +185,7 @@ Not covered: the lamp's own MQTT update path is not used and would need the clou
 ### Flash map choices
 
 - `ota1 0x00C000+0xE0000`, `ota2 0x0EC000+0xE0000`: as the heater, same size as the stock slot ceiling.
-- **`kvs 0x1F8000+0x7000`** instead of LibreTiny's default `0x1F8000+0x8000`. The default would also take `0x1FF000`, where the stock SDK keeps its Wi-Fi restore data. ESPHome's preferences store formats its whole area on first boot, so what stock keeps in `0x1F8000–0x1FEFFF` is **unknown and will be erased**: take the flash backup before first use, and check that range in it. If it holds anything, stop and move the store.
+- **`kvs 0x1F8000+0x7000`** avoids the stock SDK's Wi-Fi restore sector at `0x1FF000`. Contents of `0x1F8000–0x1FEFFF` are unknown. ESPHome can format that area on first boot. A backup taken through the running ESPHome helper would be too late to protect it. Require an independent original backup and a proven free preferences region before installation.
 - **`tail 0x1FF000+0x1000`** is declared only so LibreTiny's root partition spans the whole 2 MB (`FLASH_ROOT_LENGTH=0x200000`; without it, `lt_flash_read` stops at `0x1FF000` and the backup would miss that sector). Nothing writes it.
 
 ### Build and package
@@ -279,13 +279,13 @@ The repackaged file was checked offline (770,500 bytes, all hashes OK, serial 99
 
 ## H60B0 Matter OTA route
 
-**Planned and prepared offline. Nothing has been commissioned, sent to or installed on the lamp, and nothing in Home Assistant was changed.** The lamp is Nitin's own and is not to be opened. The only wireless way found onto its Realtek module is the stock firmware's own Matter update client. The [installation gates](#installation-gates-and-rollback) still apply; this route cannot meet gate 1 (an independent wired recovery route), so installing is an **owner-accepted risk**, not a gate pass.
+**Offline feasibility study, not an installation procedure.** No commissioning, update offer or install was performed for this study. The stock Matter client is a possible delivery mechanism only. The [installation gates](#installation-gates-and-rollback) are unmet; consent to investigate, pair or read identification is not approval to update, and approval cannot substitute for recovery evidence.
 
 ### Verdict
 
-- **Observed (stock image, static analysis, never run):** Matter's update client on the lamp takes the BDX payload and writes it, unchanged, to the *other* slot. It makes no vendor, product or version check of its own on the header it receives, writes in 4 KiB sectors, and applies by writing the 32-byte image signature to the slot start, then reboots about 10 s later. That payload is the same AmebaZ2 image format the Govee HTTP updater writes, so a repackaged LibreTiny image is the right thing to send. Details: [h60b0-wifi.md §5](h60b0-wifi.md#5-matter-provisioning-storage-and-ota).
+- **Observed in stock code only:** the Matter client contains an image transfer and alternate-slot write path. The payload format appears compatible with the Realtek application format. This is not proof of acceptance, validation, activation or boot of a custom application. See [H60B0 Wi-Fi evidence](h60b0-wifi.md#5-matter-provisioning-storage-and-ota).
 - **Observed:** the slot address comes from the boot ROM at run time (the same helper as the Govee updater), so this route does not depend on the inferred flash map below. The ESPHome-side map does (see gates).
-- **Inferred:** that the bootloader then selects the new slot, and what it does if that image fails. The bootloader is not in the image. The Realtek reference bootloader picks the higher serial and **never falls back** to the other slot after a failed check ([how the boot stage chooses a slot](#how-the-boot-stage-chooses-a-slot)); run [Step 0](#step-0-stock-re-install-test-before-any-esphome-image) first.
+- **Inferred:** slot selection and failure behaviour. The lamp's own bootloader is not in the image. The [Realtek reference behaviour](#how-the-boot-stage-chooses-a-slot) is a reason not to rely on fallback. [Step 0](#step-0-stock-re-install-test-before-any-esphome-image) is also blocked.
 - **Not known until the lamp is commissioned:** the lamp's real Vendor ID, Product ID and Matter software version.
 
 ### What is prepared
@@ -339,9 +339,9 @@ Why the gates matter: ESPHome's own OTA writes to the slot address declared in t
 
 ### Gates before pressing Install
 
-1. Nitin has accepted in writing that this route has no independent wired recovery, and that the stock Matter, Govee cloud and Realtek Bluetooth gateway stop working.
+1. All [independent recovery and storage gates](#installation-gates-and-rollback) are met, and the owner explicitly approves a specific test on a recoverable spare, including loss of stock Matter, cloud and Realtek Bluetooth gateway functions. **Not met.**
 2. The wrapper carries the node's real VID/PID and `-vn` above its SoftwareVersion; `ota_image_tool.py show` output was read back.
-3. The lamp was left in a state where a power cycle is possible (on mains, not mid-effect), the controller backup in `captures/` is intact, and Wi-Fi credentials in the yaml secrets are correct for the lamp's own 2.4 GHz network.
+3. Verify that the spare has its **own independent Wi-Fi backup** and that the test network and credentials are correct. A controller backup is for a different chip and does not satisfy this requirement.
 4. The ESPHome device name must not already exist in Home Assistant.
 5. [Step 0](#step-0-stock-re-install-test-before-any-esphome-image) passed on this lamp: the stock-identical image installed, the lamp came back reporting the new serial's version and behaved as before.
 

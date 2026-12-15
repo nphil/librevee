@@ -11,9 +11,9 @@ v1 is in `custom_components/librevee/palettes/`: sources `wled` (downloaded, kep
 WebSocket commands:
 
 - `librevee/palettes/search` `{source, sort?, query?, tag?, page?}` returns `{items: [{id, title, colors: [hex], stops?: [{pos, hex}], tags, source, attribution}], has_more, experimental?}`, 40 per page (`page` counts from 0). Sorts: `wled` name, class, author; `colorhunt` popular, popular_month, popular_year, new; `lifx` name, featured. `tag` is a WLED class or a Color Hunt tag; `query` matches title/author (WLED, LIFX; ignored by Color Hunt). Color Hunt items also carry `likes` and `added`.
-- `librevee/palettes/apply` `{entity_id, colors | stops, motion?: "static", layout?: bands|smooth, reverse?, mirror?, rotate?, boost_saturation?}` paints the palette as a still look (section 8): 8 segments (or the H6072's `segment_count`) sampled in OKLab; H60B0 side ring as a closed loop (mirrored out and back when the ends differ), ripple = most colourful swatch, bottom white for greys, never three zones (reported in `report.approximated`). Brightness is left alone. Returns `{entity_id, preview, report, undo_token}`; `librevee/ai/revert` undoes it. Other motions come with the native effect encoder.
+- `librevee/palettes/apply` accepts a lamp, colours or stops, layout and optional motion. Static palettes use bands or a smooth gradient across the bar or closed ring. Native flow, breathe, twinkle, chase and step use Librevee's own [effect encoder](ai-effects.md); the feed provides the colours, not executable animations. The result includes a preview, a report and an undo token for `librevee/ai/revert`. See [hardware verification limits](lamps.md#verified-and-unverified).
 
-Not built: the Hue-style scenes (v2), the bundled cpt-city set and FastLED palettes, Colormind, animated motions.
+Not built: the Hue-style scenes (v2), the bundled cpt-city set and FastLED palettes, Colormind. The sections below are research and proposals, not a list of enabled sources.
 
 ## 1. Result in one paragraph
 
