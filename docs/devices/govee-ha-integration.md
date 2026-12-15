@@ -170,7 +170,7 @@ Account login: `POST https://app2.govee.com/account/rest/account/v2/login` (emai
 - Legacy (non-struct) music switch: `build_music_mode_packet`, `33 05 01 <on/off> <sensitivity>`, over AWS IoT `ptReal` (`api/ble_packet.py` 109).
 - Where the mode byte is `0x13` the status frame `aa 05 13 ...` confirms music mode.
 
-### 3.3 DIY scenes made in the app (the "Snow effect" and "Isabel's" cases)
+### 3.3 DIY scenes and snapshots made in the app
 
 - The Developer API list can miss scenes made in the app (#296: an H60B3's `diyScene` options were an empty list while the snapshot list had its entry; #314, #298 similar). The integration therefore adds the account list (`groups-diys`, section 3.1), de-duplicated by code against the Developer list (`scene_cache._account_scenes`).
 - `coord._async_send_app_diy` tries up to three ways in order and records the first accepted in `_app_diy_activation`. The code comment says **none is confirmed on hardware**:
@@ -180,7 +180,7 @@ Account login: `POST https://app2.govee.com/account/rest/account/v2/login` (emai
 - `build_diy_effect_packets` (`api/ble_packet.py` 433), recipe from the govee-ultimate and ultimate-govee clients, not from hardware: base64-decode the effect; replace its first byte with `01 02 04`; cut into 17-byte chunks; each chunk becomes `a3 <index> <17 bytes>` with index `0, 1, ...` and `ff` on the last; padded to 19 bytes plus XOR. After the chunks come the `33 05 0a <code LE32>` frame and a mode-report request `aa 05 01`. All frames go in ONE message (`async_send_diy_effect`).
 - So **yes**, a DIY scene (for example "Snow effect" on the H6072) can in principle be turned into local frames, but only from `diyOpCodeBase64`/`effectStr` of the account list (needs the app account token), and the frame layout is unconfirmed. Our docs already describe the `a3` scene stream as `01 <parts> 02` plus 17-byte parts; the DIY variant here starts `01 02 04`, so the third header byte may differ between scene and DIY, or the "parts" byte may be fixed at 2: open question, test on a lamp before relying on it.
 - Over LAN the integration never sends this (the `effect` path needs the MQTT link: `mqtt and diy.effect` in `_async_send_app_diy`), although `async_send_raw_ptreal` could do it. Over LAN our own firmware would send the same frames.
-- **Snapshots** (for example "Isabel's" on the H60B0): the only data in the integration is name plus integer id from the device list. There is no endpoint, no frames, and no decoder for it. The H60B3 report in #296 shows the same shape (`{"name":"...","value":4432872}`). A snapshot is app-side saved state (our `govee-app.md` already notes it as app-only), so the lamp cannot be told "play snapshot N" locally from this data. **Inferred:** to recall one locally we would have to read the app's stored copy of the snapshot's frames; not in this integration.
+- **Snapshots** (for example a saved snapshot on the H60B0): the only data in the integration is name plus integer id from the device list. There is no endpoint, no frames, and no decoder for it. The H60B3 report in #296 shows the same shape (`{"name":"...","value":4432872}`). A snapshot is app-side saved state (our `govee-app.md` already notes it as app-only), so the lamp cannot be told "play snapshot N" locally from this data. **Inferred:** to recall one locally we would have to read the app's stored copy of the snapshot's frames; not in this integration.
 
 ### 3.4 Music mode encodings (summary)
 

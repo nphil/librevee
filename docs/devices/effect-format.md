@@ -108,15 +108,18 @@ Param = effect block with no `ext`. 48 of 48 sceneType-2 scenes parse completely
 * **Ripple block** = `count(1)` then `count × { len(1) body }`; count **1..5**, `len ≤ 34` [FW 0x0102272c]. The count equals the effect count in **94 of 94** scenes [CORPUS]: ripple entry *i* belongs with effect *i* [INFERRED]. Keep them equal.
 * Ripple body = `r0 r1 r2 r3 r4 r5 r6  w(u16 BE)  K  colour[K]`, `len = 10 + 3·K`, `K ≤ 8` [FW 0x0102272c; CORPUS: 192 entries all fit, K = 0 in 132, 1..4 and 7 elsewhere]. `r1` is not read by the firmware (0 in 191 of 192). `w` is always `0001` [CORPUS].
 
-| Byte | Corpus values (top) | Role |
+| Byte | Corpus values (top) | Role (cross-checked against `KmpH60B0Protocol$RippleEffect` in `dex_003` & FW `0x0102272c`) |
 |---|---|---|
-| `r0` | 1 (136), 2 (31), 3 (22), 4 (3) | unknown (looks like a style/pattern number) |
-| `r2` | 1 (165), 10, 5, 15, 60 | unknown |
-| `r3` | 0x32 (55), 0x1e, 0x28, 0x3c, … | unknown (0..100 range) |
-| `r4` | 0x32 (105), 0x64 (63), rare others | unknown (looks like a percentage) |
-| `r5` | 1 (98), 0 (73), 4, 2 | unknown |
-| `r6` | 0x32 (141), 0, 0x1e, … | unknown |
-| colours | K = 0 in 132 of 192 entries | the ripple palette; K = 0 means "no palette of its own" [INFERRED] |
+| `r0` | 1 (136), 2 (31), 3 (22), 4 (3) | Ripple effect style/mode (`RippleEffect.d`, FW `struct[+2]`) |
+| `r1..r2` | `r1` = 0 (191/192); `r2` = 1 (165), 10, 5, 15, 60 | 16-bit BE duration/param in app (`RippleEffect.e`); firmware skips `r1` and stores only `r2` at `struct[+8]` |
+| `r3` | 0x32 (55), 0x1e, 0x28, 0x3c, … | **Ripple flow / motor speed** (`shuiBoWenLiudongSpeed`, `0..100`, `RippleEffect.f`, FW `struct[+3]`) |
+| `r4` | 0x32 (105), 0x64 (63), rare others | Brightness / percentage (`RippleEffect.g`, FW `struct[+4]`) |
+| `r5` | 1 (98), 0 (73), 4, 2 | Ripple mode/flag (`RippleEffect.h`, FW `struct[+5]`) |
+| `r6` | 0x32 (141), 0, 0x1e, … | **Ripple colour-change speed** (`shuiBoWenColorSpeed`, `0..100`, `RippleEffect.i`, FW `struct[+6]`) |
+| `w` (`r7..r8`) | `0001` in corpus | 16-bit BE colour-change time/param (`RippleEffect.j`, FW `struct[+10..11]`) |
+| colours | K = 0 in 132 of 192 entries | Ripple palette (`K <= 8`, `3·K` RGB bytes; `K = 0` = no palette of its own) |
+
+Note also from `H60B0LightEffectConfig` & `H60B0DiyWrlParse` (`dex_003`/`dex_027`): standalone H60B0 water-ripple DIY effects use share code `0x50` (`[0x50, mode, submode, speed, color_count, RGB..., flow_p1, flow_p2]`) sent over **`A3 58`** (`0x58` = 88) instead of `A3 5A`, while `0x0A` and `0x51` use **`A3 5A`** (`0x5A` = 90) and `diyEffectCode == 979` selects custom scene code `402` (`0x0192`).
 
 Ripple fields are written verbatim from corpus templates in the test effects (§8); only the palette is changed.
 
@@ -235,11 +238,11 @@ Suggested order on hardware: (1) H6072 `solid-red`; (2) H60B0 `calib-aurora-5a` 
 ## 9. Open questions
 
 1. H60B0 opcode `5a` is hardware-verified with one new effect (2026-12-14); the ack bytes and the unexplained `02` behaviour (§7) are not.
-2. Meaning of ripple bytes `r0 r2..r6`; whether ripples must equal the effect count.
+2. Exact visual effect of ripple bytes `r0`, `r2`, `r4`, `r5` (`r3` = ripple flow/motor speed and `r6` = ripple colour speed are now confirmed from `KmpH60B0Protocol`); whether ripples must equal the effect count.
 3. Which LEDs are channel 0 and channel 1 (`ext`); the `channel-split-red-blue` test effect answers this.
 4. Where the bottom light (`33 30 03`) is addressed: the mix store (`0x20004cc8`, 0x102 bytes, [FW 0x01029530]) may hold it.
 5. `kind` 2 and 3, `h2`, area-move modes 4..7, brightness shapes 2/3: described from code, not seen working.
-6. H6072 firmware not analysed: engine assumed identical (structure matches the corpus and the HW capture).
+6. H6072 controller `2.04.10` is now analysed ([`h6072-light-controller.md`](h6072-light-controller.md)): `A3 01`/`02` feed `0x01007EF0`, `A3 04` handles DIY, and `A3 41`/`42` handle music/`ab_music`. Fine timing equivalence with H60B0's 20 ms engine is still unmeasured on hardware.
 7. Sequential groups (`ext.group` ≠ `ff`): possible timelines, untested.
 8. `cmdVersion 1` vs `0` on H6072.
 
