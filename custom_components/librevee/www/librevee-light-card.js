@@ -1,0 +1,4021 @@
+/**
+ * Librevee Light Card: zero-dependency ES module for Home Assistant.
+ *
+ * One card for the Govee floor lamps Librevee controls locally over the LAN:
+ *   - H6072 Lyra: a tall corner lamp with one slim segmented light bar.
+ *   - H60B0 Uplighter: a pole lamp with a ripple light on the ceiling, a side ring of 8 segments
+ *     and a white downlight. The lamp lights at most two of the three zones.
+ *
+ * Design note (Lucent, Operate mode)
+ *   - Job: stop opening the Govee app, and make it better. Everything the app did is one tap or two
+ *     away: power, colour, zones, scenes, saved looks, music. On top of that, a Studio to compose looks.
+ *   - Hero: a hardware-authentic SVG of the real lamp that mirrors live state (per-segment colours,
+ *     ripple animation at the set speed, downlight beam). It sits on a night-room stage so light reads
+ *     the same in light and dark themes. Tapping the drawing selects zones and segments.
+ *   - One accent (soft indigo) for selection and primary actions; all other colour comes from the lamp.
+ *   - Four tabs keep a phone calm: Light, Explore, Studio, Music. Wide cards put the drawing beside them.
+ *   - Explore is a gallery with sources: Govee scenes (catalogue categories, pictures when the
+ *     integration provides them), My looks (saved, with rename, replace, delete) and Community
+ *     (shared effects; a ready slot with sign-in and empty states). Tap a tile to play it on the lamp.
+ *   - Studio is the creator. Every change plays on the lamp at once (the lamp is the preview). H60B0:
+ *     pick a layer (ripple, side ring, bottom), colour it, set ripple speed, paint ring segments.
+ *     Both lamps: gradients, palette ideas made from your colour, reverse and shift. Then name it
+ *     and save. Saved looks can be reopened in Studio and saved again.
+ *   - Two paths into Studio. Simple: "Start here" has Surprise me, a mood field, ideas that fit the
+ *     day (a holiday that is close, the hour, the season) and colours from a photo. A result lands in
+ *     the editor below, already on the lamp, with Save, Try another and Undo. Deep: the manual
+ *     editor. Themes (moods, seasons, holidays) are a rail in Explore with matching Govee scenes,
+ *     ready-made palettes and "Make me one".
+ *   - AI is optional. The card asks the integration over WebSocket `librevee/ai/generate` (see
+ *     docs/ai-effects.md) with apply: false, mode surprise|theme|prompt, and plays the answer itself
+ *     through the same services the editor uses, so it is always editable and undoable. It reads
+ *     spec.name, explanation, source (ai|rules|photo) and renders[entity].preview. Without the command
+ *     (unknown_command) Surprise me, themes and photos use built-in generators and a typed word falls
+ *     back to a theme keyword match, with one honest line saying the assistant is not connected.
+ *   - Honest state: the lamp cannot report zones, segments, scenes or looks. These show as "last set"
+ *     (dashed swatches and one quiet note), never as an error. Offline dims the lamp and locks controls.
+ *   - Two-of-three rule: the layer bar and zone tiles say in advance what will switch off.
+ *   - Mobile first: zero horizontal scroll, 44px+ targets, chip rails scroll inside their own strip,
+ *     container queries instead of media queries, prefers-reduced-motion respected.
+ *
+ * Entities are discovered from the lamp's light entity and its device (see ROLE_CANDIDATES); any
+ * role can be pinned with `entities:` in the card config.
+ * Services used: light.turn_on/turn_off, switch.turn_on/turn_off, select.select_option,
+ * number.set_value, button.press, librevee.set_segments, librevee.save_look (from_current),
+ * librevee.rename_look, librevee.delete_look. Community uses the optional WebSocket commands
+ * librevee/community/search and librevee/community/save (see COMMUNITY below), and `librevee/ai/generate`.
+ * Attributes read: scene select `categories` ({category: [scene names]}) and optional `icons`
+ * ({scene name: image url}); look selects optional `previews` ({look name: [[r,g,b], ...]}); the
+ * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
+ */
+
+const CARD_VERSION = "0.2.0";
+const CARD_TAG = "librevee-light-card";
+
+const MODELS = {
+  h6072: { id: "h6072", title: "Lyra floor lamp", kelvin: [2000, 9000], zones: false, segLabel: "Light bar" },
+  h60b0: { id: "h60b0", title: "Uplighter floor lamp", kelvin: [2700, 6500], zones: true, segLabel: "Side ring" },
+};
+
+const ZONES = [
+  { key: "ripple", label: "Ripple", hint: "Moving light on the ceiling", sw: "swRipple", light: "lRipple", rgb: true },
+  { key: "side", label: "Side ring", hint: "Glowing ring around the head", sw: "swSide", light: "lSide", rgb: true },
+  { key: "bottom", label: "Bottom", hint: "White light towards the floor", sw: "swBottom", light: "lBottom", rgb: false },
+];
+const ZONE_LABEL = { ripple: "ripple", side: "side ring", bottom: "bottom light" };
+// When all three would be lit, switching on a zone switches this one off (lamp firmware rule).
+const ZONE_LOSER = { ripple: "bottom", side: "bottom", bottom: "ripple" };
+
+// [domain, suffix, optional regex of object ids to skip]: the entity is `<domain>.<lamp>_<suffix>`.
+const ROLE_CANDIDATES = {
+  scene: ["select", "scene", /diy_scene$/],
+  diy: ["select", "diy_scene"],
+  looks: ["select", "snapshot"],
+  musicMode: ["select", "music_mode"],
+  musicSwitch: ["switch", "music_mode"],
+  musicSens: ["number", "music_sensitivity"],
+  refresh: ["button", "refresh_scenes"],
+  connected: ["binary_sensor", "connected"],
+  speed: ["number", "ripple_flow"],
+  swRipple: ["switch", "ripple_light"],
+  swSide: ["switch", "side_light"],
+  swBottom: ["switch", "bottom_light"],
+  lRipple: ["light", "ripple"],
+  lSide: ["light", "side"],
+  lBottom: ["light", "bottom"],
+};
+const ROLE_ALIASES = {
+  musicMode: ["music_mode", "musicMode"],
+  musicSwitch: ["music_switch", "musicSwitch"],
+  musicSens: ["music_sensitivity", "musicSens"],
+  swRipple: ["ripple_switch", "swRipple"],
+  swSide: ["side_switch", "swSide"],
+  swBottom: ["bottom_switch", "swBottom"],
+  lRipple: ["ripple_light", "lRipple"],
+  lSide: ["side_light", "lSide"],
+  lBottom: ["bottom_light", "lBottom"],
+};
+
+const SWATCHES = [
+  ["Red", "#ff2d2d"],
+  ["Orange", "#ff8a1f"],
+  ["Amber", "#ffc247"],
+  ["Yellow", "#ffe94d"],
+  ["Lime", "#9be22f"],
+  ["Green", "#27d36a"],
+  ["Teal", "#14d2c0"],
+  ["Cyan", "#33c6ff"],
+  ["Blue", "#2f6bff"],
+  ["Violet", "#8a5cff"],
+  ["Pink", "#ff4fa3"],
+  ["Magenta", "#e83bd2"],
+];
+const WHITES = [
+  ["Candle", 2200],
+  ["Warm", 2700],
+  ["Soft", 3200],
+  ["Neutral", 4000],
+  ["Daylight", 5000],
+  ["Cool", 6500],
+  ["Sky", 9000],
+];
+const GRADIENTS = [
+  { name: "Rainbow", stops: ["#ff3b30", "#ff9500", "#ffd60a", "#34c759", "#0a84ff", "#bf5af2"] },
+  { name: "Sunset", stops: ["#ffd166", "#ff7a45", "#e5367a", "#6a2c91"] },
+  { name: "Ocean", stops: ["#b8f3ff", "#27b5e6", "#1666d6", "#1b2a8a"] },
+  { name: "Aurora", stops: ["#5cffb0", "#2ec4b6", "#6a5cff", "#c15cff"] },
+  { name: "Forest", stops: ["#d4f26a", "#53c04a", "#17803d", "#0b4d3a"] },
+  { name: "Candy", stops: ["#ff7ac6", "#ff9bd7", "#b693ff", "#7fd3ff"] },
+];
+
+const TABS = [
+  { key: "light", label: "Light", icon: "sliders" },
+  { key: "scenes", label: "Explore", icon: "compass" },
+  { key: "studio", label: "Studio", icon: "brush" },
+  { key: "music", label: "Music", icon: "music" },
+];
+
+const ICONS = {
+  power: '<path d="M12 3v8M6.4 6.6a8 8 0 1 0 11.2 0"/>',
+  star: '<path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 17l-5.2 2.7 1-5.9L3.5 9.7l5.9-.8z"/>',
+  search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  music: '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/>',
+  sparkle: '<path d="M11 3l1.9 5.6L18.5 10.5 12.9 12.4 11 18l-1.9-5.6L3.5 10.5l5.6-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
+  bookmark: '<path d="M7 4h10v16l-5-3.6L7 20z"/>',
+  image: '<rect x="4" y="5" width="16" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4.5 17l4.5-4 3.5 3 3-2.5 4.5 3.5"/>',
+  chevL: '<path d="M14.5 5.5L8 12l6.5 6.5"/>',
+  sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  bars: '<path d="M6 5h12v3H6zM6 10.5h12v3H6zM6 16h12v3H6z"/>',
+  history: '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14-4.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14 4.5L20 15M20 20v-5h-5"/>',
+  wave: '<path d="M3 9c3-3 6 3 9 0s6 3 9 0M3 15c3-3 6 3 9 0s6 3 9 0"/>',
+  ring: '<ellipse cx="12" cy="11" rx="9" ry="4"/><path d="M3 11v3c0 2.2 4 4 9 4s9-1.8 9-4v-3"/>',
+  down: '<path d="M8 4h8l2 4H6zM12 11v2.5M8 15.5l-1.2 2M12 16.5V20M16 15.5l1.2 2"/>',
+  offline: '<path d="M3 3l18 18M5 9.5a10 10 0 0 1 4-2.4M19 9.5a10 10 0 0 0-4.5-2.7M8.5 13a5.5 5.5 0 0 1 2.2-1.2M15.5 13a5.5 5.5 0 0 0-1.4-1M12 17.5h.01"/>',
+  info: '<circle cx="12" cy="12" r="8"/><path d="M12 11v5M12 8h.01"/>',
+  compass: '<circle cx="12" cy="12" r="8.5"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/>',
+  brush: '<path d="M4 20c3 0 5-1 5-3.5 0-1.5-1-2.5-2.5-2.5S4 15 4 17z"/><path d="M8.5 14.5L19 4l1 1-10.5 10.5"/>',
+  pencil: '<path d="M4 20l1-4 11-11 3 3L8 19z"/><path d="M14 7l3 3"/>',
+  trash: '<path d="M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13M10 11v6M14 11v6"/>',
+  more: '<circle cx="5.5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="18.5" cy="12" r="1.4"/>',
+  rotate: '<path d="M19 12a7 7 0 1 1-2.2-5.1M19 4v4h-4"/>',
+  flip: '<path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4"/>',
+  globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>',
+  user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/>',
+  play: '<path d="M8 5.5v13l11-6.5z"/>',
+  heart: '<path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.5 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z"/>',
+  download: '<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 20h14"/>',
+  lamp: '<path d="M9 3h6l2 7H7zM12 10v10M8 20h8"/>',
+};
+
+function icon(name, size = 20) {
+  return `<svg class="ll-i" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
+}
+
+function esc(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n));
+}
+
+function toNum(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function objectId(entityId) {
+  const s = String(entityId);
+  return s.slice(s.indexOf(".") + 1);
+}
+
+function isUsable(st) {
+  if (!st) return false;
+  const s = String(st.state ?? "").toLowerCase();
+  return s !== "" && s !== "unknown" && s !== "unavailable";
+}
+
+function isNoneOption(o) {
+  return /^(none|off|nothing|-|—)$/i.test(String(o).trim());
+}
+
+// ---------- colour helpers ----------
+
+function rgbToHex(rgb) {
+  return (
+    "#" +
+    rgb
+      .slice(0, 3)
+      .map((v) => clamp(Math.round(Number(v) || 0), 0, 255).toString(16).padStart(2, "0"))
+      .join("")
+  );
+}
+
+function hexToRgb(hex) {
+  const clean = String(hex || "").replace(/^#/, "").trim();
+  if (clean.length !== 6) return [255, 255, 255];
+  const n = Number.parseInt(clean, 16);
+  if (!Number.isFinite(n)) return [255, 255, 255];
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+// Black-body approximation (Tanner Helland); good enough for drawing a white light.
+function kelvinToRgb(kelvin) {
+  const t = clamp(Number(kelvin) || 2700, 1000, 40000) / 100;
+  let r;
+  let g;
+  let b;
+  if (t <= 66) {
+    r = 255;
+    g = 99.4708025861 * Math.log(t) - 161.1195681661;
+    b = t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  } else {
+    r = 329.698727446 * Math.pow(t - 60, -0.1332047592);
+    g = 288.1221695283 * Math.pow(t - 60, -0.0755148492);
+    b = 255;
+  }
+  return [r, g, b].map((v) => Math.round(clamp(v, 0, 255)));
+}
+
+function rgbToHsv([r, g, b]) {
+  r /= 255;
+  g /= 255;
+  b /= 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  return [h, max ? d / max : 0, max];
+}
+
+function hsvToRgb(h, s, v) {
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  const seg = Math.floor((((h % 360) + 360) % 360) / 60);
+  if (seg === 0) [r, g, b] = [c, x, 0];
+  else if (seg === 1) [r, g, b] = [x, c, 0];
+  else if (seg === 2) [r, g, b] = [0, c, x];
+  else if (seg === 3) [r, g, b] = [0, x, c];
+  else if (seg === 4) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [r + m, g + m, b + m].map((n) => Math.round(clamp(n, 0, 1) * 255));
+}
+
+function sampleStops(stops, t) {
+  if (stops.length === 1) return stops[0];
+  const x = clamp(t, 0, 1) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(x));
+  const f = x - i;
+  return stops[i].map((c, k) => Math.round(c + (stops[i + 1][k] - c) * f));
+}
+
+function cssRgb(rgb, alpha) {
+  const [r, g, b] = rgb;
+  return alpha === undefined ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha})`;
+}
+
+// Brightness 0..100 to a visual strength; never fully invisible while the light is on.
+function glowStrength(pct) {
+  return 0.16 + 0.84 * Math.pow(clamp(pct, 0, 100) / 100, 0.8);
+}
+
+function readRgbList(value) {
+  if (Array.isArray(value) && value.length >= 3 && value.slice(0, 3).every((n) => Number.isFinite(Number(n)))) {
+    return value.slice(0, 3).map((n) => clamp(Math.round(Number(n)), 0, 255));
+  }
+  if (typeof value === "string" && /^#?[0-9a-f]{6}$/i.test(value.trim())) return hexToRgb(value.trim());
+  return null;
+}
+
+function kelvinOf(attrs) {
+  const k = toNum(attrs?.color_temp_kelvin);
+  if (k) return k;
+  const mired = toNum(attrs?.color_temp);
+  return mired ? Math.round(1e6 / mired) : null;
+}
+
+// ---------- entity discovery ----------
+
+function hasLampSiblings(states, eid) {
+  return Boolean(states[`select.${objectId(eid)}_scene`]);
+}
+
+function pickPrimary(hass, config) {
+  if (config?.entity) return config.entity;
+  const states = hass?.states || {};
+  const reg = hass?.entities || {};
+  const lights = Object.keys(states)
+    .filter((eid) => eid.startsWith("light."))
+    .sort();
+  const withScenes = lights.filter((eid) => hasLampSiblings(states, eid));
+  if (withScenes.length) return withScenes[0];
+  const own = lights.filter((eid) => reg[eid]?.platform === "librevee" && !/_(ripple|side|bottom)$/.test(eid));
+  return own[0] || "";
+}
+
+// Map every role to an entity id. Siblings come from exact `<lamp>_<suffix>` ids first, then from the
+// lamp's device, so two lamps never mix.
+function resolveLampEntities(hass, config, primary) {
+  const reg = hass?.entities || {};
+  const states = hass?.states || {};
+  const overrides = config?.entities || {};
+  const prefix = primary ? objectId(primary) : "";
+  const deviceId = config?.device_id || (primary ? reg[primary]?.device_id : "") || "";
+  const pool = deviceId ? Object.keys(reg).filter((eid) => reg[eid]?.device_id === deviceId && states[eid]) : [];
+  const map = { primary: primary || "", deviceId };
+  for (const [role, [domain, suffix, skip]] of Object.entries(ROLE_CANDIDATES)) {
+    const key = [role, ...(ROLE_ALIASES[role] || [])].find((k) => overrides[k]);
+    if (key) {
+      map[role] = overrides[key];
+      continue;
+    }
+    if (!prefix) continue;
+    const exact = `${domain}.${prefix}_${suffix}`;
+    if (states[exact]) {
+      map[role] = exact;
+      continue;
+    }
+    const hit = pool
+      .filter((eid) => {
+        if (!eid.startsWith(`${domain}.`)) return false;
+        const obj = objectId(eid);
+        if (skip && skip.test(obj)) return false;
+        return obj === suffix || obj.endsWith(`_${suffix}`);
+      })
+      .sort((a, b) => objectId(a).length - objectId(b).length)[0];
+    if (hit) map[role] = hit;
+  }
+  return map;
+}
+
+function detectModel(hass, config, map) {
+  const forced = String(config?.model || "auto").toLowerCase();
+  if (forced === "h6072" || forced === "h60b0") return forced;
+  const model = String(hass?.devices?.[map.deviceId]?.model || "");
+  if (/60b0/i.test(model)) return "h60b0";
+  if (/6072/i.test(model)) return "h6072";
+  return map.lRipple || map.swRipple || map.speed ? "h60b0" : "h6072";
+}
+
+// Scene categories from the select's `categories` attribute: {name: [scenes]} or [{name, scenes}].
+function normalizeCategories(raw, options) {
+  let cats = [];
+  const names = (list) =>
+    (Array.isArray(list) ? list : []).map((s) => (typeof s === "string" ? s : s?.name)).filter(Boolean);
+  if (Array.isArray(raw)) cats = raw.map((c) => ({ name: String(c?.name ?? c?.category ?? "Scenes"), scenes: names(c?.scenes) }));
+  else if (raw && typeof raw === "object") cats = Object.entries(raw).map(([name, scenes]) => ({ name, scenes: names(scenes) }));
+  const known = new Set(options);
+  const seen = new Set();
+  cats = cats
+    .map((c) => ({
+      name: c.name,
+      scenes: c.scenes.filter((s) => known.has(s) && !seen.has(s) && seen.add(s)),
+    }))
+    .filter((c) => c.scenes.length);
+  const rest = options.filter((o) => !seen.has(o));
+  if (rest.length) cats.push({ name: cats.length ? "Other" : "All scenes", scenes: rest });
+  return cats;
+}
+
+function throttle(fn, ms) {
+  let last = 0;
+  let timer = null;
+  let args = null;
+  const run = () => {
+    timer = null;
+    last = Date.now();
+    fn(...args);
+  };
+  const wrapped = (...a) => {
+    args = a;
+    const wait = ms - (Date.now() - last);
+    if (wait <= 0) {
+      window.clearTimeout(timer);
+      run();
+    } else if (!timer) {
+      timer = window.setTimeout(run, wait);
+    }
+  };
+  wrapped.cancel = () => {
+    window.clearTimeout(timer);
+    timer = null;
+  };
+  return wrapped;
+}
+
+// ---------- hero art ----------
+// Colours reach the drawings through CSS variables on the <svg> (--c0.., --rip-a, --bot ...), so a
+// state change never rebuilds the markup.
+
+// H6072 Lyra: white cylinder base, slim aluminium pole that is the light bar itself.
+// `order` "bottom" means segment 1 is at the bottom of the bar.
+function heroLyra(n, order) {
+  const y0 = 28;
+  const y1 = 336;
+  const h = (y1 - y0) / n;
+  const gap = n > 12 ? 0.8 : 1.4;
+  let segs = "";
+  let glow = "";
+  let hits = "";
+  let sel = "";
+  let lbls = "";
+  for (let i = 0; i < n; i++) {
+    const pos = order === "top" ? i : n - 1 - i;
+    const y = y0 + pos * h;
+    segs += `<rect x="104" y="${(y + gap / 2).toFixed(2)}" width="12" height="${(h - gap).toFixed(2)}" style="fill:var(--c${i})"/>`;
+    glow += `<rect x="70" y="${y.toFixed(2)}" width="80" height="${h.toFixed(2)}" style="fill:var(--c${i})"/>`;
+    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="56" y="${y.toFixed(2)}" width="108" height="${h.toFixed(2)}"/>`;
+    sel += `<rect class="ll-sel" data-sel="${i}" x="96" y="${(y + 1).toFixed(2)}" width="28" height="${(h - 2).toFixed(2)}" rx="5"/>`;
+    lbls += `<text class="ll-lbl" x="132" y="${(y + h / 2 + 3.5).toFixed(2)}">${i + 1}</text>`;
+  }
+  const floorSeg = order === "top" ? n - 1 : 0;
+  return `<svg class="ll-art" viewBox="0 0 220 420" role="img" aria-label="Lyra floor lamp">
+  <defs>
+    <filter id="llBlur" x="-50%" y="-10%" width="200%" height="120%"><feGaussianBlur stdDeviation="11"/></filter>
+    <filter id="llBlurS" x="-50%" y="-100%" width="200%" height="300%"><feGaussianBlur stdDeviation="6"/></filter>
+    <clipPath id="llBar"><rect x="104" y="28" width="12" height="308" rx="6"/></clipPath>
+    <linearGradient id="llAlu" x1="0" x2="1"><stop offset="0" stop-color="#e9ecf0"/><stop offset=".5" stop-color="#a9afb9"/><stop offset="1" stop-color="#7c828d"/></linearGradient>
+    <linearGradient id="llBase" x1="0" x2="1"><stop offset="0" stop-color="#ffffff"/><stop offset=".55" stop-color="#e4e7ec"/><stop offset="1" stop-color="#b9bec8"/></linearGradient>
+    <linearGradient id="llSheenG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".75"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  </defs>
+  <ellipse cx="110" cy="397" rx="64" ry="9" style="fill:var(--c${floorSeg});opacity:calc(var(--aura) * .55)" filter="url(#llBlurS)"/>
+  <ellipse cx="110" cy="396" rx="42" ry="5" fill="rgba(0,0,0,.45)"/>
+  <g class="ll-aura" filter="url(#llBlur)" style="opacity:var(--aura)">${glow}</g>
+  <rect x="101" y="26" width="18" height="312" rx="9" fill="url(#llAlu)"/>
+  <g clip-path="url(#llBar)">
+    <rect x="104" y="28" width="12" height="308" fill="#2a2d36"/>
+    <g class="ll-segs" style="opacity:var(--bar-op)">${segs}</g>
+    <rect x="106" y="28" width="2.4" height="308" fill="#fff" opacity=".28"/>
+    <rect class="ll-sheen" x="104" y="28" width="12" height="70" fill="url(#llSheenG)"/>
+  </g>
+  <rect x="105" y="336" width="10" height="14" fill="#b4bac4"/>
+  <rect x="84" y="347" width="52" height="42" rx="9" fill="url(#llBase)"/>
+  <ellipse cx="110" cy="348" rx="26" ry="4.5" fill="#fff" opacity=".9"/>
+  <path d="M84 380h52v1a8 8 0 0 1-8 8H92a8 8 0 0 1-8-8z" fill="url(#llAlu)"/>
+  <g class="ll-sels">${sel}</g>
+  <g class="ll-lbls">${lbls}</g>
+  <g class="ll-hits">${hits}</g>
+</svg>`;
+}
+
+// H60B0 Uplighter: black pole, flat round head. The top lens throws a moving ripple on the ceiling,
+// the side ring is a band of 8 segments, a white downlight sits on the underside.
+function heroUplighter() {
+  const slice = 25;
+  const x0 = 60;
+  let segs = "";
+  let glow = "";
+  let sel = "";
+  let lbls = "";
+  let hits = "";
+  let dividers = "";
+  for (let i = 0; i < 8; i++) {
+    const x = x0 + i * slice;
+    segs += `<rect x="${x}" y="226" width="${slice + 0.5}" height="70" style="fill:var(--c${i})"/>`;
+    glow += `<rect x="${x}" y="246" width="${slice}" height="26" style="fill:var(--c${i})"/>`;
+    sel += `<rect class="ll-sel ll-sel-band" data-sel="${i}" x="${x}" y="226" width="${slice}" height="70"/>`;
+    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="${x}" y="226" width="${slice}" height="70"/>`;
+    lbls += `<text class="ll-lbl ll-lbl-c" x="${x + slice / 2}" y="304">${i + 1}</text>`;
+    if (i) dividers += `<path d="M${x} 226V296"/>`;
+  }
+  const wave = (y, a) => {
+    let d = `M-80 ${y} Q-60 ${y - a} -40 ${y}`;
+    for (let x = 0; x <= 400; x += 40) d += ` T${x} ${y}`;
+    return d;
+  };
+  return `<svg class="ll-art" viewBox="0 0 320 436" role="img" aria-label="Uplighter floor lamp">
+  <defs>
+    <filter id="llBlurB" x="-40%" y="-80%" width="180%" height="260%"><feGaussianBlur stdDeviation="9"/></filter>
+    <radialGradient id="llFade" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <mask id="llProjMask"><ellipse cx="160" cy="84" rx="146" ry="68" fill="url(#llFade)"/></mask>
+    <radialGradient id="llBlobA"><stop offset="0" style="stop-color:var(--rip-a)" stop-opacity=".95"/><stop offset="1" style="stop-color:var(--rip-a)" stop-opacity="0"/></radialGradient>
+    <radialGradient id="llBlobB"><stop offset="0" style="stop-color:var(--rip-b)" stop-opacity=".9"/><stop offset="1" style="stop-color:var(--rip-b)" stop-opacity="0"/></radialGradient>
+    <radialGradient id="llBlobC"><stop offset="0" style="stop-color:var(--rip-c)" stop-opacity=".85"/><stop offset="1" style="stop-color:var(--rip-c)" stop-opacity="0"/></radialGradient>
+    <linearGradient id="llBeamUp" x1="0" y1="1" x2="0" y2="0"><stop offset="0" style="stop-color:var(--rip-a)" stop-opacity=".5"/><stop offset="1" style="stop-color:var(--rip-a)" stop-opacity="0"/></linearGradient>
+    <linearGradient id="llBeamDown" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--bot)" stop-opacity=".7"/><stop offset="1" style="stop-color:var(--bot)" stop-opacity="0"/></linearGradient>
+    <linearGradient id="llSheenH" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="llHead" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2d303a"/><stop offset=".5" stop-color="#171921"/><stop offset="1" stop-color="#0c0d11"/></linearGradient>
+    <linearGradient id="llPole" x1="0" x2="1"><stop offset="0" stop-color="#2a2c35"/><stop offset=".45" stop-color="#14151b"/><stop offset="1" stop-color="#0b0b0f"/></linearGradient>
+    <pattern id="llHex" width="9" height="7.8" patternUnits="userSpaceOnUse"><path d="M0 3.9h2.25l2.25-3.9 2.25 3.9H9M2.25 3.9L4.5 7.8l2.25-3.9" fill="none" stroke="rgba(255,255,255,.26)" stroke-width=".7"/></pattern>
+    <clipPath id="llBand"><path d="M60 236Q160 262 260 236L260 258Q160 290 60 258Z"/></clipPath>
+    <clipPath id="llProj"><ellipse cx="160" cy="84" rx="146" ry="68"/></clipPath>
+  </defs>
+  <path class="ll-ceil" d="M16 12H304"/>
+  <g class="ll-ripple" style="opacity:var(--rip-op)">
+    <polygon points="122,200 198,200 270,100 50,100" fill="url(#llBeamUp)"/>
+    <g mask="url(#llProjMask)">
+      <ellipse cx="160" cy="84" rx="146" ry="68" style="fill:var(--rip-a)" opacity=".34"/>
+      <circle class="ll-blob b1" cx="118" cy="84" r="62" fill="url(#llBlobA)"/>
+      <circle class="ll-blob b2" cx="198" cy="76" r="58" fill="url(#llBlobB)"/>
+      <circle class="ll-blob b3" cx="160" cy="98" r="54" fill="url(#llBlobC)"/>
+      <g class="ll-waves" clip-path="url(#llProj)">
+        <path class="ll-wave w1" d="${wave(66, 14)}"/>
+        <path class="ll-wave w2" d="${wave(92, 12)}"/>
+        <path class="ll-wave w3" d="${wave(112, 9)}"/>
+      </g>
+    </g>
+  </g>
+  <g style="opacity:var(--bot-op)">
+    <polygon points="132,280 188,280 258,424 62,424" fill="url(#llBeamDown)"/>
+    <ellipse cx="160" cy="424" rx="96" ry="10" style="fill:var(--bot)" opacity=".5" filter="url(#llBlurB)"/>
+  </g>
+  <rect x="156" y="276" width="8" height="148" fill="url(#llPole)"/>
+  <ellipse cx="160" cy="426" rx="58" ry="7" fill="#15161b"/>
+  <ellipse cx="160" cy="424.5" rx="56" ry="5.5" fill="#23252d"/>
+  <path d="M50 236C50 214 96 194 160 194C224 194 270 214 270 236C270 262 222 284 160 284C98 284 50 262 50 236Z" fill="url(#llHead)" stroke="rgba(255,255,255,.14)" stroke-width="1"/>
+  <path d="M58 230C62 212 104 198 160 198C216 198 258 212 262 230C238 220 200 216 160 216C120 216 82 220 58 230Z" fill="rgba(255,255,255,.07)"/>
+  <g class="ll-bandglow" filter="url(#llBlurB)" style="opacity:var(--side-op)">${glow}</g>
+  <g clip-path="url(#llBand)">
+    <rect x="60" y="226" width="200" height="70" fill="#20222b"/>
+    <g style="opacity:var(--side-op)">${segs}</g>
+    <g class="ll-dividers">${dividers}</g>
+    <rect class="ll-sheen ll-sheen-h" x="60" y="226" width="60" height="70" fill="url(#llSheenH)"/>
+    <g class="ll-sels">${sel}</g>
+    <g class="ll-hits ll-hits-band">${hits}</g>
+  </g>
+  <ellipse cx="160" cy="201" rx="55" ry="11.5" fill="#0b0c10" stroke="rgba(255,255,255,.18)" stroke-width="1"/>
+  <ellipse cx="160" cy="201" rx="47" ry="8.8" style="fill:var(--rip-a);opacity:calc(var(--rip-op) * .55)"/>
+  <ellipse cx="160" cy="201" rx="47" ry="8.8" fill="url(#llHex)"/>
+  <ellipse cx="160" cy="280" rx="27" ry="4.4" fill="#08080b"/>
+  <ellipse cx="160" cy="280" rx="22" ry="3" style="fill:var(--bot);opacity:calc(.25 + var(--bot-op) * .75)"/>
+  <g class="ll-lbls">${lbls}</g>
+  <ellipse class="ll-hit" data-act="zone" data-zone="ripple" cx="160" cy="104" rx="150" ry="104"/>
+  <rect class="ll-hit" data-act="zone" data-zone="bottom" x="60" y="298" width="200" height="132"/>
+</svg>`;
+}
+
+// ---------- reusable controls ----------
+
+function makeSlider({ label, min, max, step = 1, format, onInput, onChange, ms = 170 }) {
+  const el = document.createElement("div");
+  el.className = "ll-slider";
+  el.innerHTML = `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><output class="ll-slider-val"></output></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`;
+  const input = el.querySelector("input");
+  const out = el.querySelector("output");
+  let fmt = format || ((v) => String(v));
+  let dragging = false;
+  let hold = 0;
+  const paint = () => {
+    const lo = Number(input.min);
+    const hi = Number(input.max);
+    input.style.setProperty("--fill", `${hi > lo ? ((Number(input.value) - lo) / (hi - lo)) * 100 : 0}%`);
+    out.textContent = fmt(Number(input.value));
+  };
+  const live = throttle((v) => onInput && onInput(v), ms);
+  const end = () => {
+    dragging = false;
+  };
+  input.addEventListener("pointerdown", () => {
+    dragging = true;
+  });
+  input.addEventListener("pointerup", end);
+  input.addEventListener("pointercancel", end);
+  input.addEventListener("blur", end);
+  input.addEventListener("input", () => {
+    hold = Date.now() + 1500;
+    paint();
+    live(Number(input.value));
+  });
+  input.addEventListener("change", () => {
+    hold = Date.now() + 1500;
+    live.cancel();
+    paint();
+    if (onChange) onChange(Number(input.value));
+    dragging = false;
+  });
+  return {
+    el,
+    input,
+    set(v) {
+      if (v === null || v === undefined || dragging || Date.now() < hold) return;
+      input.value = String(v);
+      paint();
+    },
+    range(lo, hi) {
+      if (Number(input.min) !== lo) input.min = String(lo);
+      if (Number(input.max) !== hi) input.max = String(hi);
+      paint();
+    },
+    track(css) {
+      input.style.setProperty("--track", css);
+    },
+    disabled(flag) {
+      input.disabled = Boolean(flag);
+    },
+    format(fn) {
+      fmt = fn;
+      paint();
+    },
+  };
+}
+
+const HUE_TRACK = "linear-gradient(to right,#ff0000,#ffff00,#00ff00,#00ffff,#0000ff,#ff00ff,#ff0000)";
+
+// Colour / white picker. Emits cb.color([r,g,b]) or cb.white(kelvin).
+function makePicker(cb) {
+  const el = document.createElement("div");
+  el.className = "ll-picker";
+  el.innerHTML = `
+    <div class="ll-switch" role="tablist" aria-label="Colour or white">
+      <button type="button" role="tab" data-pmode="color">${icon("sparkle", 18)}<span>Colour</span></button>
+      <button type="button" role="tab" data-pmode="white">${icon("sun", 18)}<span>White</span></button>
+    </div>
+    <div class="ll-pmode" data-ppanel="color">
+      <div class="ll-hue"></div>
+      <div class="ll-sat"></div>
+      <div class="ll-swatches" role="group" aria-label="Colours">
+        ${SWATCHES.map(([n, hx]) => `<button type="button" class="ll-sw" data-hex="${hx}" style="--sw:${hx}" aria-label="${n}" title="${n}"></button>`).join("")}
+        <label class="ll-sw ll-sw-custom" title="Pick any colour"><input type="color" aria-label="Pick any colour" value="#ffffff">${icon("plus", 16)}</label>
+      </div>
+    </div>
+    <div class="ll-pmode" data-ppanel="white" hidden>
+      <div class="ll-kelvin"></div>
+      <div class="ll-chips ll-whites" role="group" aria-label="White presets"></div>
+    </div>`;
+  const hue = makeSlider({
+    label: "Hue",
+    min: 0,
+    max: 359,
+    format: (v) => `${Math.round(v)}°`,
+    onInput: (h) => emitColor(h, sat.input.value),
+    onChange: (h) => emitColor(h, sat.input.value),
+  });
+  hue.track(HUE_TRACK);
+  const sat = makeSlider({
+    label: "Saturation",
+    min: 0,
+    max: 100,
+    format: (v) => `${Math.round(v)}%`,
+    onInput: (s) => emitColor(hue.input.value, s),
+    onChange: (s) => emitColor(hue.input.value, s),
+  });
+  const kel = makeSlider({
+    label: "Warmth",
+    min: 2000,
+    max: 9000,
+    step: 50,
+    format: (v) => `${Math.round(v)} K`,
+    onInput: (k) => cb.white(k),
+    onChange: (k) => cb.white(k),
+  });
+  el.querySelector(".ll-hue").appendChild(hue.el);
+  el.querySelector(".ll-sat").appendChild(sat.el);
+  el.querySelector(".ll-kelvin").appendChild(kel.el);
+  const custom = el.querySelector('input[type="color"]');
+  const emitColor = (h, s) => {
+    const rgb = hsvToRgb(Number(h), Number(s) / 100, 1);
+    self.hsv = [Number(h), Number(s) / 100];
+    sat.track(`linear-gradient(to right,#ffffff,${rgbToHex(hsvToRgb(Number(h), 1, 1))})`);
+    cb.color(rgb);
+  };
+  const self = {
+    el,
+    mode: "color",
+    hsv: [30, 1],
+    lastDeviceMode: null,
+    setMode(mode) {
+      self.mode = mode;
+      el.querySelectorAll("[data-pmode]").forEach((b) => {
+        const on = b.dataset.pmode === mode;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      el.querySelectorAll("[data-ppanel]").forEach((p) => {
+        p.hidden = p.dataset.ppanel !== mode;
+      });
+    },
+    // allowColor false: white only (the bottom light).
+    sync({ mode, rgb, kelvin, range, allowColor }) {
+      const [lo, hi] = range;
+      kel.range(lo, hi);
+      kel.track(
+        `linear-gradient(to right,${[0, 0.2, 0.4, 0.6, 0.8, 1]
+          .map((t) => rgbToHex(kelvinToRgb(lo + (hi - lo) * t)))
+          .join(",")})`
+      );
+      if (kelvin) kel.set(clamp(kelvin, lo, hi));
+      const whites = WHITES.filter(([, k]) => k >= lo && k <= hi);
+      const wEl = el.querySelector(".ll-whites");
+      const wSig = whites.map(([, k]) => k).join(",");
+      if (wEl.dataset.sig !== wSig) {
+        wEl.dataset.sig = wSig;
+        wEl.innerHTML = whites
+          .map(
+            ([n, k]) =>
+              `<button type="button" class="ll-chip ll-white" data-k="${k}" style="--sw:${rgbToHex(kelvinToRgb(k))}"><i></i>${n}</button>`
+          )
+          .join("");
+      }
+      const near = kelvin ? whites.reduce((b, w) => (Math.abs(w[1] - kelvin) < Math.abs(b[1] - kelvin) ? w : b), whites[0]) : null;
+      wEl.querySelectorAll(".ll-white").forEach((b) => {
+        b.classList.toggle("is-on", mode === "white" && near && Number(b.dataset.k) === near[1] && Math.abs(near[1] - kelvin) < 120);
+      });
+      el.querySelector('[data-pmode="color"]').hidden = !allowColor;
+      if (!allowColor && self.mode !== "white") self.setMode("white");
+      if (self.lastDeviceMode !== mode) {
+        self.lastDeviceMode = mode;
+        self.setMode(allowColor ? mode : "white");
+      }
+      if (rgb && allowColor) {
+        const [h, s] = rgbToHsv(rgb);
+        if (s > 0.02) self.hsv = [h, s];
+        hue.set(Math.round(self.hsv[0]) % 360);
+        sat.set(Math.round(self.hsv[1] * 100));
+        sat.track(`linear-gradient(to right,#ffffff,${rgbToHex(hsvToRgb(self.hsv[0], 1, 1))})`);
+        custom.value = rgbToHex(rgb);
+        el.querySelectorAll(".ll-sw[data-hex]").forEach((b) => {
+          const c = hexToRgb(b.dataset.hex);
+          b.classList.toggle("is-on", mode === "color" && c.every((v, i) => Math.abs(v - rgb[i]) < 6));
+        });
+      }
+    },
+    disabled(flag) {
+      el.classList.toggle("is-disabled", Boolean(flag));
+      el.querySelectorAll("button,input").forEach((n) => {
+        n.disabled = Boolean(flag);
+      });
+    },
+  };
+  el.addEventListener("click", (e) => {
+    const m = e.target.closest("[data-pmode]");
+    if (m) {
+      self.setMode(m.dataset.pmode);
+      return;
+    }
+    const sw = e.target.closest(".ll-sw[data-hex]");
+    if (sw) {
+      cb.color(hexToRgb(sw.dataset.hex));
+      return;
+    }
+    const w = e.target.closest(".ll-white");
+    if (w) cb.white(Number(w.dataset.k));
+  });
+  custom.addEventListener("change", () => cb.color(hexToRgb(custom.value)));
+  self.setMode("color");
+  return self;
+}
+// ---------- styles ----------
+
+const STYLES = `
+:host {
+  display: block;
+  container-type: inline-size;
+  --ll-accent: #9a9bff;
+  --ll-accent-ink: #10112b;
+  --ll-accent-soft: color-mix(in srgb, var(--ll-accent) 20%, transparent);
+  --ll-surface: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 5%, transparent);
+  --ll-surface-2: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 9%, transparent);
+  --ll-border: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 13%, transparent);
+  --ll-track: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 20%, transparent);
+  --ll-fg2: var(--secondary-text-color, #9ca3af);
+  --ll-warn: var(--warning-color, #f59e0b);
+  --ll-fault: var(--error-color, #ef4444);
+  --ll-radius: var(--ha-card-border-radius, 14px);
+  --ll-ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+:host([data-theme="light"]) {
+  --ll-accent: #4f46e5;
+  --ll-accent-ink: #ffffff;
+  --ll-warn: #b45309;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button:disabled, input:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--ll-accent); outline-offset: 2px; }
+.ll-i { flex: none; display: block; }
+
+ha-card {
+  display: block;
+  position: relative;
+  overflow: clip;
+  border-radius: var(--ll-radius);
+  font-family: var(--ha-font-family-body, var(--paper-font-body1_-_font-family, Roboto, system-ui, sans-serif));
+  background: var(--ha-card-background, var(--card-background-color, #1c1c1e));
+  color: var(--primary-text-color);
+  max-width: 100%;
+}
+.ll {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+}
+.ll-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.ll-title { flex: 1; min-width: 0; }
+.ll-title h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-sub { margin-top: 2px; font-size: 13px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-sub[data-tone="warn"] { color: var(--ll-warn); }
+.ll-power {
+  width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  border: 1.5px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color);
+  transition: background 200ms var(--ll-ease), color 200ms var(--ll-ease), border-color 200ms;
+}
+.ll-power:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-power[aria-pressed="true"] { background: var(--ll-accent); color: var(--ll-accent-ink); border-color: var(--ll-accent); }
+.ll-power:disabled { opacity: 0.45; }
+.ll-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+.ll-side { display: grid; gap: 12px; min-width: 0; align-content: start; }
+
+@container (min-width: 640px) {
+  .ll { padding: 18px; gap: 14px; }
+  .ll-main { grid-template-columns: minmax(230px, 0.72fr) minmax(0, 1.28fr); gap: 20px; align-items: start; }
+  .ll-art { height: 392px !important; }
+  .ll-stage { min-height: 410px !important; }
+  .ll-col-stage { position: sticky; top: calc(var(--header-height, 0px) + 8px); }
+}
+@container (max-width: 639px) {
+  .ll[data-tab="studio"] .ll-col-stage { position: sticky; top: var(--header-height, 0px); z-index: 6; margin: 0 -14px; padding: 4px 14px 8px; background: var(--ha-card-background, var(--card-background-color, #1c1c1e)); }
+  .ll[data-tab="studio"] .ll-stage { min-height: 0; padding-top: 6px; }
+  .ll[data-tab="studio"] .ll-art { height: 168px; }
+  .ll[data-tab="studio"] .ll-assumed { display: none; }
+}
+@container (min-width: 960px) {
+  .ll-main { grid-template-columns: minmax(300px, 0.8fr) minmax(0, 1.2fr); }
+}
+
+/* Stage */
+.ll-stage {
+  position: relative; display: flex; align-items: flex-end; justify-content: center;
+  min-height: 292px; padding: 14px 8px 0; overflow: hidden; border-radius: 14px;
+  border: 1px solid var(--ll-border);
+  background:
+    radial-gradient(ellipse 70% 52% at 50% 36%, var(--glow-a, transparent), transparent 74%),
+    radial-gradient(ellipse 80% 26% at 50% 100%, var(--glow-b, transparent), transparent 76%),
+    #0b0d14;
+  transition: background 400ms ease;
+}
+.ll-art { display: block; height: 290px; width: auto; max-width: 100%; overflow: visible; --aura: 0; --bar-op: 1; --rip-op: 0; --side-op: 0; --bot-op: 0; --rip-dur: 12s; --rip-play: running; }
+.ll-art text { font: 600 9.5px var(--ha-font-family-body, system-ui, sans-serif); }
+.ll-hit { fill: transparent; pointer-events: all; cursor: pointer; }
+.ll-hit:hover { fill: rgba(255,255,255,0.08); }
+.ll-sel { fill: rgba(154,155,255,0.35); stroke: #c9caff; stroke-width: 1.6; display: none; pointer-events: none; }
+.ll-sel.is-on { display: block; }
+.ll-lbl { fill: #fff; stroke: rgba(8,9,14,0.85); stroke-width: 2.4px; paint-order: stroke; display: none; pointer-events: none; }
+.ll-lbl-c { text-anchor: middle; }
+.ll-art.show-labels .ll-lbl { display: block; }
+.ll-ceil { stroke: rgba(255,255,255,0.12); stroke-width: 1; stroke-dasharray: 3 5; fill: none; }
+.ll-dividers path { stroke: rgba(8,9,14,0.55); stroke-width: 1; }
+.ll-art[data-lit="0"] .ll-segs, .ll-art[data-lit="0"] .ll-aura { opacity: 0 !important; }
+.ll-art[data-lit="0"] .ll-segs { display: none; }
+.ll-art.is-off-hw { filter: saturate(0.2) brightness(0.8); }
+
+.ll-blob { transform-box: fill-box; transform-origin: center; animation: ll-drift var(--rip-dur) ease-in-out infinite alternate; animation-play-state: var(--rip-play); }
+.ll-blob.b2 { animation-name: ll-drift-2; animation-duration: calc(var(--rip-dur) * 1.3); }
+.ll-blob.b3 { animation-name: ll-drift-3; animation-duration: calc(var(--rip-dur) * 0.8); }
+.ll-wave { fill: none; stroke-width: 1.6; stroke-linecap: round; animation: ll-wave calc(var(--rip-dur) * 1.1) linear infinite; animation-play-state: var(--rip-play); }
+.ll-wave.w1 { stroke: rgba(255,255,255,0.55); }
+.ll-wave.w2 { stroke: rgba(255,255,255,0.4); animation-duration: calc(var(--rip-dur) * 1.5); animation-direction: reverse; }
+.ll-wave.w3 { stroke: rgba(255,255,255,0.3); animation-duration: calc(var(--rip-dur) * 0.9); }
+@keyframes ll-drift { 0% { transform: translate(-30px, 8px) scale(1); } 50% { transform: translate(22px, -10px) scale(1.28); } 100% { transform: translate(-6px, 12px) scale(0.9); } }
+@keyframes ll-drift-2 { 0% { transform: translate(26px, -6px) scale(1.1); } 50% { transform: translate(-24px, 10px) scale(0.85); } 100% { transform: translate(14px, 4px) scale(1.25); } }
+@keyframes ll-drift-3 { 0% { transform: translate(0, 12px) scale(0.9); } 50% { transform: translate(-16px, -12px) scale(1.2); } 100% { transform: translate(18px, 2px) scale(1); } }
+@keyframes ll-wave { to { transform: translateX(-80px); } }
+.ll-sheen { opacity: 0; }
+.ll-art.is-scene .ll-sheen { opacity: 0.55; animation: ll-sheen-v 3.2s linear infinite; }
+.ll-art.is-scene .ll-sheen-h { animation-name: ll-sheen-h; }
+@keyframes ll-sheen-v { from { transform: translateY(-80px); } to { transform: translateY(340px); } }
+@keyframes ll-sheen-h { from { transform: translateX(-70px); } to { transform: translateX(220px); } }
+
+.ll-stage-top { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; gap: 8px; z-index: 2; pointer-events: none; }
+.ll-chip-stage {
+  pointer-events: auto; display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 30px; padding: 0 12px;
+  border-radius: 999px; background: rgba(255,255,255,0.12); color: #f1f2f8; font-size: 12.5px; line-height: 1.2; backdrop-filter: blur(6px);
+}
+.ll-chip-stage span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ll-chip-stage button { display: inline-grid; place-items: center; min-width: 34px; min-height: 34px; margin: 0 -8px 0 0; border-radius: 50%; color: inherit; }
+.ll-chip-stage button:hover { background: rgba(255,255,255,0.14); }
+.ll-chip-stage.is-bad { background: rgba(239,68,68,0.28); }
+.ll-tag .ll-live { background: currentColor; }
+.ll-live { width: 7px; height: 7px; border-radius: 50%; background: #9a9bff; animation: ll-pulse 1.8s ease-in-out infinite; flex: none; }
+@keyframes ll-pulse { 50% { opacity: 0.35; transform: scale(0.8); } }
+.ll-assumed { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; line-height: 1.4; color: var(--ll-fg2); }
+.ll-assumed .ll-i { margin-top: 1px; }
+
+/* Tabs */
+.ll-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; padding: 4px; border-radius: 14px; background: var(--ll-surface); }
+.ll-tab {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 54px; border-radius: 10px;
+  font-size: 12.5px; font-weight: 500; color: var(--ll-fg2); min-width: 0; transition: background 180ms, color 180ms;
+}
+.ll-tab span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 2px; }
+.ll-tab:hover { background: var(--ll-surface-2); }
+.ll-tab[aria-selected="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
+.ll-tab[aria-selected="true"] .ll-i { color: var(--ll-accent); }
+@container (min-width: 640px) { .ll-tab { flex-direction: row; gap: 8px; min-height: 46px; font-size: 14px; } }
+
+.ll-pane { display: grid; gap: 18px; min-width: 0; container-type: inline-size; container-name: llpane; }
+.ll-section { display: grid; gap: 10px; min-width: 0; }
+.ll-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
+.ll-section-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.ll-note { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--ll-fg2); }
+.ll-note.warn { color: var(--ll-warn); }
+.ll-last { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ll-fg2); white-space: nowrap; }
+.ll-locked { opacity: 0.45; pointer-events: none; }
+
+/* Buttons and chips */
+.ll-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 16px; border-radius: 12px;
+  border: 1px solid var(--ll-border); background: var(--ll-surface); font-size: 14px; font-weight: 500; transition: background 160ms;
+}
+.ll-btn:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-btn.primary { background: var(--ll-accent); color: var(--ll-accent-ink); border-color: var(--ll-accent); font-weight: 600; }
+.ll-btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ll-accent) 88%, var(--primary-text-color)); }
+.ll-btn:disabled { opacity: 0.45; }
+.ll-chips { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.ll-chip {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 14px; border-radius: 999px; font-size: 13.5px;
+  border: 1px solid var(--ll-border); background: var(--ll-surface); white-space: nowrap; transition: background 160ms, border-color 160ms;
+}
+.ll-chip:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-chip.is-on { background: var(--ll-accent-soft); border-color: color-mix(in srgb, var(--ll-accent) 65%, transparent); font-weight: 600; }
+.ll-chip small { color: var(--ll-fg2); font-size: 12px; }
+.ll-chip i { width: 14px; height: 14px; border-radius: 50%; background: var(--sw, #fff); border: 1px solid var(--ll-border); }
+.ll-rail { display: flex; gap: 8px; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding: 2px 0; }
+.ll-rail::-webkit-scrollbar { display: none; }
+.ll-rail .ll-chip { flex: none; }
+.ll-switch { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; padding: 3px; border-radius: 12px; background: var(--ll-surface); }
+.ll-switch button { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 42px; border-radius: 9px; font-size: 14px; color: var(--ll-fg2); }
+.ll-switch button.is-on, .ll-switch button[aria-selected="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
+
+/* Sliders */
+.ll-slider { display: grid; gap: 0; min-width: 0; }
+.ll-slider-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13.5px; }
+.ll-slider-label { font-weight: 500; }
+.ll-slider-val { color: var(--ll-fg2); font-variant-numeric: tabular-nums; }
+.ll-slider input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 40px; margin: 0; background: transparent; touch-action: pan-y; }
+.ll-slider input[type="range"]::-webkit-slider-runnable-track { height: 10px; border-radius: 5px; background: var(--track, linear-gradient(to right, var(--ll-accent) var(--fill, 0%), var(--ll-track) var(--fill, 0%))); }
+.ll-slider input[type="range"]::-moz-range-track { height: 10px; border-radius: 5px; background: var(--track, linear-gradient(to right, var(--ll-accent) var(--fill, 0%), var(--ll-track) var(--fill, 0%))); }
+.ll-slider input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: -8px; border-radius: 50%; background: #fff; border: 3px solid var(--ll-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.35); }
+.ll-slider input[type="range"]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 50%; background: #fff; border: 3px solid var(--ll-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.35); }
+.ll-slider input[type="range"]:disabled { opacity: 0.5; }
+
+/* Picker */
+.ll-picker { display: grid; gap: 10px; min-width: 0; }
+.ll-pmode { display: grid; gap: 6px; min-width: 0; }
+.ll-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); gap: 8px; margin-top: 2px; }
+.ll-sw { position: relative; height: 40px; min-width: 0; border-radius: 12px; background: var(--sw, #fff); border: 1px solid color-mix(in srgb, var(--primary-text-color) 22%, transparent); display: grid; place-items: center; cursor: pointer; }
+.ll-sw.is-on { box-shadow: 0 0 0 2px var(--ha-card-background, var(--card-background-color, #1c1c1e)), 0 0 0 4px var(--ll-accent); }
+.ll-sw-custom { background: conic-gradient(#f33, #fc3, #3d6, #3cf, #63f, #f3c, #f33); color: #fff; }
+.ll-sw-custom .ll-i { filter: drop-shadow(0 0 2px rgba(0,0,0,0.7)); }
+.ll-sw-custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.ll-picker.is-disabled { opacity: 0.45; }
+
+/* Zones */
+.ll-zones { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ll-zone { display: grid; grid-template-rows: 1fr auto; min-width: 0; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); overflow: hidden; transition: border-color 180ms, background 180ms; }
+.ll-zone.is-target { border-color: var(--ll-accent); background: var(--ll-accent-soft); box-shadow: inset 0 0 0 1px var(--ll-accent); }
+.ll-zone-main { display: grid; gap: 4px; justify-items: start; align-content: start; padding: 12px 10px 8px; text-align: left; min-width: 0; min-height: 96px; }
+.ll-zone-dot { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: var(--zc, #888); color: #fff; border: 1.5px dashed color-mix(in srgb, #fff 55%, transparent); }
+.ll-zone-dot .ll-i { filter: drop-shadow(0 0 2px rgba(0,0,0,0.65)); }
+.ll-zone.is-off .ll-zone-dot { background: var(--ll-surface-2); color: var(--ll-fg2); border-color: var(--ll-border); }
+.ll-zone.is-off .ll-zone-dot .ll-i { filter: none; }
+.ll-zone-name { font-size: 14px; font-weight: 600; line-height: 1.2; }
+.ll-zone-state { font-size: 12.5px; color: var(--ll-fg2); line-height: 1.3; }
+.ll-zone-act { min-height: 44px; border-top: 1px solid var(--ll-border); font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; padding: 0 6px; text-align: center; gap: 6px; }
+.ll-zone-act:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-zone-act[aria-pressed="true"] { color: var(--ll-accent); }
+.ll-zone-hint { font-size: 12px; line-height: 1.25; color: var(--ll-warn); padding: 0 10px 8px; min-height: 0; }
+.ll-zone-hint:empty { display: none; }
+.ll-target { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 36px; font-size: 13.5px; }
+.ll-target b { font-weight: 600; }
+.ll-target .ll-btn { min-height: 36px; padding: 0 12px; font-size: 13px; }
+
+/* Segments */
+.ll-strip-wrap { display: grid; gap: 4px; min-width: 0; }
+.ll-strip { display: grid; grid-template-columns: repeat(var(--cols, 8), minmax(0, 1fr)); gap: 6px; }
+.ll-cell { position: relative; height: 48px; min-width: 0; border-radius: 10px; background: var(--c, #666); color: var(--ink, #fff); font-size: 13px; font-weight: 700; display: grid; place-items: center; border: 1px solid color-mix(in srgb, var(--primary-text-color) 20%, transparent); }
+.ll-cell.is-unset { border: 1.5px dashed color-mix(in srgb, var(--primary-text-color) 45%, transparent); }
+.ll-cell.is-sel { box-shadow: 0 0 0 2px var(--ha-card-background, var(--card-background-color, #1c1c1e)), 0 0 0 4px var(--ll-accent); }
+.ll-cell.is-sel::after { content: ""; position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--ll-accent); border: 1.5px solid #fff; }
+.ll-strip-ends { display: flex; justify-content: space-between; font-size: 12px; color: var(--ll-fg2); }
+.ll-palettes { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 8px; }
+.ll-pal { display: grid; gap: 6px; padding: 8px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); text-align: left; font-size: 13px; font-weight: 500; min-width: 0; }
+.ll-pal:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-pal i { display: block; height: 12px; border-radius: 6px; background: var(--g); }
+.ll-pal:disabled { opacity: 0.45; }
+
+/* Scenes */
+.ll-search { position: relative; display: flex; align-items: center; min-width: 0; }
+.ll-search .ll-i { position: absolute; left: 14px; color: var(--ll-fg2); pointer-events: none; }
+.ll-search input { width: 100%; min-height: 46px; padding: 0 44px 0 42px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; }
+.ll-search input::placeholder { color: var(--ll-fg2); }
+.ll-search input:focus { outline: 2px solid var(--ll-accent); outline-offset: 0; border-color: transparent; }
+.ll-search button { position: absolute; right: 2px; width: 44px; height: 44px; display: grid; place-items: center; color: var(--ll-fg2); border-radius: 50%; }
+.ll-group { display: grid; gap: 2px; }
+.ll-group-h { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 2px 4px; font-size: 13px; font-weight: 600; color: var(--primary-text-color); }
+.ll-group-h small { font-weight: 400; color: var(--ll-fg2); font-size: 12px; }
+.ll-rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+@container llpane (min-width: 520px) { .ll-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; } }
+.ll-row { display: flex; align-items: stretch; min-width: 0; border-radius: 12px; transition: background 140ms; }
+.ll-row:hover { background: var(--ll-surface); }
+.ll-row.is-active { background: var(--ll-accent-soft); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 60%, transparent); }
+.ll-row-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 4px 6px 12px; text-align: left; border-radius: 12px; }
+.ll-row-text { display: grid; min-width: 0; flex: 1; }
+.ll-row-name { font-size: 14.5px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-row-sub { font-size: 12px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-row.is-active .ll-row-name { font-weight: 600; }
+.ll-tag { flex: none; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--ll-accent); color: var(--ll-accent-ink); font-weight: 600; display: inline-flex; align-items: center; gap: 5px; }
+.ll-star { flex: none; width: 44px; display: grid; place-items: center; color: var(--ll-fg2); border-radius: 12px; }
+.ll-star:hover { color: var(--primary-text-color); }
+.ll-star[aria-pressed="true"] { color: #f5b301; }
+.ll-star[aria-pressed="true"] svg { fill: currentColor; }
+.ll-empty { padding: 22px 8px; text-align: center; color: var(--ll-fg2); font-size: 14px; line-height: 1.5; }
+.ll-more { width: 100%; }
+.ll-save { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.ll-save input { min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; min-width: 0; }
+.ll-save input:focus { outline: 2px solid var(--ll-accent); outline-offset: 0; border-color: transparent; }
+
+/* Music */
+.ll-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; padding: 4px 4px 4px 14px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); }
+.ll-toggle-row b { font-weight: 600; font-size: 14.5px; }
+.ll-toggle-row small { display: block; color: var(--ll-fg2); font-size: 12.5px; }
+.ll-toggle { width: 56px; height: 44px; display: grid; place-items: center; flex: none; }
+.ll-toggle i { position: relative; width: 44px; height: 26px; border-radius: 13px; background: var(--ll-track); transition: background 200ms var(--ll-ease); }
+.ll-toggle i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.4); transition: transform 200ms var(--ll-ease); }
+.ll-toggle[aria-pressed="true"] i { background: var(--ll-accent); }
+.ll-toggle[aria-pressed="true"] i::after { transform: translateX(18px); }
+
+.ll-offline { padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--ll-fault) 14%, transparent); border: 1px solid color-mix(in srgb, var(--ll-fault) 40%, transparent); font-size: 13.5px; line-height: 1.45; display: flex; gap: 10px; align-items: flex-start; }
+.ll-empty-card { padding: 20px; text-align: center; color: var(--ll-fg2); font-size: 14px; line-height: 1.5; }
+
+/* Explore */
+.ll-src { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr); gap: 4px; padding: 3px; border-radius: 12px; background: var(--ll-surface); }
+.ll-src button { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 44px; padding: 0 4px; border-radius: 9px; font-size: 13.5px; color: var(--ll-fg2); min-width: 0; }
+.ll-src button svg { flex: none; }
+.ll-src button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-src button[aria-selected="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
+.ll-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; }
+.ll-tile { position: relative; display: grid; grid-template-rows: auto 1fr; min-width: 0; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); overflow: hidden; transition: border-color 160ms, transform 160ms var(--ll-ease); }
+.ll-tile:hover { border-color: color-mix(in srgb, var(--primary-text-color) 28%, transparent); }
+.ll-tile.is-active { border-color: var(--ll-accent); box-shadow: 0 0 0 1px var(--ll-accent); }
+.ll-tile-hit { display: grid; grid-template-rows: auto 1fr; text-align: left; min-width: 0; border-radius: inherit; }
+.ll-tile-hit:active { transform: scale(0.985); }
+.ll-tile-art { position: relative; aspect-ratio: 16 / 10; overflow: hidden; background: var(--ta, #223); }
+.ll-tile-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ll-tile-body { display: grid; gap: 1px; padding: 8px 10px 10px; min-width: 0; align-content: start; }
+.ll-tile-name { font-size: 13.5px; font-weight: 600; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.ll-tile-sub { font-size: 12px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-tile-badge { position: absolute; left: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 0 9px; border-radius: 999px; background: rgba(8,9,14,0.72); color: #fff; font-size: 11.5px; font-weight: 600; }
+.ll-tile-badge .ll-live { background: #b9baff; }
+.ll-tile-fab { position: absolute; top: 4px; right: 4px; width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; color: #fff; background: rgba(8,9,14,0.46); backdrop-filter: blur(4px); }
+.ll-tile-fab:hover { background: rgba(8,9,14,0.66); }
+.ll-tile-fab[aria-pressed="true"] { color: #ffc93c; }
+.ll-tile-fab[aria-pressed="true"] svg { fill: currentColor; }
+.ll-tile-meta { display: flex; gap: 10px; font-size: 12px; color: var(--ll-fg2); }
+.ll-tile-meta span { display: inline-flex; align-items: center; gap: 4px; }
+.ll-state { display: grid; justify-items: center; gap: 10px; padding: 26px 18px; text-align: center; border-radius: 14px; border: 1px dashed var(--ll-border); }
+.ll-state-ic { width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; background: var(--ll-accent-soft); color: var(--ll-accent); }
+.ll-state h4 { margin: 0; font-size: 15px; font-weight: 600; }
+.ll-state p { margin: 0; max-width: 34ch; font-size: 13.5px; line-height: 1.5; color: var(--ll-fg2); }
+.ll-skel { aspect-ratio: 16 / 13; border-radius: 14px; background: var(--ll-surface); animation: ll-skel 1.4s ease-in-out infinite; }
+@keyframes ll-skel { 50% { opacity: 0.45; } }
+.ll-btn.sm { min-height: 36px; padding: 0 12px; font-size: 13px; border-radius: 10px; }
+.ll-btn.danger { color: var(--ll-fault); border-color: color-mix(in srgb, var(--ll-fault) 45%, transparent); }
+.ll-btn.danger.solid { background: var(--ll-fault); color: #fff; border-color: var(--ll-fault); }
+.ll-btn.wide { width: 100%; }
+
+/* Sheet */
+.ll-dlg { border: 0; padding: 0; margin: 0; width: 100%; height: 100%; max-width: none; max-height: none; background: transparent; color: var(--primary-text-color); font-family: inherit; }
+.ll-dlg[open] { display: grid; align-items: end; }
+.ll-dlg::backdrop { background: rgba(6,7,12,0.72); animation: ll-fade 160ms ease-out; }
+.ll-sheet { display: grid; gap: 14px; max-height: 88dvh; overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px 24px; border-radius: 16px 16px 0 0; background: var(--ha-card-background, var(--card-background-color, #1c1c1e)); border-top: 1px solid var(--ll-border); animation: ll-rise 240ms var(--ll-ease); }
+.ll-dlg.is-swap .ll-sheet { animation: none; }
+@media (min-width: 640px) {
+  .ll-dlg[open] { align-items: center; justify-items: center; }
+  .ll-sheet { width: min(440px, 92%); border-radius: 16px; border: 1px solid var(--ll-border); }
+}
+@keyframes ll-fade { from { opacity: 0; } }
+@keyframes ll-rise { from { transform: translateY(24px); opacity: 0; } }
+.ll-sheet-head { display: flex; align-items: flex-start; gap: 10px; }
+.ll-sheet-head > div { flex: 1; min-width: 0; }
+.ll-sheet-head h3 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.ll-sheet-x { width: 44px; height: 44px; margin: -6px -8px 0 0; border-radius: 50%; display: grid; place-items: center; color: var(--ll-fg2); flex: none; }
+.ll-sheet-x:hover { background: var(--ll-surface-2); }
+.ll-sheet .ll-tile-art { border-radius: 12px; aspect-ratio: 16 / 8; }
+.ll-acts { display: grid; gap: 6px; }
+.ll-act { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); font-size: 14.5px; text-align: left; }
+.ll-act:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-act.primary { background: var(--ll-accent); color: var(--ll-accent-ink); border-color: var(--ll-accent); font-weight: 600; }
+.ll-act.danger { color: var(--ll-fault); }
+.ll-act:disabled { opacity: 0.45; }
+.ll-field { display: grid; gap: 6px; font-size: 13px; }
+.ll-field input, .ll-field-in { width: 100%; min-height: 46px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; }
+.ll-field input:focus { outline: 2px solid var(--ll-accent); outline-offset: 0; border-color: transparent; }
+.ll-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ll-toast-wrap { position: sticky; bottom: 14px; z-index: 30; height: 0; pointer-events: none; }
+.ll-toast { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; max-width: calc(100% - 28px); min-height: 44px; padding: 0 8px 0 16px; border-radius: 12px; background: #1d2030; color: #f1f2f8; font-size: 13.5px; border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 6px 22px rgba(0,0,0,0.4); animation: ll-rise 240ms var(--ll-ease); pointer-events: auto; }
+.ll-toast button { min-height: 36px; padding: 0 12px; border-radius: 9px; color: #c9caff; font-weight: 600; }
+
+/* Studio */
+.ll-editing { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--ll-accent-soft); border: 1px solid color-mix(in srgb, var(--ll-accent) 45%, transparent); font-size: 13.5px; }
+.ll-editing span { min-width: 0; overflow-wrap: anywhere; }
+.ll-layers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ll-layer { display: grid; justify-items: start; gap: 4px; min-height: 76px; padding: 10px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); text-align: left; min-width: 0; transition: border-color 160ms, background 160ms; }
+.ll-layer[aria-selected="true"] { border-color: var(--ll-accent); background: var(--ll-accent-soft); box-shadow: inset 0 0 0 1px var(--ll-accent); }
+.ll-layer-top { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
+.ll-layer-dot { width: 20px; height: 20px; border-radius: 50%; flex: none; background: var(--zc, #888); border: 1.5px dashed color-mix(in srgb, var(--primary-text-color) 50%, transparent); }
+.ll-layer.is-off .ll-layer-dot { background: transparent; border-style: solid; border-color: var(--ll-track); }
+.ll-layer-name { font-size: 14px; font-weight: 600; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-layer-state { font-size: 12.5px; color: var(--ll-fg2); }
+.ll-layer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-height: 44px; }
+.ll-layer-bar > div { min-width: 0; font-size: 13.5px; }
+.ll-layer-bar small { display: block; font-size: 12px; color: var(--ll-warn); }
+.ll-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+.ll-ideas { display: grid; grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: 8px; }
+.ll-subhead { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--ll-fg2); }
+.ll-savebar { display: grid; gap: 10px; padding: 14px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); }
+.ll-savebar h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.ll-tile-new { border-style: dashed; background: transparent; }
+.ll-tile-new .ll-tile-art { display: grid; place-items: center; color: var(--ll-accent); background: var(--ll-accent-soft); }
+.ll-btn.ghost { background: transparent; border-color: transparent; color: var(--ll-fg2); }
+.ll-more small { font-weight: 400; color: var(--ll-fg2); }
+.ll-chip small { font-size: 11.5px; color: var(--ll-fg2); font-weight: 400; }
+
+/* Quick start */
+.ll-surprise { display: flex; align-items: center; gap: 14px; width: 100%; min-height: 68px; padding: 10px 14px; border-radius: 14px; text-align: left; color: var(--ll-accent-ink); background: var(--ll-accent); border: 1px solid var(--ll-accent); transition: transform 160ms var(--ll-ease), background 200ms var(--ll-ease); }
+.ll-surprise:hover:not(:disabled) { background: color-mix(in srgb, var(--ll-accent) 88%, var(--primary-text-color)); }
+.ll-surprise:active:not(:disabled) { transform: scale(0.985); }
+.ll-surprise:disabled { opacity: 0.55; }
+.ll-surprise-ic { flex: none; width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; background: color-mix(in srgb, var(--ll-accent-ink) 14%, transparent); }
+.ll-surprise-tx { display: grid; gap: 2px; min-width: 0; }
+.ll-surprise-tx b { font-size: 16px; font-weight: 650; }
+.ll-surprise-tx small { font-size: 12.5px; opacity: 0.85; }
+.ll-surprise.is-busy .ll-surprise-ic { animation: ll-skel 1.1s ease-in-out infinite; }
+.ll-ask { display: grid; grid-template-columns: minmax(0, 1fr) 46px; gap: 8px; }
+.ll-ask input { min-height: 46px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; min-width: 0; }
+.ll-ask input::placeholder { color: var(--ll-fg2); }
+.ll-ask input:focus { outline: 2px solid var(--ll-accent); outline-offset: 0; border-color: transparent; }
+.ll-ask-go { min-height: 46px; border-radius: 12px; display: grid; place-items: center; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-accent); }
+.ll-ask-go:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-ask-go:disabled { opacity: 0.45; }
+.ll-idea.is-near { border-color: color-mix(in srgb, var(--ll-accent) 60%, transparent); }
+.ll-draft { display: grid; gap: 10px; padding: 12px; border-radius: 14px; background: var(--ll-accent-soft); border: 1px solid color-mix(in srgb, var(--ll-accent) 45%, transparent); }
+.ll-draft-top { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.ll-draft-sw { flex: none; width: 56px; height: 44px; border-radius: 10px; background: var(--g); border: 1px solid var(--ll-border); }
+.ll-draft-tx { display: grid; gap: 2px; min-width: 0; }
+.ll-draft-tx b { font-size: 15px; overflow-wrap: anywhere; }
+.ll-draft-h { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.ll-made { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--ll-border); font-size: 11.5px; color: var(--ll-fg2); }
+.ll-draft-tx small { font-size: 12.5px; color: var(--ll-fg2); line-height: 1.4; }
+.ll-draft-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ll-or { display: flex; align-items: center; gap: 10px; color: var(--ll-fg2); font-size: 12.5px; }
+.ll-or::before, .ll-or::after { content: ""; flex: 1; height: 1px; background: var(--ll-border); }
+
+/* Themes */
+.ll-themes { display: grid; min-width: 0; }
+.ll-theme-rail { gap: 10px; }
+.ll-theme { flex: none; width: 120px; display: grid; gap: 2px; text-align: left; padding: 0 0 9px; border-radius: 14px; background: var(--ll-surface); border: 1px solid var(--ll-border); overflow: hidden; color: inherit; transition: transform 160ms var(--ll-ease); }
+.ll-theme:active { transform: scale(0.97); }
+.ll-theme-art { display: block; height: 60px; background: var(--ta); }
+.ll-theme-name { padding: 7px 10px 0; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-theme small { padding: 0 10px; font-size: 12px; color: var(--ll-fg2); }
+.ll-theme.is-near { border-color: color-mix(in srgb, var(--ll-accent) 65%, transparent); }
+.ll-theme.is-near small { color: var(--ll-accent); font-weight: 600; }
+.ll-theme-page { display: grid; gap: 12px; min-width: 0; }
+.ll-back { justify-self: start; }
+.ll-theme-hero { position: relative; display: flex; flex-direction: column; justify-content: flex-end; min-height: 112px; padding: 14px; border-radius: 14px; background: var(--ta); overflow: hidden; color: #fff; isolation: isolate; }
+.ll-theme-hero::before { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(to top, rgba(8, 9, 14, 0.74), rgba(8, 9, 14, 0.08) 75%); }
+.ll-theme-hero h3 { margin: 0; font-size: 22px; font-weight: 650; }
+.ll-theme-hero p { margin: 2px 0 0; font-size: 13px; }
+@media (prefers-reduced-motion: reduce) {
+  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic { animation: none !important; }
+  * { transition-duration: 0.01ms !important; }
+  .ll-tile-hit:active { transform: none; }
+  .ll-theme:active, .ll-surprise:active { transform: none; }
+}
+`;
+
+// ---------- the card ----------
+
+const SCENE_CHUNK = 40;
+const COMMUNITY_SORTS = [
+  ["popular", "Popular"],
+  ["new", "New"],
+];
+
+// Community effects are optional and come from two WebSocket commands the integration can offer:
+//   {type: "librevee/community/search", entity_id, sort: "popular"|"new", query, page}
+//     -> {signed_in: bool, has_more: bool, items: [{id, title, author, likes, downloads, image, colors}]}
+//   {type: "librevee/community/save", entity_id, id, name?, play?: bool}
+//     -> saves the effect into My looks (kind "diy"), optionally plays it.
+// An unknown command shows "needs a newer Librevee"; signed_in false shows the sign-in slot.
+
+// Deterministic picture for items without an image: two hues from the name, or the look's own colours.
+function tileArt(name, colors) {
+  if (Array.isArray(colors) && colors.length) {
+    const cs = colors.map(readRgbList).filter(Boolean);
+    if (cs.length === 1) cs.push(cs[0]);
+    if (cs.length > 1) return `linear-gradient(120deg, ${cs.map((c) => cssRgb(c)).join(", ")})`;
+  }
+  let h = 2166136261;
+  for (let i = 0; i < name.length; i++) h = Math.imul(h ^ name.charCodeAt(i), 16777619);
+  const hue = (h >>> 0) % 360;
+  const hue2 = (hue + 40 + ((h >>> 9) % 60)) % 360;
+  const a = hsvToRgb(hue, 0.62, 0.9);
+  const b = hsvToRgb(hue2, 0.7, 0.55);
+  return `radial-gradient(ellipse at 28% 22%, ${cssRgb(a, 0.95)}, transparent 62%), linear-gradient(135deg, ${cssRgb(b)}, #12141f)`;
+}
+
+// Palette ideas built from one colour (analogous, opposite, triad, shades).
+function paletteIdeas(base) {
+  let [h, s, v] = rgbToHsv(base);
+  if (s < 0.12) {
+    h = 32;
+    s = 0.7;
+  }
+  v = Math.max(v, 0.85);
+  const at = (dh, ss = s, vv = v) => hsvToRgb(h + dh, clamp(ss, 0, 1), clamp(vv, 0, 1));
+  return [
+    { name: "Neighbours", stops: [at(-32), at(0), at(32)] },
+    { name: "Opposites", stops: [at(0), at(180)] },
+    { name: "Triad", stops: [at(0), at(120), at(240)] },
+    { name: "Shades", stops: [at(0, s, 0.3), at(0, s, 0.62), at(0), at(0, s * 0.4, 1)] },
+  ];
+}
+
+// ---------- themes ----------
+// A theme is a mood, an occasion, a season or a holiday. It brings three things: matching Govee scenes
+// (by name keywords or catalogue category), ready-made palettes, and an AI "make me one" action.
+// kind "holiday" themes carry a date and are suggested when it is close. Northern-hemisphere seasons.
+//   palette = {name, stops: [hex...], arrange: "blend" | "steps", speed?: ripple speed 0-100}
+
+const THEMES = [
+  { id: "date", label: "Date night", kind: "mood", cats: [], words: ["romantic", "candle", "rose", "velvet", "dreamy", "cocktail", "warm hug", "valentine", "golden hour"],
+    palettes: [
+      { name: "Candlelight", stops: ["#ff7a3d", "#ff4d6d", "#7a1f5c"], speed: 20 },
+      { name: "Velvet", stops: ["#8a1c4a", "#d6336c", "#ff8fab"], speed: 25 },
+      { name: "Rose gold", stops: ["#ffb199", "#ff6b81", "#c44569"], speed: 25 },
+    ] },
+  { id: "romance", label: "Romance", kind: "mood", cats: [], words: ["romantic", "rose", "love", "dreamy", "sunset", "twilight", "blush"],
+    palettes: [
+      { name: "Blush", stops: ["#ffc2d1", "#ff758f", "#c9184a"], speed: 25 },
+      { name: "Sunset kiss", stops: ["#ff9e7a", "#ff5d8f", "#6a4c93"], speed: 30 },
+      { name: "Twilight", stops: ["#4a2c7a", "#c04c8a", "#ffb4a2"], speed: 20 },
+    ] },
+  { id: "party", label: "Party", kind: "mood", cats: ["Party"], words: ["party", "disco", "club", "neon", "rave", "karaoke", "pulse", "confetti", "dance", "laser", "strobe", "rainbow", "glitter"],
+    palettes: [
+      { name: "Neon", stops: ["#ff2bd6", "#00e5ff", "#ffe600"], arrange: "steps", speed: 85 },
+      { name: "Rave", stops: ["#7a00ff", "#00ff9d", "#ff0055"], arrange: "steps", speed: 90 },
+      { name: "Confetti", stops: ["#ff3b3b", "#ffd23b", "#3bff7a", "#3b9bff", "#c13bff"], arrange: "steps", speed: 75 },
+    ] },
+  { id: "focus", label: "Focus", kind: "mood", cats: [], words: ["focus", "study", "homework", "reading", "work", "energise", "clear"],
+    palettes: [
+      { name: "Clear mind", stops: ["#dfeaff", "#a8c8ff"], speed: 0 },
+      { name: "Deep work", stops: ["#bfe3ff", "#6aa9ff", "#3b5bdb"], speed: 10 },
+      { name: "Daylight", stops: ["#fff4e0", "#ffe2b0"], speed: 0 },
+    ] },
+  { id: "relax", label: "Relax", kind: "mood", cats: [], words: ["calm", "chill", "meditation", "quiet", "tea", "lazy", "cozy", "morning coffee", "housework", "waterfall"],
+    palettes: [
+      { name: "Unwind", stops: ["#ffb36b", "#ff8f6b", "#c06c84"], speed: 15 },
+      { name: "Lagoon", stops: ["#7ee0d3", "#4aa3df", "#355c9a"], speed: 20 },
+      { name: "Tea time", stops: ["#ffd9a0", "#e8a76b", "#b56b45"], speed: 10 },
+    ] },
+  { id: "movie", label: "Movie night", kind: "mood", cats: ["Cinema"], words: ["movie", "cinema", "sci-fi", "horror", "noir", "fantasy", "space", "thriller", "cyberpunk", "western"],
+    palettes: [
+      { name: "Cinema", stops: ["#1b1f6b", "#5b2a86", "#e04e6a"], speed: 15 },
+      { name: "Noir", stops: ["#0d1b4c", "#2d4a8a", "#9fb4e8"], speed: 10 },
+      { name: "Popcorn", stops: ["#ffcf5c", "#ff9d3a", "#b5502b"], speed: 15 },
+    ] },
+  { id: "bedtime", label: "Bedtime", kind: "mood", cats: ["Sleep"], words: ["sleep", "moonlight", "lullaby", "night", "dim", "wind down", "fade", "starry"],
+    palettes: [
+      { name: "Wind down", stops: ["#ff9a3c", "#ff6b3d", "#7a2d4f"], speed: 10 },
+      { name: "Moonlight", stops: ["#2b3a8f", "#6b7fd7", "#c9d3ff"], speed: 10 },
+      { name: "Ember", stops: ["#ff6a2b", "#a8321b", "#3b0d0d"], speed: 5 },
+    ] },
+  { id: "birthday", label: "Birthday", kind: "mood", cats: [], words: ["birthday", "confetti", "happy", "party", "rainbow"],
+    palettes: [
+      { name: "Candles", stops: ["#ffd23b", "#ff7a3d", "#ff3b7a"], speed: 50 },
+      { name: "Balloons", stops: ["#ff5d8f", "#ffd23b", "#3bc8ff", "#7a5cff"], arrange: "steps", speed: 60 },
+    ] },
+  { id: "spring", label: "Spring", kind: "season", cats: [], words: ["spring", "meadow", "bloom", "fireflies", "rainstorm"],
+    palettes: [
+      { name: "Blossom", stops: ["#ffc9de", "#ff8fb8", "#b8f0c8"], speed: 20 },
+      { name: "Meadow", stops: ["#d4f58a", "#5fd38d", "#2bb3a0"], speed: 25 },
+      { name: "Fresh rain", stops: ["#bde0fe", "#a2d2ff", "#cdb4db"], speed: 30 },
+    ] },
+  { id: "summer", label: "Summer", kind: "season", cats: [], words: ["summer", "tropical", "ocean", "sunrise", "sunset", "breeze", "beach", "waves"],
+    palettes: [
+      { name: "Sunny day", stops: ["#ffe66d", "#ffb347", "#ff6b6b"], speed: 30 },
+      { name: "Beach", stops: ["#00c9ff", "#92fe9d", "#ffe66d"], speed: 35 },
+      { name: "Poolside", stops: ["#00e5ff", "#2979ff", "#7cffcb"], speed: 40 },
+    ] },
+  { id: "autumn", label: "Autumn", kind: "season", cats: [], words: ["autumn", "leaves", "harvest", "campfire", "desert", "thanksgiving", "forest"],
+    palettes: [
+      { name: "Maple", stops: ["#ff7a18", "#e63946", "#7f2b1d"], speed: 25 },
+      { name: "Harvest", stops: ["#f4b942", "#d9822b", "#8c3b1f"], speed: 20 },
+      { name: "Woodsmoke", stops: ["#c97c5d", "#8c5e58", "#4a3b47"], speed: 15 },
+    ] },
+  { id: "winter", label: "Winter", kind: "season", cats: [], words: ["winter", "snow", "frost", "mist", "aurora", "northern lights", "mountain"],
+    palettes: [
+      { name: "Frost", stops: ["#e8f7ff", "#9bd1ff", "#6c8cff"], speed: 15 },
+      { name: "Snowfall", stops: ["#ffffff", "#cfe8ff", "#8fb8ff"], speed: 20 },
+      { name: "Fireside", stops: ["#ff8a3c", "#c0392b", "#5a1a1a"], speed: 25 },
+    ] },
+  { id: "christmas", label: "Christmas", kind: "holiday", date: "12-25", before: 24, after: 1, cats: [], words: ["christmas", "xmas", "snow", "winter", "holly", "santa"],
+    palettes: [
+      { name: "Classic", stops: ["#e63946", "#2bb673", "#ffffff"], arrange: "steps", speed: 40 },
+      { name: "Warm lights", stops: ["#ffcf8b", "#ff9f43", "#e63946"], speed: 25 },
+      { name: "Winter wonder", stops: ["#cfe8ff", "#6c8cff", "#e63946"], speed: 25 },
+    ] },
+  { id: "newyear", label: "New Year", kind: "holiday", date: "01-01", before: 6, after: 2, cats: [], words: ["new year", "countdown", "midnight", "sparkle", "confetti", "glitter"],
+    palettes: [
+      { name: "Midnight", stops: ["#ffd166", "#6c5ce7", "#0b1d4a"], speed: 30 },
+      { name: "Sparkle", stops: ["#ffe066", "#ffffff", "#ffb703"], arrange: "steps", speed: 70 },
+      { name: "Countdown", stops: ["#00e5ff", "#ff2bd6", "#ffe600"], arrange: "steps", speed: 80 },
+    ] },
+  { id: "valentine", label: "Valentine's Day", kind: "holiday", date: "02-14", before: 14, after: 0, cats: [], words: ["valentine", "romantic", "rose", "love", "velvet"],
+    palettes: [
+      { name: "Be mine", stops: ["#ff4d6d", "#ff8fa3", "#ffccd5"], speed: 25 },
+      { name: "Red hot", stops: ["#9d0208", "#e5383b", "#ff758f"], speed: 30 },
+      { name: "Sweetheart", stops: ["#ff9ebb", "#c77dff"], speed: 20 },
+    ] },
+  { id: "stpatrick", label: "St Patrick's Day", kind: "holiday", date: "03-17", before: 10, after: 0, cats: [], words: ["clover", "shamrock", "forest", "meadow", "emerald"],
+    palettes: [
+      { name: "Shamrock", stops: ["#0f9d58", "#7ed957", "#ffd166"], speed: 30 },
+      { name: "Emerald", stops: ["#0b6e4f", "#2bc48a", "#d8f3dc"], speed: 25 },
+    ] },
+  { id: "easter", label: "Easter", kind: "holiday", date: "easter", before: 10, after: 1, cats: [], words: ["easter", "spring", "bloom", "meadow"],
+    palettes: [
+      { name: "Pastel", stops: ["#ffc9de", "#fff3b0", "#b8f0c8", "#bde0fe"], arrange: "steps", speed: 25 },
+      { name: "Spring garden", stops: ["#ffd6e0", "#b8f0c8"], speed: 20 },
+    ] },
+  { id: "halloween", label: "Halloween", kind: "holiday", date: "10-31", before: 16, after: 1, cats: [], words: ["halloween", "horror", "spooky", "witch", "thriller"],
+    palettes: [
+      { name: "Pumpkin", stops: ["#ff7a00", "#7a00cc", "#2b1055"], arrange: "steps", speed: 45 },
+      { name: "Spooky", stops: ["#8aff4d", "#7a00cc", "#ff7a00"], speed: 50 },
+      { name: "Witching hour", stops: ["#5b0b8a", "#ff6a00"], speed: 35 },
+    ] },
+  { id: "diwali", label: "Diwali", kind: "holiday", date: "diwali", before: 14, after: 2, cats: [], words: ["diwali", "festival", "candle", "sparkle", "golden hour"],
+    palettes: [
+      { name: "Diyas", stops: ["#ffb703", "#fb8500", "#e63946"], speed: 35 },
+      { name: "Festival", stops: ["#ffd166", "#ff4d9d", "#7a5cff"], arrange: "steps", speed: 55 },
+    ] },
+];
+
+const DIWALI = { 2025: "10-20", 2026: "11-08", 2027: "10-29", 2028: "10-17", 2029: "11-05", 2030: "10-26" };
+
+function easterDate(y) {
+  const a = y % 19;
+  const b = Math.floor(y / 100);
+  const c = y % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return new Date(y, month - 1, day);
+}
+
+function holidayDate(t, year) {
+  if (t.date === "easter") return easterDate(year);
+  const md = t.date === "diwali" ? DIWALI[year] : t.date;
+  if (!md) return null;
+  const [m, d] = md.split("-").map(Number);
+  return new Date(year, m - 1, d);
+}
+
+// The holiday closest to now that is inside its own window, as {theme, days} (days < 0: just passed).
+function nearHoliday(now) {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  let best = null;
+  for (const t of THEMES) {
+    if (t.kind !== "holiday") continue;
+    for (const y of [now.getFullYear(), now.getFullYear() + 1]) {
+      const dt = holidayDate(t, y);
+      if (!dt) continue;
+      const days = Math.round((dt.getTime() - today) / 86400000);
+      if (days >= -t.after && days <= t.before && (!best || Math.abs(days) < Math.abs(best.days))) best = { theme: t, days };
+    }
+  }
+  return best;
+}
+
+function daysText(days) {
+  if (days === 0) return "Today";
+  if (days === 1) return "Tomorrow";
+  if (days === -1) return "Yesterday";
+  return days > 0 ? `In ${days} days` : `${-days} days ago`;
+}
+
+// Themes worth offering right now: the holiday that is close, then moods that fit the hour, then the season.
+function themesForNow(now) {
+  const byId = (id) => THEMES.find((t) => t.id === id);
+  const h = now.getHours();
+  const m = now.getMonth();
+  const season = m >= 2 && m <= 4 ? "spring" : m >= 5 && m <= 7 ? "summer" : m >= 8 && m <= 10 ? "autumn" : "winter";
+  const moods = h >= 5 && h < 11 ? ["focus", "relax"] : h < 17 ? ["focus", "relax", "party"] : h < 21 ? ["relax", "movie", "date"] : ["bedtime", "movie", "date"];
+  const hol = nearHoliday(now);
+  const ids = [...(hol ? [hol.theme.id] : []), ...moods, season, "party", "romance", "relax"];
+  return [...new Set(ids)].map(byId).slice(0, 7);
+}
+
+function themeArt(t) {
+  const stops = t.palettes[0].stops;
+  return `linear-gradient(120deg, ${stops.join(", ")})`;
+}
+
+// Scenes from the catalogue that fit a theme: by name keyword, or by category.
+function themeScenes(t, cat) {
+  const words = t.words.map((w) => w.toLowerCase());
+  const out = [];
+  for (const name of cat.all) {
+    const n = name.toLowerCase();
+    const c = cat.catOf.get(name) || "";
+    if (t.cats.includes(c) || words.some((w) => n.includes(w))) out.push(name);
+  }
+  return out;
+}
+
+// What a typed word could mean without the AI assistant: first theme whose label or words appear.
+function themeFromText(text) {
+  const s = ` ${text.toLowerCase()} `;
+  const extra = { cozy: "relax", rain: "spring", ocean: "summer", sea: "summer", sleep: "bedtime", night: "bedtime", fire: "autumn", sexy: "date", love: "romance", dinner: "date", work: "focus", study: "focus", dance: "party", film: "movie", cinema: "movie", xmas: "christmas", snow: "winter" };
+  for (const t of THEMES) if (s.includes(t.label.toLowerCase().replace("'s day", "").replace(" night", ""))) return t;
+  for (const [w, id] of Object.entries(extra)) if (s.includes(w)) return THEMES.find((t) => t.id === id);
+  for (const t of THEMES) if (t.words.some((w) => s.includes(` ${w}`))) return t;
+  return null;
+}
+
+// Palette from a picture: a few dominant, lively colours (small k-means on a thumbnail).
+function paletteFromPixels(data, k = 4) {
+  const px = [];
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] < 200) continue;
+    const [h, s, v] = rgbToHsv([data[i], data[i + 1], data[i + 2]]);
+    if (v < 0.18) continue;
+    px.push({ c: [data[i], data[i + 1], data[i + 2]], w: 0.25 + s });
+  }
+  if (!px.length) return [];
+  let cs = Array.from({ length: k }, (_, i) => px[Math.floor(((i + 0.5) * px.length) / k)].c.slice());
+  for (let it = 0; it < 6; it++) {
+    const sum = cs.map(() => [0, 0, 0, 0]);
+    for (const p of px) {
+      let bi = 0;
+      let bd = Infinity;
+      cs.forEach((c, i) => {
+        const d = (c[0] - p.c[0]) ** 2 + (c[1] - p.c[1]) ** 2 + (c[2] - p.c[2]) ** 2;
+        if (d < bd) {
+          bd = d;
+          bi = i;
+        }
+      });
+      sum[bi][0] += p.c[0] * p.w;
+      sum[bi][1] += p.c[1] * p.w;
+      sum[bi][2] += p.c[2] * p.w;
+      sum[bi][3] += p.w;
+    }
+    cs = cs.map((c, i) => (sum[i][3] ? [sum[i][0] / sum[i][3], sum[i][1] / sum[i][3], sum[i][2] / sum[i][3]] : c));
+  }
+  // Lamps wash out dull colours, so lift saturation and brightness a little; order by hue for a smooth blend.
+  return cs
+    .map((c) => {
+      const [h, s, v] = rgbToHsv(c.map(Math.round));
+      return { h, rgb: hsvToRgb(h, clamp(s * 1.2 + 0.08, 0, 1), clamp(v * 1.1 + 0.1, 0.7, 1)) };
+    })
+    .sort((a, b) => a.h - b.h)
+    .map((x) => x.rgb);
+}
+
+const HUE_WORDS = [[15, "Ember"], [40, "Amber"], [65, "Gold"], [100, "Lime"], [150, "Mint"], [185, "Lagoon"], [215, "Ocean"], [250, "Indigo"], [285, "Violet"], [325, "Orchid"], [345, "Rose"], [361, "Ember"]];
+const HUE_SUFFIX = ["glow", "drift", "haze", "dusk", "bloom", "tide"];
+
+class LibreveeLightCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = null;
+    this._hass = null;
+    this._built = false;
+    this._buildKey = "";
+    this._map = null;
+    this._entRef = null;
+    this._model = "h6072";
+    this._segN = 8;
+    this._tab = "light";
+    this._zone = "all";
+    this._layer = "side";
+    this._sel = new Set();
+    this._opt = {};
+    this._optTimer = null;
+    this._lastRefs = null;
+    this._refEids = [];
+    this._r = {};
+    this._ui = {
+      src: "govee",
+      chip: "all",
+      q: "",
+      limit: SCENE_CHUNK,
+      sig: "",
+      sheet: null,
+      refreshUntil: 0,
+      grad: "blend",
+      name: "",
+      toastTimer: null,
+      theme: "",
+      busy: "",
+    };
+    this._community = { status: "idle", items: [], sort: "popular", q: "", page: 1, more: false, req: 0, timer: null };
+    this._editing = null;
+    this._store = { fav: [], recent: [] };
+    this._catMemo = null;
+    this._catId = 0;
+    this._segQueue = Promise.resolve();
+    this._segBri = 100;
+    this._draft = null;
+    this._attempt = {};
+    this._cursor = {};
+    this._aiState = "unknown";
+    this._ideasKey = "";
+    this._reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  static getStubConfig(hass) {
+    const primary = pickPrimary(hass || {}, {});
+    return primary ? { entity: primary } : {};
+  }
+
+  static getConfigElement() {
+    return document.createElement(`${CARD_TAG}-editor`);
+  }
+
+  getGridOptions() {
+    return { columns: 12, min_columns: 6, rows: "auto" };
+  }
+
+  getCardSize() {
+    return 9;
+  }
+
+  setConfig(config) {
+    if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid configuration");
+    if (config.entity !== undefined && !/^light\.[a-z0-9_]+$/.test(String(config.entity))) {
+      throw new Error("entity must be the lamp's light entity, for example light.living_room_floor_lamp");
+    }
+    const model = String(config.model ?? "auto").toLowerCase();
+    if (!["auto", "h6072", "h60b0"].includes(model)) throw new Error("model must be auto, h6072 or h60b0");
+    const order = String(config.segment_order ?? "top").toLowerCase();
+    if (order !== "bottom" && order !== "top") throw new Error("segment_order must be top or bottom");
+    if (config.tab !== undefined && !TABS.some((t) => t.key === config.tab)) {
+      throw new Error("tab must be light, scenes, studio or music");
+    }
+    if (config.entities !== undefined && (typeof config.entities !== "object" || config.entities === null || Array.isArray(config.entities))) {
+      throw new Error("entities must be a map of role to entity id");
+    }
+    this._config = { ...config, model, segment_order: order };
+    this._tab = config.tab || "light";
+    this._map = null;
+    this._entRef = null;
+    this._built = false;
+    this._sel.clear();
+    this._opt = {};
+    this._editing = null;
+    if (this._hass) this._render(true);
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._render(false);
+  }
+
+  disconnectedCallback() {
+    window.clearTimeout(this._optTimer);
+    window.clearTimeout(this._ui.toastTimer);
+    window.clearTimeout(this._community.timer);
+    this._optTimer = null;
+  }
+
+
+  _st(role) {
+    const eid = this._map?.[role];
+    return eid ? this._hass?.states?.[eid] : undefined;
+  }
+
+  _isDark() {
+    const dm = this._hass?.themes?.darkMode;
+    if (typeof dm === "boolean") return dm;
+    const bg = getComputedStyle(this).getPropertyValue("--primary-background-color").trim();
+    const rgb = /^#/.test(bg) ? hexToRgb(bg) : (bg.match(/\d+/g) || []).slice(0, 3).map(Number);
+    if (rgb.length < 3) return true;
+    return (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000 < 140;
+  }
+
+  _setOpt(key, value, ref, ms = 3000) {
+    this._opt[key] = { value, ref, until: Date.now() + ms };
+    window.clearTimeout(this._optTimer);
+    this._optTimer = window.setTimeout(() => this._render(true), ms + 30);
+  }
+
+  // An optimistic value counts until its entity reports something new or the time is up.
+  _getOpt(key, current) {
+    const o = this._opt[key];
+    if (!o) return undefined;
+    if (Date.now() > o.until || o.ref !== current) {
+      delete this._opt[key];
+      return undefined;
+    }
+    return o.value;
+  }
+
+  _segEid() {
+    return this._model === "h60b0" ? this._map?.lSide : this._map?.primary;
+  }
+
+  _loadStore() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(`${CARD_TAG}:${this._map.primary}`) || "{}");
+      this._store = { fav: Array.isArray(raw.fav) ? raw.fav : [], recent: Array.isArray(raw.recent) ? raw.recent : [] };
+    } catch (_e) {
+      this._store = { fav: [], recent: [] };
+    }
+  }
+
+  _saveStore() {
+    try {
+      localStorage.setItem(`${CARD_TAG}:${this._map.primary}`, JSON.stringify(this._store));
+    } catch (_e) {
+      /* storage can be blocked; favourites then last for this view only */
+    }
+  }
+
+  // ----- render pipeline -----
+
+  _render(force) {
+    const hass = this._hass;
+    if (!hass || !this._config) return;
+    if (!this._map || this._entRef !== hass.entities || !this._map.primary || !hass.states[this._map.primary]) {
+      const primary = pickPrimary(hass, this._config);
+      this._map = resolveLampEntities(hass, this._config, primary);
+      this._entRef = hass.entities;
+      this._model = detectModel(hass, this._config, this._map);
+      this._refEids = Object.values(this._map).filter((v) => typeof v === "string" && v.includes("."));
+    }
+    const dark = this._isDark();
+    if (this.dataset.theme !== (dark ? "dark" : "light")) this.dataset.theme = dark ? "dark" : "light";
+    if (!this._map.primary || !hass.states[this._map.primary]) {
+      this._renderEmpty();
+      return;
+    }
+    const seg = this._st(this._model === "h60b0" ? "lSide" : "primary");
+    const n = this._model === "h60b0" ? 8 : clamp(Math.round(toNum(seg?.attributes?.segment_count) || 8), 1, 16);
+    this._segN = n;
+    const key = [this._map.primary, this._model, n, this._config.segment_order, this._config.name || ""].join("|");
+    if (!this._built || key !== this._buildKey) {
+      this._buildKey = key;
+      this._build();
+      force = true;
+    }
+    const refs = this._refEids.map((e) => hass.states[e]);
+    const same = this._lastRefs && refs.length === this._lastRefs.length && refs.every((r, i) => r === this._lastRefs[i]);
+    if (!force && same && this._lastDark === dark) return;
+    this._lastRefs = refs;
+    this._lastDark = dark;
+    this._update();
+  }
+
+  _renderEmpty() {
+    if (this._built === "empty") return;
+    this._built = "empty";
+    this._buildKey = "";
+    this.shadowRoot.innerHTML = `<style>${STYLES}</style><ha-card><div class="ll-empty-card">No Librevee floor lamp found yet.<br>Choose the lamp's light entity in the card settings.</div></ha-card>`;
+  }
+
+  // ----- build -----
+
+  _tabsAvailable() {
+    return TABS.filter((t) => t.key !== "music" || this._map.musicMode || this._map.musicSwitch);
+  }
+
+  _build() {
+    const M = MODELS[this._model];
+    const n = this._segN;
+    const tabs = this._tabsAvailable();
+    if (!tabs.some((t) => t.key === this._tab)) this._tab = "light";
+    this._loadStore();
+    const art = this._model === "h60b0" ? heroUplighter() : heroLyra(n, this._config.segment_order);
+    const zoneTiles = ZONES.map(
+      (z) => `
+        <div class="ll-zone" data-zone="${z.key}">
+          <button type="button" class="ll-zone-main" data-act="zone" data-zone="${z.key}" aria-pressed="false">
+            <span class="ll-zone-dot">${icon(z.key === "ripple" ? "wave" : z.key === "side" ? "ring" : "down", 18)}</span>
+            <span class="ll-zone-name">${z.label}</span>
+            <span class="ll-zone-state" data-zs></span>
+          </button>
+          <div class="ll-zone-hint" data-zh></div>
+          <button type="button" class="ll-zone-act" data-act="zone-toggle" data-zone="${z.key}" aria-pressed="false"></button>
+        </div>`
+    ).join("");
+    const layerTabs = ZONES.map(
+      (z) => `
+        <button type="button" role="tab" class="ll-layer" data-act="layer" data-layer="${z.key}" aria-selected="false">
+          <span class="ll-layer-top"><i class="ll-layer-dot"></i><span class="ll-layer-name">${z.label.replace(" ring", "")}</span></span>
+          <span class="ll-layer-state" data-ls></span>
+        </button>`
+    ).join("");
+    const stripOrder = Array.from({ length: n }, (_, i) => i);
+    if (this._model === "h6072" && this._config.segment_order === "bottom") stripOrder.reverse();
+    this._stripOrder = stripOrder;
+    const cells = stripOrder
+      .map((i) => `<button type="button" class="ll-cell" data-act="cell" data-i="${i}" aria-pressed="false" aria-label="Segment ${i + 1}">${i + 1}</button>`)
+      .join("");
+    const quick = [
+      ["all", "All"],
+      ["none", "None"],
+      ["invert", "Invert"],
+      ["odd", "Odd"],
+      ["even", "Even"],
+      ...(this._model === "h6072" ? [["upper", "Upper half"], ["lower", "Lower half"]] : [["first", "Slices 1 to 4"], ["second", "Slices 5 to 8"]]),
+    ]
+      .map(([k, l]) => `<button type="button" class="ll-chip" data-act="selq" data-q="${k}">${l}</button>`)
+      .join("");
+    const pals = GRADIENTS.map(
+      (g) =>
+        `<button type="button" class="ll-pal" data-act="grad" data-name="${g.name}"><i style="--g:linear-gradient(to right,${g.stops.join(",")})"></i>${g.name}</button>`
+    ).join("");
+    const srcBtn = (key, ic, label) =>
+      `<button type="button" role="tab" data-act="src" data-src="${key}" aria-selected="false">${icon(ic, 18)}<span>${label}</span></button>`;
+
+    this.shadowRoot.innerHTML = `<style>${STYLES}</style>
+    <ha-card>
+      <div class="ll" data-model="${this._model}">
+        <div class="ll-head">
+          <div class="ll-title"><h2 data-r="name"></h2><div class="ll-sub" data-r="sub"></div></div>
+          <button type="button" class="ll-power" data-act="power" data-r="power" aria-pressed="false" aria-label="Power">${icon("power", 24)}</button>
+        </div>
+        <div class="ll-main">
+          <div class="ll-side ll-col-stage">
+            <div class="ll-stage" data-r="stage">
+              <div class="ll-stage-top"><div data-r="chipL"></div><div data-r="chipR"></div></div>
+              ${art}
+            </div>
+            <div class="ll-assumed">${icon("history", 15)}<span>Zones, segments and scenes show what was last set. The lamp cannot report them.</span></div>
+          </div>
+          <div class="ll-side">
+            <div data-r="offline"></div>
+            <div class="ll-tabs" role="tablist" aria-label="Lamp controls">
+              ${tabs.map((t) => `<button type="button" role="tab" class="ll-tab" data-act="tab" data-tab="${t.key}" aria-selected="false" id="llt-${t.key}">${icon(t.icon, 20)}<span>${t.label}</span></button>`).join("")}
+            </div>
+
+            <div class="ll-pane" data-pane="light" role="tabpanel" aria-labelledby="llt-light">
+              ${
+                M.zones
+                  ? `<section class="ll-section">
+                <div class="ll-section-head"><h3>Zones</h3><span class="ll-last" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
+                <div class="ll-zones" data-r="zones">${zoneTiles}</div>
+                <p class="ll-note" data-r="rule">The lamp lights at most two zones at once.</p>
+                <div data-r="speedSlot"></div>
+              </section>`
+                  : ""
+              }
+              <section class="ll-section">
+                <div class="ll-section-head"><h3 data-r="lightTitle">Light</h3></div>
+                <div class="ll-target" data-r="target" hidden></div>
+                <div data-r="briSlot"></div>
+                <div data-r="pickSlot"></div>
+              </section>
+            </div>
+
+            <div class="ll-pane" data-pane="scenes" role="tabpanel" aria-labelledby="llt-scenes" hidden>
+              <div class="ll-src" role="tablist" aria-label="Where to look">
+                ${srcBtn("govee", "sparkle", "Govee")}${srcBtn("looks", "bookmark", "My looks")}${srcBtn("community", "globe", "Community")}
+              </div>
+              <div class="ll-section">
+                <div class="ll-search">${icon("search", 20)}<input type="search" data-r="q" placeholder="Search scenes" aria-label="Search" autocomplete="off" enterkeyhint="search"><button type="button" data-act="qclear" aria-label="Clear search" hidden>${icon("close", 18)}</button></div>
+                <div class="ll-themes" data-r="themes" hidden></div>
+                <div class="ll-rail" data-r="chips" role="group" aria-label="Filters"></div>
+                <div data-r="grid"></div>
+                <div data-r="gridFoot"></div>
+              </div>
+            </div>
+
+            <div class="ll-pane" data-pane="studio" role="tabpanel" aria-labelledby="llt-studio" hidden>
+              <div class="ll-editing" data-r="editing" hidden></div>
+              <section class="ll-section ll-quick" aria-label="Quick start">
+                <div class="ll-section-head"><h3>Start here</h3></div>
+                <button type="button" class="ll-surprise" data-act="surprise" data-r="surprise" aria-busy="false">
+                  <span class="ll-surprise-ic">${icon("sparkle", 24)}</span>
+                  <span class="ll-surprise-tx"><b>Surprise me</b><small data-r="surpriseSub">A fresh look that goes together</small></span>
+                </button>
+                <div class="ll-ask"><input type="text" data-r="ask" maxlength="200" aria-label="Describe a mood" placeholder="Describe a mood, like rainy Sunday" enterkeyhint="go" autocomplete="off"><button type="button" class="ll-ask-go" data-act="ask" data-r="askBtn" aria-label="Make it">${icon("sparkle", 20)}</button></div>
+                <p class="ll-note" data-r="aiNote" hidden>The AI assistant is not connected yet. Words like ocean, party or cozy still pick a ready-made palette.</p>
+                <div class="ll-rail" data-r="ideasRail" role="group" aria-label="Ideas for now"></div>
+                <button type="button" class="ll-btn wide" data-act="photo" data-r="photoBtn">${icon("image", 18)}Colours from a photo</button>
+                <input type="file" accept="image/*" hidden data-r="photo">
+                <div class="ll-draft" data-r="draft" hidden>
+                  <div class="ll-draft-top"><span class="ll-draft-sw" data-r="draftSw"></span><span class="ll-draft-tx"><span class="ll-draft-h"><b data-r="draftTitle"></b><span class="ll-made" data-r="draftTag"></span></span><small data-r="draftNote"></small></span></div>
+                  <div class="ll-save"><input type="text" data-r="draftName" placeholder="Name your look" aria-label="Look name" maxlength="40" autocomplete="off" enterkeyhint="done"><button type="button" class="ll-btn primary" data-act="draft-save">${icon("bookmark", 18)}Save</button></div>
+                  <div class="ll-draft-row"><button type="button" class="ll-btn" data-act="again" data-r="again">${icon("refresh", 16)}Try another</button><button type="button" class="ll-btn ghost" data-act="draft-undo">${icon("history", 16)}Undo</button></div>
+                </div>
+              </section>
+              <div class="ll-or"><span>or build it by hand</span></div>
+              ${
+                M.zones
+                  ? `<section class="ll-section">
+                <div class="ll-section-head"><h3>Layers</h3><span class="ll-last" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
+                <div class="ll-layers" role="tablist" aria-label="Lamp layer" data-r="layers">${layerTabs}</div>
+                <div class="ll-layer-bar" data-r="layerBar"></div>
+              </section>`
+                  : ""
+              }
+              <section class="ll-section" data-r="panelLight" hidden>
+                <div class="ll-section-head"><h3 data-r="panelLightTitle">Colour</h3></div>
+                <div data-r="lBriSlot"></div>
+                <div data-r="lPickSlot"></div>
+                <div data-r="lSpeedSlot"></div>
+              </section>
+              <div class="ll-pane" data-r="panelSeg" style="gap:18px">
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>${M.segLabel}</h3><span class="ll-last" title="The lamp cannot report segment colours">${icon("history", 14)}Last set</span></div>
+                  <p class="ll-note" data-r="segHelp"></p>
+                  <div class="ll-strip-wrap">
+                    <div class="ll-strip" data-r="strip" style="--cols:${n <= 8 ? n : Math.ceil(n / 2)}">${cells}</div>
+                    ${this._model === "h6072" ? '<div class="ll-strip-ends"><span>Top</span><span>Bottom</span></div>' : ""}
+                  </div>
+                  <div class="ll-rail" role="group" aria-label="Quick selection">${quick}</div>
+                </section>
+                <section class="ll-section" data-r="segColor">
+                  <div class="ll-section-head"><h3 data-r="segTitle">Colour</h3></div>
+                  <div data-r="segBriSlot"></div>
+                  <div data-r="segPickSlot"></div>
+                </section>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>Palettes</h3></div>
+                  <div class="ll-switch" role="group" aria-label="How colours are spread">
+                    <button type="button" data-act="grad-mode" data-mode="blend" class="is-on" aria-pressed="true">Blend</button>
+                    <button type="button" data-act="grad-mode" data-mode="steps" aria-pressed="false">Steps</button>
+                  </div>
+                  <p class="ll-note" data-r="palNote"></p>
+                  <div class="ll-palettes">${pals}</div>
+                  <p class="ll-subhead" data-r="ideasHead">Ideas from your colour</p>
+                  <div class="ll-ideas" data-r="ideas"></div>
+                  <div class="ll-tools" role="group" aria-label="Rearrange colours">
+                    <button type="button" class="ll-btn sm" data-act="reverse">${icon("flip", 16)}Reverse</button>
+                    <button type="button" class="ll-btn sm" data-act="shift">${icon("rotate", 16)}Shift by one</button>
+                  </div>
+                </section>
+              </div>
+              <section class="ll-savebar">
+                <h3 data-r="saveTitle">Save as a look</h3>
+                <p class="ll-note" data-r="saveNote"></p>
+                <button type="button" class="ll-btn primary wide" data-act="save-changes" data-r="saveChanges" hidden></button>
+                <div class="ll-save">
+                  <input type="text" data-r="lookName" placeholder="Name your look" aria-label="Look name" maxlength="40" autocomplete="off" enterkeyhint="done">
+                  <button type="button" class="ll-btn primary" data-act="save-look" data-r="saveBtn">${icon("bookmark", 18)}Save look</button>
+                </div>
+              </section>
+            </div>
+
+            <div class="ll-pane" data-pane="music" role="tabpanel" aria-labelledby="llt-music" hidden>
+              <section class="ll-section" data-r="musicBody"></section>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div data-r="sheet" hidden></div>
+      <div class="ll-toast-wrap" data-r="toast"></div>
+    </ha-card>`;
+
+    const root = this.shadowRoot;
+    const q = (s) => root.querySelector(s);
+    this._r = {
+      name: q('[data-r="name"]'),
+      sub: q('[data-r="sub"]'),
+      power: q('[data-r="power"]'),
+      stage: q('[data-r="stage"]'),
+      art: q(".ll-art"),
+      chipL: q('[data-r="chipL"]'),
+      chipR: q('[data-r="chipR"]'),
+      offline: q('[data-r="offline"]'),
+      tabs: [...root.querySelectorAll(".ll-tab")],
+      panes: [...root.querySelectorAll(".ll-pane[data-pane]")],
+      zones: q('[data-r="zones"]'),
+      rule: q('[data-r="rule"]'),
+      target: q('[data-r="target"]'),
+      lightTitle: q('[data-r="lightTitle"]'),
+      strip: q('[data-r="strip"]'),
+      segHelp: q('[data-r="segHelp"]'),
+      segTitle: q('[data-r="segTitle"]'),
+      palNote: q('[data-r="palNote"]'),
+      ideas: q('[data-r="ideas"]'),
+      ideasHead: q('[data-r="ideasHead"]'),
+      editing: q('[data-r="editing"]'),
+      layers: q('[data-r="layers"]'),
+      layerBar: q('[data-r="layerBar"]'),
+      panelLight: q('[data-r="panelLight"]'),
+      panelLightTitle: q('[data-r="panelLightTitle"]'),
+      panelSeg: q('[data-r="panelSeg"]'),
+      saveTitle: q('[data-r="saveTitle"]'),
+      saveNote: q('[data-r="saveNote"]'),
+      saveChanges: q('[data-r="saveChanges"]'),
+      saveBtn: q('[data-r="saveBtn"]'),
+      lookName: q('[data-r="lookName"]'),
+      q: q('[data-r="q"]'),
+      qclear: q('[data-act="qclear"]'),
+      chips: q('[data-r="chips"]'),
+      grid: q('[data-r="grid"]'),
+      gridFoot: q('[data-r="gridFoot"]'),
+      srcBtns: [...root.querySelectorAll("[data-src]")],
+      sheet: q('[data-r="sheet"]'),
+      toast: q('[data-r="toast"]'),
+      musicBody: q('[data-r="musicBody"]'),
+      themes: q('[data-r="themes"]'),
+      searchRow: q(".ll-search"),
+      surprise: q('[data-r="surprise"]'),
+      surpriseSub: q('[data-r="surpriseSub"]'),
+      ask: q('[data-r="ask"]'),
+      askBtn: q('[data-r="askBtn"]'),
+      aiNote: q('[data-r="aiNote"]'),
+      ideasRail: q('[data-r="ideasRail"]'),
+      photoBtn: q('[data-r="photoBtn"]'),
+      photo: q('[data-r="photo"]'),
+      draft: q('[data-r="draft"]'),
+      draftSw: q('[data-r="draftSw"]'),
+      draftTitle: q('[data-r="draftTitle"]'),
+      draftTag: q('[data-r="draftTag"]'),
+      draftNote: q('[data-r="draftNote"]'),
+      draftName: q('[data-r="draftName"]'),
+      again: q('[data-r="again"]'),
+    };
+
+    // Light tab: whole lamp or one zone.
+    this._briLight = makeSlider({
+      label: "Brightness",
+      min: 1,
+      max: 100,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._setBrightness(v),
+      onChange: (v) => this._setBrightness(v),
+    });
+    this._pickLight = makePicker({
+      color: (rgb) => this._setColour(rgb, null),
+      white: (k) => this._setColour(null, k),
+    });
+    q('[data-r="briSlot"]').appendChild(this._briLight.el);
+    q('[data-r="pickSlot"]').appendChild(this._pickLight.el);
+
+    const speedSlider = () =>
+      makeSlider({
+        label: "Ripple speed",
+        min: 0,
+        max: 100,
+        format: (v) => (v <= 0 ? "Stopped" : `${Math.round(v)}%`),
+        onInput: (v) => this._setSpeed(v),
+        onChange: (v) => this._setSpeed(v),
+      });
+    if (M.zones) {
+      this._speed = speedSlider();
+      q('[data-r="speedSlot"]').appendChild(this._speed.el);
+      this._speedStudio = speedSlider();
+      q('[data-r="lSpeedSlot"]').appendChild(this._speedStudio.el);
+    } else {
+      this._speed = null;
+      this._speedStudio = null;
+    }
+
+    // Studio: ripple or bottom layer.
+    this._briLayer = makeSlider({
+      label: "Brightness",
+      min: 1,
+      max: 100,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._layerBrightness(v),
+      onChange: (v) => this._layerBrightness(v),
+    });
+    this._pickLayer = makePicker({
+      color: (rgb) => this._layerColour(rgb, null),
+      white: (k) => this._layerColour(null, k),
+    });
+    q('[data-r="lBriSlot"]').appendChild(this._briLayer.el);
+    q('[data-r="lPickSlot"]').appendChild(this._pickLayer.el);
+
+    // Studio: segments.
+    this._briSeg = makeSlider({
+      label: "Brightness",
+      min: 1,
+      max: 100,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._segBrightness(v),
+      onChange: (v) => this._segBrightness(v),
+    });
+    this._pickSeg = makePicker({
+      color: (rgb) => this._segColour(rgb, null),
+      white: (k) => this._segColour(null, k),
+    });
+    q('[data-r="segBriSlot"]').appendChild(this._briSeg.el);
+    q('[data-r="segPickSlot"]').appendChild(this._pickSeg.el);
+
+    // Events.
+    root.addEventListener("click", (e) => this._onClick(e));
+    root.addEventListener("error", (e) => {
+      if (e.target instanceof HTMLImageElement) e.target.remove();
+    }, true);
+    root.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && this._ui.sheet) this._closeSheet();
+      if (e.key === "Enter" && e.target === this._r.lookName) {
+        e.preventDefault();
+        this._saveLook(false);
+      }
+      if (e.key === "Enter" && e.target === this._r.ask) {
+        e.preventDefault();
+        this._ask();
+      }
+      if (e.key === "Enter" && e.target === this._r.draftName) {
+        e.preventDefault();
+        this._saveLook(false);
+      }
+    });
+    this._r.q.addEventListener("input", () => {
+      this._ui.q = this._r.q.value;
+      this._ui.limit = SCENE_CHUNK;
+      if (this._ui.src === "community") this._queueCommunity();
+      else this._updateExplore(this._v, true);
+    });
+    this._r.lookName.addEventListener("input", () => {
+      this._ui.name = this._r.lookName.value;
+      this._updateSave();
+    });
+    this._r.draftName.addEventListener("input", () => {
+      this._ui.name = this._r.draftName.value;
+      this._updateSave();
+    });
+    this._r.photo.addEventListener("change", () => this._photo(this._r.photo.files?.[0]));
+    root.querySelector(".ll-tabs").addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      const keys = this._tabsAvailable().map((t) => t.key);
+      const next = keys[(keys.indexOf(this._tab) + (e.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length];
+      this._selectTab(next);
+      this._r.tabs.find((b) => b.dataset.tab === next)?.focus();
+    });
+    this._built = true;
+    this._ui.sig = "";
+    this._musicSig = "";
+    this._lastRefs = null;
+  }
+
+  _zoneView(z, lampOn) {
+    const sw = this._st(z.sw);
+    const light = this._st(z.light);
+    const a = light?.attributes || {};
+    const real = sw ? sw.state === "on" : light?.state === "on";
+    const opt = this._getOpt(`zone:${z.key}`, sw || light);
+    const on = opt !== undefined ? opt : real;
+    const mode = !z.rgb || a.color_mode === "color_temp" ? "white" : "color";
+    const kelvin = kelvinOf(a) || 2700;
+    const rgb = readRgbList(a.rgb_color) || (mode === "white" ? kelvinToRgb(kelvin) : [255, 180, 90]);
+    const bri = a.brightness != null ? Math.round((Number(a.brightness) / 255) * 100) : 100;
+    return { key: z.key, on, mode, kelvin, rgb, bri, display: mode === "white" ? kelvinToRgb(kelvin) : rgb, has: Boolean(sw || light), lamp: lampOn };
+  }
+
+  _view() {
+    const main = this._st("primary");
+    const conn = this._st("connected");
+    const offline = !main || main.state === "unavailable" || conn?.state === "off";
+    const a = main?.attributes || {};
+    const optPower = this._getOpt("power", main);
+    const realOn = main?.state === "on";
+    const on = !offline && (optPower !== undefined ? optPower : realOn);
+    const kelvin = kelvinOf(a) || 2700;
+    const mode = a.color_mode === "color_temp" ? "white" : "color";
+    const rgb = readRgbList(a.rgb_color) || kelvinToRgb(kelvin);
+    const bri = a.brightness != null ? Math.round((Number(a.brightness) / 255) * 100) : on ? 100 : 0;
+    const zones = {};
+    if (MODELS[this._model].zones) for (const z of ZONES) zones[z.key] = this._zoneView(z, on);
+    const sceneSt = this._st("scene");
+    const optScene = this._getOpt("scene", sceneSt);
+    const sceneRaw = optScene !== undefined ? optScene : sceneSt?.state;
+    const scene = isUsable({ state: sceneRaw }) && !isNoneOption(sceneRaw) ? sceneRaw : "";
+    const segSt = this._st(this._model === "h60b0" ? "lSide" : "primary");
+    const rawCols = Array.isArray(segSt?.attributes?.segment_colors) ? segSt.attributes.segment_colors : [];
+    const fallback = this._model === "h60b0" ? zones.side?.display || rgb : rgb;
+    const cols = [];
+    for (let i = 0; i < this._segN; i++) {
+      const o = this._getOpt(`seg:${i}`, segSt);
+      const real = readRgbList(rawCols[i]);
+      const c = o || real;
+      cols.push({ rgb: c || fallback, known: Boolean(c) });
+    }
+    return { main, offline, on, bri, kelvin, mode, rgb, zones, scene, cols, fallback, name: this._config.name || a.friendly_name || MODELS[this._model].title };
+  }
+
+  // ----- update -----
+
+  // ----- update -----
+
+  _activeLook() {
+    for (const [role, kind] of [["looks", "snap"], ["diy", "diy"]]) {
+      const st = this._st(role);
+      if (!st) continue;
+      const o = this._getOpt(`look:${kind}`, st);
+      const val = o !== undefined ? o : st.state;
+      if (isUsable({ state: val }) && !isNoneOption(val)) return { kind, name: val };
+    }
+    return null;
+  }
+
+  _update() {
+    const v = this._view();
+    v.look = this._activeLook();
+    this._v = v;
+    const r = this._r;
+    r.name.textContent = v.name;
+    let sub = "Off";
+    let tone = "";
+    if (v.offline) {
+      sub = "Offline";
+      tone = "warn";
+    } else if (v.on) {
+      sub = `On at ${v.bri}%`;
+      if (v.scene) sub += `, scene ${v.scene}`;
+      else if (v.look) sub += `, look ${v.look.name}`;
+    }
+    r.sub.textContent = sub;
+    r.sub.dataset.tone = tone;
+    r.power.setAttribute("aria-pressed", v.on ? "true" : "false");
+    r.power.setAttribute("aria-label", v.on ? "Turn off" : "Turn on");
+    r.power.disabled = v.offline;
+
+    r.offline.innerHTML = v.offline
+      ? `<div class="ll-offline">${icon("offline", 20)}<span>The lamp is not answering on your network. Controls are paused and the picture shows the last known state.</span></div>`
+      : "";
+    this.shadowRoot.querySelectorAll(".ll-pane").forEach((p) => p.classList.toggle("ll-locked", v.offline));
+
+    this._paintStage(v);
+    this._paintChips(v);
+    this._paintTabs();
+    this._updateLight(v);
+    if (this._tab === "studio") this._updateStudio(v);
+    if (this._tab === "scenes") this._updateExplore(v, false);
+    this._updateMusic(v);
+  }
+
+  _paintTabs() {
+    const r = this._r;
+    for (const b of r.tabs) {
+      const on = b.dataset.tab === this._tab;
+      b.setAttribute("aria-selected", on ? "true" : "false");
+      b.tabIndex = on ? 0 : -1;
+    }
+    for (const p of r.panes) p.hidden = p.dataset.pane !== this._tab;
+    const paint = this._tab === "studio" && (!MODELS[this._model].zones || this._layer === "side");
+    r.art.classList.toggle("show-labels", paint);
+    r.art.closest(".ll").dataset.tab = this._tab;
+  }
+
+  _paintChips(v) {
+    const r = this._r;
+    const clear = (kind) => `<button type="button" data-act="clear-effect" data-kind="${kind}" aria-label="Stop">${icon("close", 16)}</button>`;
+    let html = "";
+    if (v.offline) html = `<div class="ll-chip-stage is-bad">${icon("offline", 16)}<span>Offline</span></div>`;
+    else if (v.on && v.scene) html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Scene: ${esc(v.scene)}</span>${clear("scene")}</div>`;
+    else if (v.on && v.look) html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Look: ${esc(v.look.name)}</span>${clear(v.look.kind)}</div>`;
+    else if (v.on && this._tab === "studio") html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Live on the lamp</span></div>`;
+    if (r.chipL.dataset.h !== html) {
+      r.chipL.dataset.h = html;
+      r.chipL.innerHTML = html;
+    }
+  }
+
+  _paintStage(v) {
+    const r = this._r;
+    const art = r.art;
+    const lit = v.on;
+    art.dataset.lit = lit ? "1" : "0";
+    art.classList.toggle("is-off-hw", v.offline);
+    art.classList.toggle("is-scene", Boolean(v.scene) && lit);
+    const set = (k, val) => art.style.setProperty(k, val);
+    let glowA = "transparent";
+    let glowB = "transparent";
+    if (this._model === "h6072") {
+      const st = glowStrength(v.bri);
+      v.cols.forEach((c, i) => set(`--c${i}`, cssRgb(c.rgb)));
+      set("--bar-op", lit ? String(st) : "1");
+      set("--aura", lit ? String(0.6 * st) : "0");
+      if (lit) {
+        const avg = [0, 1, 2].map((k) => Math.round(v.cols.reduce((s, c) => s + c.rgb[k], 0) / v.cols.length));
+        glowA = cssRgb(avg, 0.3 * st);
+        glowB = cssRgb(avg, 0.34 * st);
+      }
+    } else {
+      const zr = v.zones.ripple;
+      const zs = v.zones.side;
+      const zb = v.zones.bottom;
+      const ripOn = lit && zr.on;
+      const ripBase = zr.display;
+      const [h, s, val] = rgbToHsv(ripBase);
+      const hasHue = s > 0.12;
+      const b = hasHue ? hsvToRgb(h + 38, Math.min(1, s + 0.05), val) : ripBase.map((c) => Math.round(c + (255 - c) * 0.4));
+      const c = hasHue ? hsvToRgb(h - 38, Math.min(1, s), Math.max(0.55, val - 0.1)) : ripBase.map((x) => Math.round(x * 0.72));
+      set("--rip-a", cssRgb(ripBase));
+      set("--rip-b", cssRgb(b));
+      set("--rip-c", cssRgb(c));
+      set("--rip-op", ripOn ? String(glowStrength(zr.bri)) : "0");
+      const speed = toNum(this._st("speed")?.state);
+      const sp = speed === null ? 40 : speed;
+      set("--rip-dur", `${(26 - 23 * clamp(sp, 0, 100) / 100).toFixed(1)}s`);
+      set("--rip-play", sp <= 0 || !ripOn || this._reduced ? "paused" : "running");
+      v.cols.forEach((col, i) => set(`--c${i}`, cssRgb(col.rgb)));
+      const sideOn = lit && zs.on;
+      set("--side-op", sideOn ? String(glowStrength(zs.bri)) : "0");
+      const botOn = lit && zb.on;
+      set("--bot", cssRgb(zb.display));
+      set("--bot-op", botOn ? String(glowStrength(zb.bri)) : "0");
+      if (ripOn) glowA = cssRgb(ripBase, 0.3 * glowStrength(zr.bri));
+      if (botOn) glowB = cssRgb(zb.display, 0.34 * glowStrength(zb.bri));
+      else if (sideOn) glowB = cssRgb(v.cols[0].rgb, 0.26 * glowStrength(zs.bri));
+    }
+    r.stage.style.setProperty("--glow-a", glowA);
+    r.stage.style.setProperty("--glow-b", glowB);
+    art.querySelectorAll(".ll-sel").forEach((n) => n.classList.toggle("is-on", this._sel.has(Number(n.dataset.sel))));
+  }
+
+  _willTurnOff(key, zones) {
+    const others = ZONES.filter((z) => z.key !== key).every((z) => zones[z.key]?.on);
+    return others && !zones[key].on ? ZONE_LOSER[key] : null;
+  }
+
+  _target() {
+    return MODELS[this._model].zones ? this._zone : "all";
+  }
+
+  _updateLight(v) {
+    const M = MODELS[this._model];
+    const r = this._r;
+    if (M.zones) {
+      const label = (k) => ZONES.find((z) => z.key === k).label;
+      for (const z of ZONES) {
+        const zv = v.zones[z.key];
+        const tile = r.zones.querySelector(`.ll-zone[data-zone="${z.key}"]`);
+        tile.classList.toggle("is-target", this._zone === z.key);
+        tile.classList.toggle("is-off", !zv.on);
+        tile.style.setProperty("--zc", cssRgb(zv.display));
+        const main = tile.querySelector(".ll-zone-main");
+        main.setAttribute("aria-pressed", this._zone === z.key ? "true" : "false");
+        main.setAttribute("aria-label", `${z.label}, ${zv.on ? "on" : "off"}. Choose to change its colour`);
+        tile.querySelector("[data-zs]").textContent = zv.on ? (v.on ? `On, ${zv.bri}%` : "On when lamp is on") : "Off";
+        const act = tile.querySelector(".ll-zone-act");
+        act.setAttribute("aria-pressed", zv.on ? "true" : "false");
+        act.textContent = zv.on ? "Switch off" : "Switch on";
+        act.setAttribute("aria-label", `${zv.on ? "Switch off" : "Switch on"} ${ZONE_LABEL[z.key]}`);
+        act.disabled = !zv.has;
+        const loser = this._willTurnOff(z.key, v.zones);
+        tile.querySelector("[data-zh]").textContent = loser ? `Turns off ${label(loser)}` : "";
+      }
+      const lit = ZONES.filter((z) => v.zones[z.key].on).length;
+      r.rule.textContent =
+        lit >= 2
+          ? "Two zones are on. Switching on the third turns another one off."
+          : "The lamp lights at most two zones at once.";
+      this._speed.set(toNum(this._st("speed")?.state));
+      this._speed.disabled(!this._map.speed);
+      this._speed.el.hidden = !this._map.speed;
+    }
+    const t = this._target();
+    const tv = t === "all" ? { on: v.on, bri: v.bri, mode: v.mode, rgb: v.rgb, kelvin: v.kelvin } : v.zones[t];
+    r.lightTitle.textContent = t === "all" ? (M.zones ? "Whole lamp" : "Light") : `${ZONES.find((z) => z.key === t).label} light`;
+    r.target.hidden = t === "all";
+    if (t !== "all") {
+      const off = !tv.on;
+      r.target.innerHTML = `<span>${off ? `${ZONES.find((z) => z.key === t).label} is off. Changing it switches it on.` : `Changing <b>${ZONES.find((z) => z.key === t).label.toLowerCase()}</b> only`}</span><button type="button" class="ll-btn" data-act="zone-all">Whole lamp</button>`;
+    }
+    this._briLight.set(tv.bri || 1);
+    const range = M.kelvin;
+    const allowColor = t === "all" || ZONES.find((z) => z.key === t).rgb;
+    this._pickLight.sync({
+      mode: tv.mode,
+      rgb: tv.rgb,
+      kelvin: tv.kelvin,
+      range,
+      allowColor,
+    });
+  }
+
+  // ----- studio -----
+
+  _layerZone() {
+    return ZONES.find((z) => z.key === this._layer);
+  }
+
+  _lookNames(kind) {
+    const st = this._st(kind === "diy" ? "diy" : "looks");
+    return (st?.attributes?.options || []).filter((o) => !isNoneOption(o));
+  }
+
+  _updateStudio(v) {
+    const M = MODELS[this._model];
+    const r = this._r;
+    const hasSvc = Boolean(this._hass.services?.librevee?.set_segments);
+
+    if (this._editing) {
+      r.editing.hidden = false;
+      const sig = `${this._editing.name}`;
+      if (r.editing.dataset.sig !== sig) {
+        r.editing.dataset.sig = sig;
+        r.editing.innerHTML = `<span>Editing <b>${esc(this._editing.name)}</b>. Changes show on the lamp as you make them.</span><button type="button" class="ll-btn sm" data-act="stop-edit">Done</button>`;
+      }
+    } else {
+      r.editing.hidden = true;
+      r.editing.dataset.sig = "";
+    }
+
+    this._updateQuick(v);
+    let segVisible = true;
+    if (M.zones) {
+      const layer = this._layer;
+      const lz = this._layerZone();
+      const zv = v.zones[layer];
+      segVisible = layer === "side";
+      for (const b of r.layers.querySelectorAll(".ll-layer")) {
+        const k = b.dataset.layer;
+        const z = v.zones[k];
+        b.setAttribute("aria-selected", k === layer ? "true" : "false");
+        b.classList.toggle("is-off", !z.on);
+        b.style.setProperty("--zc", cssRgb(z.display));
+        b.querySelector("[data-ls]").textContent = z.on ? (v.on ? "On" : "On with lamp") : "Off";
+      }
+      const loser = this._willTurnOff(layer, v.zones);
+      const bar = zv.on
+        ? `<div><b>${lz.label}</b> is on</div><button type="button" class="ll-btn sm" data-act="zone-toggle" data-zone="${layer}">Switch off</button>`
+        : `<div><b>${lz.label}</b> is off${loser ? `<small>Switching it on turns off ${ZONES.find((z) => z.key === loser).label}.</small>` : ""}</div><button type="button" class="ll-btn sm" data-act="zone-toggle" data-zone="${layer}">Switch on</button>`;
+      if (r.layerBar.dataset.h !== bar) {
+        r.layerBar.dataset.h = bar;
+        r.layerBar.innerHTML = bar;
+      }
+      r.panelLight.hidden = segVisible;
+      r.panelSeg.hidden = !segVisible;
+      if (!segVisible) {
+        r.panelLightTitle.textContent = layer === "ripple" ? "Ripple colour and speed" : "Bottom white";
+        this._briLayer.set(zv.bri || 1);
+        this._pickLayer.sync({ mode: zv.mode, rgb: zv.rgb, kelvin: zv.kelvin, range: M.kelvin, allowColor: lz.rgb });
+        this._speedStudio.el.hidden = layer !== "ripple" || !this._map.speed;
+        if (layer === "ripple") {
+          this._speedStudio.set(toNum(this._st("speed")?.state));
+          this._speedStudio.disabled(!this._map.speed);
+        }
+      }
+    } else {
+      r.panelSeg.hidden = false;
+    }
+
+    if (segVisible) {
+      const sel = this._sel;
+      r.segHelp.textContent = !hasSvc
+        ? "Segment control needs the latest Librevee update."
+        : sel.size
+          ? `${sel.size} of ${this._segN} selected. Colours apply right away.`
+          : this._model === "h60b0"
+            ? "Tap slices here or on the ring in the picture, then choose a colour."
+            : "Tap segments here or on the light bar in the picture, then choose a colour.";
+      r.strip.querySelectorAll(".ll-cell").forEach((cell) => {
+        const i = Number(cell.dataset.i);
+        const c = v.cols[i];
+        const lum = (c.rgb[0] * 299 + c.rgb[1] * 587 + c.rgb[2] * 114) / 1000;
+        cell.style.setProperty("--c", cssRgb(c.rgb));
+        cell.style.setProperty("--ink", lum > 150 ? "#101114" : "#ffffff");
+        cell.classList.toggle("is-sel", sel.has(i));
+        cell.classList.toggle("is-unset", !c.known);
+        cell.setAttribute("aria-pressed", sel.has(i) ? "true" : "false");
+      });
+      const first = [...sel].sort((a, b) => a - b)[0];
+      const sc = first !== undefined ? v.cols[first] : null;
+      r.segTitle.textContent = sel.size ? `Colour for ${sel.size} selected` : "Colour";
+      const active = sel.size > 0 && hasSvc;
+      this._pickSeg.disabled(!active);
+      this._briSeg.disabled(!active);
+      this._briSeg.set(this._segBri);
+      this._pickSeg.sync({ mode: "color", rgb: sc ? sc.rgb : null, kelvin: null, range: M.kelvin, allowColor: true });
+      this._pickSeg.el.closest("section").classList.toggle("ll-locked", !active);
+      for (const b of this.shadowRoot.querySelectorAll(".ll-pal")) b.disabled = !hasSvc;
+      r.palNote.textContent = sel.size
+        ? "Spreads across the selected segments."
+        : "Spreads across every segment. Select some first to limit it.";
+      for (const b of this.shadowRoot.querySelectorAll("[data-act='grad-mode']")) {
+        const on = b.dataset.mode === this._ui.grad;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+      // Palette ideas follow the colour of the first selected (or first) segment.
+      const baseIdx = first !== undefined ? first : this._stripOrder[0];
+      const base = v.cols[baseIdx]?.rgb || [255, 160, 60];
+      const key = base.join(",");
+      if (this._ideasKey !== key) {
+        this._ideasKey = key;
+        this._ideas = paletteIdeas(base);
+        r.ideas.innerHTML = this._ideas
+          .map(
+            (p, i) =>
+              `<button type="button" class="ll-pal" data-act="idea" data-i="${i}"><i style="--g:linear-gradient(to right,${p.stops.map((c) => cssRgb(c)).join(",")})"></i>${p.name}</button>`
+          )
+          .join("");
+      }
+      r.ideasHead.textContent = sel.size ? "Ideas from the first selected colour" : "Ideas from the first segment";
+    }
+    this._updateSave();
+  }
+
+  _updateSave() {
+    const r = this._r;
+    if (!r.saveBtn) return;
+    const name = this._ui.name.trim();
+    const exists = Boolean(name) && this._lookNames("snap").some((n) => n.toLowerCase() === name.toLowerCase());
+    const ed = this._editing;
+    const hasSvc = Boolean(this._hass.services?.librevee?.save_look);
+    r.saveTitle.textContent = ed ? "Keep your changes" : "Save as a look";
+    r.saveNote.textContent = hasSvc
+      ? this._model === "h60b0"
+        ? "Saves what the lamp shows now: layers, colours and ripple speed."
+        : "Saves what the lamp shows now: every segment colour."
+      : "Saving looks needs the latest Librevee update.";
+    r.saveChanges.hidden = !ed;
+    if (ed) r.saveChanges.textContent = `Save changes to “${ed.name}”`;
+    r.saveBtn.innerHTML = `${icon("bookmark", 18)}${exists ? "Replace look" : ed ? "Save as new" : "Save look"}`;
+    r.saveBtn.disabled = !hasSvc || !name;
+    r.saveChanges.disabled = !hasSvc;
+    r.saveBtn.classList.toggle("primary", !ed);
+    if (document.activeElement !== r.lookName && this.shadowRoot.activeElement !== r.lookName && r.lookName.value !== this._ui.name) {
+      r.lookName.value = this._ui.name;
+    }
+    if (document.activeElement !== r.draftName && this.shadowRoot.activeElement !== r.draftName && r.draftName.value !== this._ui.name) {
+      r.draftName.value = this._ui.name;
+    }
+  }
+
+  async _saveLook(overwrite) {
+    const ed = this._editing;
+    const raw = overwrite && ed ? ed.name : this._ui.name.trim();
+    const name = raw.trim();
+    if (!name || isNoneOption(name) || name.length > 40) {
+      this._toast(name.length > 40 ? "Please keep the name under 40 characters." : "Give your look a name first.");
+      this._r.lookName.focus();
+      return;
+    }
+    const ok = await this._call("librevee", "save_look", { entity_id: this._map.primary, name, kind: "snapshot", from_current: true });
+    if (ok === false) return;
+    this._toast(overwrite && ed ? `Saved changes to “${name}”` : `Saved “${name}” to My looks`);
+    if (!overwrite) {
+      this._ui.name = "";
+      this._editing = null;
+      this._draft = null;
+      this._r.draft.dataset.sig = "reset";
+    }
+    this._ui.sig = "";
+    this._update();
+  }
+
+  // ----- quick start: drafts -----
+  // A draft is a whole look in one object. It is applied to the lamp right away (Studio is a live preview),
+  // so the manual editor below always shows it and can change it.
+  //   {name, note, segments: [rgb x n], zones?: {ripple|side|bottom: {on, rgb?, kelvin?, brightness_pct?}}, ripple_speed?}
+
+  _enqueue(fn) {
+    this._segQueue = this._segQueue.then(fn);
+  }
+
+  _captureDraft() {
+    const v = this._v;
+    const d = { segments: v.cols.map((c) => c.rgb) };
+    if (MODELS[this._model].zones) {
+      d.zones = {};
+      for (const z of ZONES) {
+        const zv = v.zones[z.key];
+        d.zones[z.key] = { on: zv.on, ...(zv.mode === "white" ? { kelvin: zv.kelvin } : { rgb: zv.rgb }), brightness_pct: zv.bri };
+      }
+      const sp = toNum(this._st("speed")?.state);
+      if (sp != null) d.ripple_speed = sp;
+    }
+    return d;
+  }
+
+  // Spread a few colours over the lamp: a blend (closed loop on the ring) or hard steps.
+  _draftFromStops(stops, o = {}) {
+    stops = stops.filter(Boolean);
+    const n = this._segN;
+    const order = this._stripOrder;
+    const loop = this._model === "h60b0" && o.arrange !== "steps" && stops.length > 1;
+    const pts = loop ? [...stops, stops[0]] : stops;
+    const segments = Array(n);
+    order.forEach((idx, k) => {
+      segments[idx] =
+        o.arrange === "steps"
+          ? stops[Math.min(stops.length - 1, Math.floor((k * stops.length) / n))]
+          : sampleStops(pts, loop ? k / n : n > 1 ? k / (n - 1) : 0);
+    });
+    const d = { name: o.name || "", note: o.note || "", source: o.source || "rules", stops, segments };
+    if (MODELS[this._model].zones) {
+      d.zones = this._defaultZones(stops[Math.min(1, stops.length - 1)] || stops[0]);
+      d.ripple_speed = o.speed ?? 40;
+    }
+    return d;
+  }
+
+  // Ripple and side ring on, bottom off: always allowed, and the most colourful pair.
+  _defaultZones(accent) {
+    const [h, s, v] = rgbToHsv(accent);
+    return {
+      ripple: { on: true, rgb: hsvToRgb(h, clamp(s, 0.5, 1), Math.max(v, 0.85)), brightness_pct: 85 },
+      side: { on: true, brightness_pct: 100 },
+      bottom: { on: false, kelvin: 2700, brightness_pct: 60 },
+    };
+  }
+
+  // The integration answers librevee/ai/generate (docs/ai-effects.md, apply: false): spec {name, reason, palette},
+  // explanation, source ai|rules|photo and renders[entity_id].preview {body:{colors}, projector:{on,color,speed},
+  // base:{on,kelvin}}. Nothing here is trusted blindly: colours are re-read and the zone rule is re-applied.
+  _normalizeDraft(res) {
+    if (!res || typeof res !== "object") return null;
+    const n = this._segN;
+    const spec = res.spec && typeof res.spec === "object" ? res.spec : {};
+    const renders = res.renders && typeof res.renders === "object" ? res.renders : {};
+    const pv = (renders[this._map.primary] || Object.values(renders)[0] || {}).preview || null;
+    const stops = (Array.isArray(spec.palette) ? spec.palette : [])
+      .map((c) => (typeof c === "string" ? hexToRgb(c) : c?.hex ? hexToRgb(c.hex) : c?.kelvin ? kelvinToRgb(Number(c.kelvin)) : null))
+      .filter(Boolean);
+    const o = {
+      name: String(spec.name || "").trim().slice(0, 40),
+      note: String(res.explanation || spec.reason || "").trim().slice(0, 140),
+      source: ["ai", "rules", "photo"].includes(res.source) ? res.source : "rules",
+      speed: toNum(pv?.projector?.motion?.speed ?? pv?.projector?.speed) ?? undefined,
+    };
+    const cols = Array.isArray(pv?.body?.colors) ? pv.body.colors.map(readRgbList) : [];
+    const valid = cols.filter(Boolean);
+    let d = null;
+    if (valid.length === n && cols.length === n) d = { ...o, stops: stops.length ? stops : valid, segments: cols };
+    else if (valid.length || stops.length) d = this._draftFromStops(valid.length ? valid : stops, o);
+    if (!d) return null;
+    d.name = o.name;
+    d.note = o.note;
+    d.source = o.source;
+    if (MODELS[this._model].zones) {
+      const base = this._defaultZones(d.stops?.[0] || d.segments.find(Boolean) || [255, 160, 60]);
+      if (pv) {
+        const colour = readRgbList(pv.projector?.color || pv.projector?.colors?.[0]);
+        d.zones = {
+          ripple: { ...base.ripple, on: Boolean(pv.projector?.on), ...(colour ? { rgb: colour } : {}) },
+          side: { ...base.side, on: pv.body?.on !== false },
+          bottom: { ...base.bottom, on: Boolean(pv.base?.on), kelvin: toNum(pv.base?.kelvin) ?? base.bottom.kelvin },
+        };
+      } else d.zones = base;
+      d.ripple_speed = o.speed ?? d.ripple_speed ?? 40;
+    }
+    return d;
+  }
+
+  // Ask the integration's AI generator. Resolves null when it is not there; the caller then builds the
+  // look itself. Other errors (ai_timeout, ai_invalid, ...) are thrown.
+  async _ai(payload) {
+    if (typeof this._hass?.callWS !== "function") {
+      this._aiState = "none";
+      return null;
+    }
+    try {
+      const res = await this._hass.callWS({
+        type: "librevee/ai/generate",
+        entity_id: this._map.primary,
+        request_id: `ll-${Date.now().toString(36)}`,
+        use_ai: "auto",
+        apply: false,
+        seed: Math.floor(Math.random() * 2147483647),
+        ...payload,
+      });
+      this._aiState = "ok";
+      return this._normalizeDraft(res);
+    } catch (err) {
+      if (err?.code === "unknown_command" || err?.code === "not_loaded") {
+        this._aiState = "none";
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  // Apply a draft to the lamp: zones first (off before on, never more than two), then segments, then speed.
+  _applyDraft(d) {
+    const v = this._v;
+    const M = MODELS[this._model];
+    if (!v.on) this._enqueue(() => this._call("light", "turn_on", { entity_id: this._map.primary }));
+    if (M.zones && d.zones) {
+      const keep = new Set(ZONES.map((z) => z.key).filter((k) => d.zones[k]?.on).slice(0, 2));
+      for (const pass of ["off", "on"]) {
+        for (const z of ZONES) {
+          const w = d.zones[z.key];
+          if (!w) continue;
+          const on = keep.has(z.key);
+          if ((pass === "on") !== on) continue;
+          const ref = this._st(z.sw) || this._st(z.light);
+          this._setOpt(`zone:${z.key}`, on, ref, 4000);
+          const swEid = this._map[z.sw];
+          const lEid = this._map[z.light];
+          if (!on) {
+            this._enqueue(() => (swEid ? this._call("switch", "turn_off", { entity_id: swEid }) : lEid ? this._call("light", "turn_off", { entity_id: lEid }) : null));
+          } else if (lEid && (w.rgb || w.kelvin || w.brightness_pct)) {
+            const data = { entity_id: lEid };
+            if (w.brightness_pct) data.brightness_pct = Math.round(clamp(w.brightness_pct, 1, 100));
+            if (w.rgb && z.rgb) data.rgb_color = w.rgb;
+            else if (w.kelvin || !z.rgb) data.color_temp_kelvin = Math.round(clamp(w.kelvin || 2700, ...M.kelvin));
+            this._enqueue(() => this._call("light", "turn_on", data));
+          } else if (swEid) {
+            this._enqueue(() => this._call("switch", "turn_on", { entity_id: swEid }));
+          }
+        }
+      }
+    }
+    if (Array.isArray(d.segments)) {
+      const pairs = d.segments.map((c, i) => [i, readRgbList(c)]).filter((p) => p[1]).slice(0, this._segN);
+      this._paintSegments(pairs);
+    }
+    if (M.zones && d.ripple_speed != null && this._map.speed) {
+      this._enqueue(() => this._call("number", "set_value", { entity_id: this._map.speed, value: Math.round(clamp(d.ripple_speed, 0, 100)) }));
+    }
+    this._update();
+  }
+
+  // Run a generator, land its result in the editor and remember how to undo and how to try again.
+  async _makeDraft(kind, run, opts = {}) {
+    if (this._ui.busy || !this._v || this._v.offline) return;
+    this._ui.busy = kind;
+    this._ui.sig = "";
+    this._refreshBusy();
+    const attempt = (this._attempt[kind] = (this._attempt[kind] || 0) + 1);
+    try {
+      const d = await run(attempt);
+      if (!d) return;
+      const prev = this._draft?.prev || this._captureDraft();
+      this._draft = { ...d, prev, again: () => this._makeDraft(kind, run, { go: false }) };
+      this._ui.name = d.name || this._ui.name;
+      if (opts.go) this._selectTab("studio");
+      this._applyDraft(d);
+    } catch (err) {
+      this._toast(`The assistant did not answer${err?.message ? `: ${err.message}` : ""}`);
+    } finally {
+      this._ui.busy = "";
+      this._ui.sig = "";
+      this._refreshBusy();
+      this._update();
+    }
+  }
+
+  _refreshBusy() {
+    if (this._v) {
+      this._updateQuick(this._v);
+      if (this._tab === "scenes") this._updateExplore(this._v, true);
+    }
+  }
+
+  _surprise() {
+    return this._makeDraft("surprise", async () => {
+      let d = null;
+      try {
+        d = await this._ai({ mode: "surprise" });
+      } catch (_e) {
+        d = null;
+      }
+      return d || this._localSurprise();
+    });
+  }
+
+  // Controlled randomness: one harmony rule, lively but not garish colours, always a smooth spread.
+  _localSurprise() {
+    const h = Math.random() * 360;
+    const s = 0.62 + Math.random() * 0.33;
+    const schemes = [
+      [0, 35, 70],
+      [0, 150, 210],
+      [0, 28, 330],
+      [0, 180],
+      [0, 60, 120],
+    ];
+    const hues = schemes[Math.floor(Math.random() * schemes.length)];
+    const stops = hues.map((dh, i) => hsvToRgb(h + dh, clamp(s - i * 0.04, 0.45, 1), 0.88 + Math.random() * 0.12));
+    const word = HUE_WORDS.find(([max]) => h < max)[1];
+    const name = `${word} ${HUE_SUFFIX[Math.floor(Math.random() * HUE_SUFFIX.length)]}`;
+    return this._draftFromStops(stops, { name, note: "A fresh blend. Try another, or fine-tune it below.", speed: 25 + Math.round(Math.random() * 40) });
+  }
+
+  _themeDraft(t, i, vary = false) {
+    const pal = t.palettes[((i % t.palettes.length) + t.palettes.length) % t.palettes.length];
+    let stops = pal.stops.map(hexToRgb);
+    if (vary) {
+      const dh = (Math.random() - 0.5) * 40;
+      stops = stops.map((c) => {
+        const [h, s, v] = rgbToHsv(c);
+        return hsvToRgb(h + dh, s, v);
+      });
+    }
+    return this._draftFromStops(stops, { name: pal.name, note: `${t.label} palette. Tweak it below or save it as it is.`, arrange: pal.arrange, speed: pal.speed });
+  }
+
+  _pickTheme(id) {
+    const t = THEMES.find((x) => x.id === id);
+    if (!t) return;
+    const cur = (this._cursor[id] = (this._cursor[id] ?? -1) + 1);
+    this._makeDraft("idea", async () => this._themeDraft(t, cur));
+  }
+
+  _makeForTheme(t, go) {
+    this._makeDraft(
+      "theme",
+      async (i) => {
+        let d = null;
+        try {
+          d = await this._ai({ mode: "theme", theme: t.id });
+        } catch (_e) {
+          d = null;
+        }
+        return d || this._themeDraft(t, Math.floor(Math.random() * t.palettes.length) + i, true);
+      },
+      { go }
+    );
+  }
+
+  _ask() {
+    const text = this._r.ask.value.trim();
+    if (!text) {
+      this._r.ask.focus();
+      return;
+    }
+    this._makeDraft("ask", async () => {
+      const d = await this._ai({ mode: "prompt", prompt: text.slice(0, 200) });
+      if (d) return d;
+      const t = themeFromText(text);
+      if (t) return { ...this._themeDraft(t, this._cursor[t.id] || 0), note: `Matched “${t.label}”. The AI assistant is not connected, so this is a ready-made palette.` };
+      this._toast("I need the AI assistant to understand that. Try an idea below, or words like ocean, party or cozy.");
+      return null;
+    });
+  }
+
+  _photo(file) {
+    if (!file) return;
+    this._makeDraft("photo", async (i) => {
+      const bmp = await createImageBitmap(file);
+      const c = document.createElement("canvas");
+      c.width = 40;
+      c.height = 40;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(bmp, 0, 0, 40, 40);
+      bmp.close?.();
+      let stops = paletteFromPixels(ctx.getImageData(0, 0, 40, 40).data, 4);
+      if (!stops.length) throw new Error("that photo is too dark to take colours from");
+      const r = (i - 1) % stops.length;
+      stops = [...stops.slice(r), ...stops.slice(0, r)];
+      return this._draftFromStops(stops, { name: "From your photo", note: "Colours picked from your photo. Try another to start the blend somewhere else.", speed: 30, source: "photo" });
+    });
+    this._r.photo.value = "";
+  }
+
+  _updateQuick(v) {
+    const r = this._r;
+    if (!r.surprise) return;
+    const busy = this._ui.busy;
+    r.surprise.disabled = Boolean(busy) || v.offline;
+    r.surprise.setAttribute("aria-busy", busy === "surprise" ? "true" : "false");
+    r.surprise.classList.toggle("is-busy", busy === "surprise");
+    r.surpriseSub.textContent = busy === "surprise" ? "Working on it" : "A fresh look that goes together";
+    r.ask.disabled = Boolean(busy);
+    r.askBtn.disabled = Boolean(busy) || v.offline;
+    r.photoBtn.disabled = Boolean(busy) || v.offline;
+    r.ask.placeholder = this._aiState === "none" ? "Try: ocean, party, cozy, Christmas" : "Describe a mood, like rainy Sunday";
+    r.aiNote.hidden = this._aiState !== "none";
+    const now = new Date();
+    const hol = nearHoliday(now);
+    const ideas = themesForNow(now);
+    const isig = `${now.getDate()}|${now.getHours()}|${busy}`;
+    if (r.ideasRail.dataset.sig !== isig) {
+      r.ideasRail.dataset.sig = isig;
+      r.ideasRail.innerHTML = ideas
+        .map((t) => {
+          const near = hol && hol.theme.id === t.id ? hol : null;
+          return `<button type="button" class="ll-chip ll-idea${near ? " is-near" : ""}" data-act="idea-theme" data-theme="${t.id}" ${busy ? "disabled" : ""}><i style="--sw:${themeArt(t)}"></i>${esc(t.label)}${near ? ` <small>${daysText(near.days).toLowerCase()}</small>` : ""}</button>`;
+        })
+        .join("");
+    }
+    const d = this._draft;
+    const dsig = d ? `${d.name}|${d.note}|${busy}` : "";
+    if (r.draft.dataset.sig !== dsig) {
+      r.draft.dataset.sig = dsig;
+      r.draft.hidden = !d;
+      if (d) {
+        const sw = (d.stops || d.segments.filter(Boolean)).slice(0, 6).map((c) => cssRgb(c)).join(",");
+        r.draftSw.style.setProperty("--g", `linear-gradient(to right,${sw})`);
+        r.draftTitle.textContent = d.name || "Your new look";
+        r.draftTag.textContent = { ai: "AI", photo: "Photo" }[d.source] || "Built in";
+        r.draftNote.textContent = d.note || "On the lamp now. Tweak it below or save it.";
+      }
+      r.again.disabled = Boolean(busy);
+    }
+  }
+
+  _layerEid() {
+    return this._map[this._layerZone().light];
+  }
+
+  _layerBrightness(pct) {
+    const eid = this._layerEid();
+    if (eid) this._call("light", "turn_on", { entity_id: eid, brightness_pct: Math.round(clamp(pct, 1, 100)) });
+  }
+
+  _layerColour(rgb, kelvin) {
+    const eid = this._layerEid();
+    if (!eid) return;
+    const data = { entity_id: eid };
+    if (rgb) data.rgb_color = rgb;
+    else data.color_temp_kelvin = Math.round(clamp(kelvin, ...MODELS[this._model].kelvin));
+    this._call("light", "turn_on", data);
+  }
+
+  _segEidCall(extra) {
+    const eid = this._segEid();
+    const idx = [...this._sel].sort((a, b) => a - b);
+    if (!eid || !idx.length) return null;
+    return this._call("librevee", "set_segments", { entity_id: eid, segments: idx, ...extra });
+  }
+
+  _segColour(rgb, kelvin) {
+    if (rgb) {
+      const ref = this._st(this._model === "h60b0" ? "lSide" : "primary");
+      for (const i of this._sel) this._setOpt(`seg:${i}`, rgb, ref, 4000);
+    }
+    this._segEidCall(rgb ? { rgb_color: rgb } : { color_temp_kelvin: Math.round(clamp(kelvin, ...MODELS[this._model].kelvin)) });
+    this._update();
+  }
+
+  _segBrightness(pct) {
+    this._segBri = pct;
+    this._segEidCall({ brightness_pct: Math.round(clamp(pct, 1, 100)) });
+  }
+
+  // Colour many segments at once: one service call per distinct colour, queued so the lamp gets them in order.
+  _paintSegments(pairs) {
+    const eid = this._segEid();
+    if (!eid || !pairs.length) return;
+    const ref = this._st(this._model === "h60b0" ? "lSide" : "primary");
+    const groups = new Map();
+    for (const [idx, rgb] of pairs) {
+      this._setOpt(`seg:${idx}`, rgb, ref, 5000);
+      const k = rgb.join(",");
+      if (!groups.has(k)) groups.set(k, { rgb, idx: [] });
+      groups.get(k).idx.push(idx);
+    }
+    for (const g of groups.values()) {
+      this._segQueue = this._segQueue.then(() =>
+        this._call("librevee", "set_segments", { entity_id: eid, segments: g.idx.sort((a, b) => a - b), rgb_color: g.rgb })
+      );
+    }
+    this._update();
+  }
+
+  // The segments an action applies to, in picture order (top to bottom, or clockwise).
+  _targetSegments() {
+    const base = this._stripOrder;
+    return this._sel.size ? base.filter((i) => this._sel.has(i)) : base;
+  }
+
+  _spread(stops) {
+    const list = this._targetSegments();
+    if (!list.length || !stops.length) return;
+    const steps = this._ui.grad === "steps";
+    this._paintSegments(
+      list.map((idx, k) => [
+        idx,
+        steps
+          ? stops[Math.min(stops.length - 1, Math.floor((k * stops.length) / list.length))]
+          : sampleStops(stops, list.length > 1 ? k / (list.length - 1) : 0),
+      ])
+    );
+  }
+
+  _applyGradient(name) {
+    const g = GRADIENTS.find((x) => x.name === name);
+    if (g) this._spread(g.stops.map(hexToRgb));
+  }
+
+  _applyIdea(i) {
+    const p = this._ideas?.[i];
+    if (p) this._spread(p.stops);
+  }
+
+  _rearrange(kind) {
+    const list = this._targetSegments();
+    if (list.length < 2) {
+      this._toast("Select two or more segments to rearrange them.");
+      return;
+    }
+    const cols = list.map((i) => this._v.cols[i].rgb);
+    const out = kind === "reverse" ? cols.slice().reverse() : [cols[cols.length - 1], ...cols.slice(0, -1)];
+    this._paintSegments(list.map((idx, k) => [idx, out[k]]));
+  }
+
+  _toggleSeg(i) {
+    if (this._sel.has(i)) this._sel.delete(i);
+    else this._sel.add(i);
+    this._update();
+  }
+
+  _quickSelect(q) {
+    const n = this._segN;
+    const all = Array.from({ length: n }, (_, i) => i);
+    const half = all.filter((i) => i < n / 2);
+    // Picture order: with segment_order "top" index 0 is at the top.
+    const fromBottom = this._config.segment_order === "bottom" && this._model === "h6072";
+    const upper = fromBottom ? all.filter((i) => i >= n / 2) : half;
+    const next = {
+      all,
+      none: [],
+      invert: all.filter((i) => !this._sel.has(i)),
+      odd: all.filter((i) => i % 2 === 0),
+      even: all.filter((i) => i % 2 === 1),
+      upper,
+      lower: all.filter((i) => !upper.includes(i)),
+      first: half,
+      second: all.filter((i) => !half.includes(i)),
+    }[q];
+    this._sel = new Set(next || []);
+    this._update();
+  }
+
+  _catalogue(st) {
+    const options = (st?.attributes?.options || []).filter((o) => !isNoneOption(o));
+    const raw = st?.attributes?.categories;
+    if (this._catMemo && this._catMemo.raw === raw && this._catMemo.options === st?.attributes?.options) return this._catMemo;
+    const cats = normalizeCategories(raw, options);
+    const catOf = new Map();
+    for (const c of cats) for (const s of c.scenes) catOf.set(s, c.name);
+    this._catMemo = { id: ++this._catId, raw, options: st?.attributes?.options, cats, catOf, all: options };
+    return this._catMemo;
+  }
+
+  _updateMusic(v) {
+    const r = this._r;
+    const sw = this._st("musicSwitch");
+    const mode = this._st("musicMode");
+    const sens = this._st("musicSens");
+    if (!sw && !mode) return;
+    const optOn = this._getOpt("music", sw);
+    const on = sw ? (optOn !== undefined ? optOn : sw.state === "on") : mode && !isNoneOption(mode.state) && isUsable(mode);
+    const opts = (mode?.attributes?.options || []).filter((o) => !isNoneOption(o));
+    const cur = mode && isUsable(mode) && !isNoneOption(mode.state) ? mode.state : "";
+    const key = [on, cur, opts.join("\u0001"), Boolean(sens)].join("|");
+    if (this._musicSig !== key) {
+      this._musicSig = key;
+      this._musicSens = null;
+      r.musicBody.innerHTML = `
+        <div class="ll-section-head"><h3>Music mode</h3><span class="ll-last" title="The lamp cannot report its music mode">${icon("history", 14)}Last set</span></div>
+        ${sw ? `<div class="ll-toggle-row"><div><b>Lights follow the sound</b><small>${on ? "Music mode is on" : "Music mode is off"}</small></div><button type="button" class="ll-toggle" data-act="music-toggle" aria-pressed="${on}" aria-label="Music mode"><i></i></button></div>` : ""}
+        ${opts.length ? `<div class="ll-section-head"><h3>Style</h3></div><div class="ll-chips" role="group" aria-label="Music style">${opts.map((o) => `<button type="button" class="ll-chip${o === cur ? " is-on" : ""}" data-act="music-mode" data-name="${esc(o)}" aria-pressed="${o === cur}">${esc(o)}</button>`).join("")}</div>` : ""}
+        ${sens ? `<div data-r="sensSlot"></div>` : ""}`;
+      if (sens) {
+        this._musicSens = makeSlider({
+          label: "Sensitivity",
+          min: toNum(sens.attributes.min) ?? 0,
+          max: toNum(sens.attributes.max) ?? 100,
+          format: (x) => `${Math.round(x)}%`,
+          onInput: (x) => this._call("number", "set_value", { entity_id: this._map.musicSens, value: x }),
+          onChange: (x) => this._call("number", "set_value", { entity_id: this._map.musicSens, value: x }),
+        });
+        r.musicBody.querySelector('[data-r="sensSlot"]').appendChild(this._musicSens.el);
+      }
+    }
+    if (this._musicSens) this._musicSens.set(toNum(sens.state));
+  }
+
+  // ----- commands -----
+
+  _call(domain, service, data) {
+    if (!this._hass) return Promise.resolve();
+    return Promise.resolve(this._hass.callService(domain, service, data)).then(
+      () => true,
+      (err) => {
+        this._opt = {};
+        this.dispatchEvent(
+          new CustomEvent("hass-notification", {
+            detail: { message: `The lamp did not accept that: ${err?.message || err}` },
+            bubbles: true,
+            composed: true,
+          })
+        );
+        this._render(true);
+        return false;
+      }
+    );
+  }
+
+  _zoneLightEid(key) {
+    return this._map[ZONES.find((z) => z.key === key).light];
+  }
+
+  _setBrightness(pct) {
+    const t = this._target();
+    const eid = t === "all" ? this._map.primary : this._zoneLightEid(t);
+    if (!eid) return;
+    this._call("light", "turn_on", { entity_id: eid, brightness_pct: Math.round(clamp(pct, 1, 100)) });
+  }
+
+  _setColour(rgb, kelvin) {
+    const t = this._target();
+    const eid = t === "all" ? this._map.primary : this._zoneLightEid(t);
+    if (!eid) return;
+    const data = { entity_id: eid };
+    if (rgb) data.rgb_color = rgb;
+    else data.color_temp_kelvin = Math.round(clamp(kelvin, ...MODELS[this._model].kelvin));
+    this._call("light", "turn_on", data);
+  }
+
+  _setSpeed(v) {
+    if (this._map.speed) this._call("number", "set_value", { entity_id: this._map.speed, value: Math.round(v) });
+  }
+
+  _power() {
+    const v = this._v;
+    if (!v || v.offline) return;
+    const next = !v.on;
+    this._setOpt("power", next, v.main);
+    this._call("light", next ? "turn_on" : "turn_off", { entity_id: this._map.primary });
+    this._update();
+  }
+
+  _toggleZone(key) {
+    const v = this._v;
+    const z = ZONES.find((x) => x.key === key);
+    const zv = v.zones[key];
+    const next = !zv.on;
+    const loser = next ? this._willTurnOff(key, v.zones) : null;
+    const swEid = this._map[z.sw];
+    const lEid = this._map[z.light];
+    const ref = this._st(z.sw) || this._st(z.light);
+    this._setOpt(`zone:${key}`, next, ref);
+    if (loser) {
+      const lz = ZONES.find((x) => x.key === loser);
+      this._setOpt(`zone:${loser}`, false, this._st(lz.sw) || this._st(lz.light));
+    }
+    if (swEid) this._call("switch", next ? "turn_on" : "turn_off", { entity_id: swEid });
+    else if (lEid) this._call("light", next ? "turn_on" : "turn_off", { entity_id: lEid });
+    this._update();
+  }
+
+  // ----- explore -----
+
+  _tileHtml(it) {
+    const art = it.img
+      ? `<img src="${esc(it.img)}" alt="" loading="lazy" decoding="async" draggable="false">`
+      : "";
+    const badge = it.active ? `<span class="ll-tile-badge"><i class="ll-live"></i>Running</span>` : "";
+    let fab = "";
+    if (it.fab === "fav") {
+      fab = `<button type="button" class="ll-tile-fab" data-act="fav" data-name="${esc(it.name)}" aria-pressed="${it.fav ? "true" : "false"}" aria-label="${it.fav ? "Remove from favourites" : "Add to favourites"}">${icon("star", 20)}</button>`;
+    } else if (it.fab === "more") {
+      fab = `<button type="button" class="ll-tile-fab" data-act="look-open" data-kind="${it.kind}" data-name="${esc(it.name)}" aria-label="Manage ${esc(it.name)}">${icon("more", 20)}</button>`;
+    }
+    const attrs = `data-act="tile" data-src="${it.src}" data-kind="${it.kind || ""}" data-name="${esc(it.name)}" data-id="${esc(it.id || "")}"`;
+    const meta = it.meta
+      ? `<span class="ll-tile-meta">${it.meta.map(([ic, t]) => `<span>${icon(ic, 13)}${esc(t)}</span>`).join("")}</span>`
+      : `<span class="ll-tile-sub">${esc(it.sub || "")}</span>`;
+    return `<div class="ll-tile${it.active ? " is-active" : ""}"><button type="button" class="ll-tile-hit" ${attrs} aria-label="${esc(it.name)}${it.active ? ", running" : ""}"><span class="ll-tile-art" style="--ta:${esc(it.bg)}">${art}${badge}</span><span class="ll-tile-body"><span class="ll-tile-name">${esc(it.name)}</span>${meta}</span></button>${fab}</div>`;
+  }
+
+  _stateHtml(ic, title, text, action) {
+    return `<div class="ll-state"><span class="ll-state-ic">${icon(ic, 26)}</span><h4>${esc(title)}</h4><p>${esc(text)}</p>${action || ""}</div>`;
+  }
+
+  _skeleton(n = 8) {
+    return `<div class="ll-tiles" aria-busy="true" aria-label="Loading">${'<div class="ll-skel"></div>'.repeat(n)}</div>`;
+  }
+
+  _chipsHtml(chips) {
+    return chips
+      .map(
+        (c) =>
+          `<button type="button" class="ll-chip${c.key === this._ui.chip ? " is-on" : ""}" data-act="chip" data-chip="${esc(c.key)}" aria-pressed="${c.key === this._ui.chip}">${esc(c.label)}${c.n != null ? ` <small>${c.n}</small>` : ""}</button>`
+      )
+      .join("");
+  }
+
+  _updateExplore(v, force) {
+    if (!v) return;
+    const r = this._r;
+    const ui = this._ui;
+    for (const b of r.srcBtns) b.setAttribute("aria-selected", b.dataset.src === ui.src ? "true" : "false");
+    r.q.placeholder = ui.src === "govee" ? "Search Govee scenes" : ui.src === "looks" ? "Search your looks" : "Search community effects";
+    r.qclear.hidden = !ui.q;
+    if (ui.src === "community" && this._community.status === "idle") {
+      this._fetchCommunity(false);
+      return;
+    }
+    const c = this._community;
+    const st = this._st("scene");
+    const sceneCat = st ? this._catalogue(st) : null;
+    const look = v.look ? `${v.look.kind}:${v.look.name}` : "";
+    const sig = [
+      ui.src,
+      ui.chip,
+      ui.q,
+      ui.limit,
+      v.scene,
+      look,
+      this._store.fav.join("\u0001"),
+      this._store.recent.join("\u0001"),
+      sceneCat?.id,
+      this._lookNames("snap").join("\u0001"),
+      this._lookNames("diy").join("\u0001"),
+      ui.src === "community" ? [c.status, c.items.length, c.sort, c.more].join("|") : "",
+      ui.refreshUntil > Date.now() ? 1 : 0,
+      ui.theme,
+      ui.busy,
+    ].join("|");
+    if (!force && ui.sig === sig) return;
+    ui.sig = sig;
+    r.themes.hidden = true;
+    r.searchRow.hidden = false;
+    if (ui.src === "govee") this._exploreGovee(v, st, sceneCat);
+    else if (ui.src === "looks") this._exploreLooks(v);
+    else this._exploreCommunity();
+  }
+
+  _exploreGovee(v, st, cat) {
+    const r = this._r;
+    const ui = this._ui;
+    if (!st || !cat) {
+      r.chips.innerHTML = "";
+      r.grid.innerHTML = this._stateHtml("sparkle", "Scenes are not available yet", "Check that the Librevee integration is set up for this lamp.");
+      r.gridFoot.innerHTML = "";
+      return;
+    }
+    if (ui.theme) {
+      r.searchRow.hidden = true;
+      this._exploreTheme(v, st, cat);
+      return;
+    }
+    this._renderThemeRail();
+    const icons = st.attributes?.icons && typeof st.attributes.icons === "object" ? st.attributes.icons : {};
+    const fav = this._store.fav.filter((n) => cat.catOf.has(n));
+    const recent = this._store.recent.filter((n) => cat.catOf.has(n));
+    const chips = [{ key: "all", label: "All", n: cat.all.length }];
+    if (fav.length) chips.push({ key: "fav", label: "Favourites", n: fav.length });
+    if (recent.length) chips.push({ key: "recent", label: "Recent", n: recent.length });
+    if (cat.cats.length > 1) for (const c of cat.cats) chips.push({ key: `c:${c.name}`, label: c.name, n: c.scenes.length });
+    if (!chips.some((c) => c.key === ui.chip)) ui.chip = "all";
+    r.chips.innerHTML = this._chipsHtml(chips);
+
+    const q = ui.q.trim().toLowerCase();
+    const matches = (name) => !q || name.toLowerCase().includes(q) || (cat.catOf.get(name) || "").toLowerCase().includes(q);
+    const favSet = new Set(this._store.fav);
+    let groups;
+    if (ui.chip === "fav") groups = [{ name: "", scenes: fav }];
+    else if (ui.chip === "recent") groups = [{ name: "", scenes: recent }];
+    else if (ui.chip.startsWith("c:")) groups = cat.cats.filter((c) => `c:${c.name}` === ui.chip).map((c) => ({ name: "", scenes: c.scenes }));
+    else groups = q || cat.cats.length < 2 ? [{ name: "", scenes: cat.all }] : cat.cats.map((c) => ({ name: c.name, scenes: c.scenes }));
+    groups = groups.map((g) => ({ ...g, scenes: g.scenes.filter(matches) })).filter((g) => g.scenes.length);
+    const total = groups.reduce((s, g) => s + g.scenes.length, 0);
+    let budget = ui.limit;
+    let shown = 0;
+    let html = "";
+    for (const g of groups) {
+      if (budget <= 0) break;
+      const take = g.scenes.slice(0, budget);
+      budget -= take.length;
+      shown += take.length;
+      const tiles = take
+        .map((name) =>
+          this._tileHtml({
+            src: "govee",
+            name,
+            sub: !g.name && !ui.chip.startsWith("c:") && cat.cats.length > 1 ? cat.catOf.get(name) || "" : "",
+            img: icons[name] || "",
+            bg: tileArt(name),
+            active: name === v.scene,
+            fav: favSet.has(name),
+            fab: "fav",
+          })
+        )
+        .join("");
+      html += `<div class="ll-group">${g.name ? `<div class="ll-group-h">${esc(g.name)}<small>${g.scenes.length}</small></div>` : ""}<div class="ll-tiles">${tiles}</div></div>`;
+    }
+    if (!total) {
+      const msg = q
+        ? this._stateHtml("search", "No scenes match", `Nothing for “${ui.q.trim()}”. Try a shorter word or another category.`)
+        : ui.chip === "fav"
+          ? this._stateHtml("star", "No favourites yet", "Tap the star on any scene to keep it here.")
+          : this._stateHtml("history", "Nothing played yet", "Scenes you play show up here.");
+      html = msg;
+    }
+    r.grid.innerHTML = html;
+    const refreshing = ui.refreshUntil > Date.now();
+    r.gridFoot.innerHTML = `
+      ${total > shown ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show ${Math.min(SCENE_CHUNK, total - shown)} more <small>(${total - shown} left)</small></button>` : ""}
+      ${this._map.refresh ? `<button type="button" class="ll-btn ghost wide" data-act="refresh" ${refreshing ? "disabled" : ""}>${icon("refresh", 16)}${refreshing ? "Asking Govee for scenes" : "Refresh scene list"}</button>` : ""}`;
+  }
+
+  // A tile per theme: moods, then seasons, then holidays, with a holiday that is close moved to the front.
+  _renderThemeRail() {
+    const r = this._r;
+    const ui = this._ui;
+    const now = new Date();
+    const hol = nearHoliday(now);
+    const sig = `${now.toDateString()}|${hol?.theme.id || ""}`;
+    r.themes.hidden = Boolean(ui.q.trim());
+    if (r.themes.dataset.sig === sig) return;
+    r.themes.dataset.sig = sig;
+    const rank = { mood: 1, season: 2, holiday: 3 };
+    const kindName = { mood: "Mood", season: "Season", holiday: "Holiday" };
+    const list = [...THEMES].sort((a, b) => (hol?.theme.id === a.id ? 0 : rank[a.kind]) - (hol?.theme.id === b.id ? 0 : rank[b.kind]));
+    r.themes.innerHTML = `<div class="ll-group-h">Themes<small>moods, seasons and holidays</small></div><div class="ll-rail ll-theme-rail">${list
+      .map((t) => {
+        const near = hol && hol.theme.id === t.id;
+        return `<button type="button" class="ll-theme${near ? " is-near" : ""}" data-act="theme" data-theme="${t.id}" style="--ta:${themeArt(t)}"><span class="ll-theme-art"></span><span class="ll-theme-name">${esc(t.label)}</span><small>${near ? daysText(hol.days) : kindName[t.kind]}</small></button>`;
+      })
+      .join("")}</div>`;
+  }
+
+  // One theme: a "make me one" action, ready-made palettes, and the Govee scenes that fit.
+  _exploreTheme(v, st, cat) {
+    const r = this._r;
+    const ui = this._ui;
+    const t = THEMES.find((x) => x.id === ui.theme);
+    if (!t) {
+      ui.theme = "";
+      this._exploreGovee(v, st, cat);
+      return;
+    }
+    r.chips.innerHTML = "";
+    const icons = st.attributes?.icons && typeof st.attributes.icons === "object" ? st.attributes.icons : {};
+    const names = themeScenes(t, cat);
+    const hol = nearHoliday(new Date());
+    const near = hol && hol.theme.id === t.id ? hol : null;
+    const kindName = { mood: "Mood", season: "Season", holiday: "Holiday" }[t.kind];
+    const busy = ui.busy === "theme" || ui.busy === "palette";
+    const favSet = new Set(this._store.fav);
+    const shown = names.slice(0, ui.limit);
+    const tiles = shown
+      .map((name) => this._tileHtml({ src: "govee", name, sub: "", img: icons[name] || "", bg: tileArt(name), active: name === v.scene, fav: favSet.has(name), fab: "fav" }))
+      .join("");
+    r.grid.innerHTML = `
+      <div class="ll-theme-page">
+        <button type="button" class="ll-btn sm ghost ll-back" data-act="theme-back">${icon("chevL", 16)}All themes</button>
+        <div class="ll-theme-hero" style="--ta:${themeArt(t)}"><h3>${esc(t.label)}</h3><p>${kindName}${near ? `, ${daysText(near.days).toLowerCase()}` : ""}</p></div>
+        <button type="button" class="ll-surprise${busy ? " is-busy" : ""}" data-act="theme-make" ${busy || v.offline ? "disabled" : ""} aria-busy="${busy}">
+          <span class="ll-surprise-ic">${icon("sparkle", 24)}</span>
+          <span class="ll-surprise-tx"><b>Make me one</b><small>${busy ? "Working on it" : "A new look in this mood, opened in Studio"}</small></span>
+        </button>
+        <div class="ll-group-h">Palettes<small>${t.palettes.length}</small></div>
+        <div class="ll-ideas">${t.palettes.map((p, i) => `<button type="button" class="ll-pal" data-act="theme-pal" data-i="${i}" ${busy || v.offline ? "disabled" : ""}><i style="--g:linear-gradient(to right,${p.stops.join(",")})"></i>${esc(p.name)}</button>`).join("")}</div>
+        <div class="ll-group-h">Govee scenes<small>${names.length}</small></div>
+        ${names.length ? `<div class="ll-tiles">${tiles}</div>` : this._stateHtml("search", "No Govee scenes for this theme", "The palettes and Make me one above still work.")}
+      </div>`;
+    r.gridFoot.innerHTML = names.length > shown.length ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show ${Math.min(SCENE_CHUNK, names.length - shown.length)} more <small>(${names.length - shown.length} left)</small></button>` : "";
+  }
+
+  _exploreLooks(v) {
+    const r = this._r;
+    const ui = this._ui;
+    const snap = this._lookNames("snap");
+    const diy = this._lookNames("diy");
+    const chips = [{ key: "all", label: "All", n: snap.length + diy.length }];
+    if (snap.length) chips.push({ key: "snap", label: "Mine", n: snap.length });
+    if (diy.length) chips.push({ key: "diy", label: "Govee DIY", n: diy.length });
+    if (!chips.some((c) => c.key === ui.chip)) ui.chip = "all";
+    r.chips.innerHTML = this._chipsHtml(chips);
+    const q = ui.q.trim().toLowerCase();
+    const previews = (kind) => this._st(kind === "diy" ? "diy" : "looks")?.attributes?.previews || {};
+    const items = [];
+    for (const kind of ["snap", "diy"]) {
+      if (ui.chip !== "all" && ui.chip !== kind) continue;
+      const pv = previews(kind);
+      for (const name of kind === "snap" ? snap : diy) {
+        if (q && !name.toLowerCase().includes(q)) continue;
+        items.push({
+          src: "looks",
+          kind,
+          name,
+          sub: kind === "snap" ? "Saved look" : "Govee DIY",
+          bg: tileArt(name, pv[name]),
+          active: v.look?.kind === kind && v.look.name === name,
+          fab: "more",
+        });
+      }
+    }
+    const tiles = items.slice(0, ui.limit).map((it) => this._tileHtml(it)).join("");
+    const create = q
+      ? ""
+      : `<div class="ll-tile ll-tile-new"><button type="button" class="ll-tile-hit" data-act="go-studio" aria-label="Create a new look in Studio"><span class="ll-tile-art">${icon("plus", 28)}</span><span class="ll-tile-body"><span class="ll-tile-name">New look</span><span class="ll-tile-sub">Make one in Studio</span></span></button></div>`;
+    if (!items.length && q) {
+      r.grid.innerHTML = this._stateHtml("search", "No looks match", `Nothing for “${ui.q.trim()}”.`);
+    } else if (!items.length) {
+      r.grid.innerHTML = this._stateHtml(
+        "bookmark",
+        "No saved looks yet",
+        "Colour your lamp in Studio, then save it here to bring it back with one tap.",
+        `<button type="button" class="ll-btn primary" data-act="go-studio">${icon("brush", 18)}Open Studio</button>`
+      );
+    } else {
+      r.grid.innerHTML = `<div class="ll-tiles">${create}${tiles}</div>`;
+    }
+    r.gridFoot.innerHTML = items.length > ui.limit ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show more <small>(${items.length - ui.limit} left)</small></button>` : "";
+  }
+
+  _exploreCommunity() {
+    const r = this._r;
+    const c = this._community;
+    r.chips.innerHTML = COMMUNITY_SORTS.map(
+      ([k, l]) => `<button type="button" class="ll-chip${c.sort === k ? " is-on" : ""}" data-act="csort" data-sort="${k}" aria-pressed="${c.sort === k}">${l}</button>`
+    ).join("");
+    r.gridFoot.innerHTML = "";
+    if (c.status === "loading") {
+      r.grid.innerHTML = this._skeleton();
+    } else if (c.status === "unsupported") {
+      r.grid.innerHTML = this._stateHtml("globe", "Community needs a newer Librevee", "Update the Librevee integration to browse effects other people shared in the Govee app.");
+    } else if (c.status === "unsigned") {
+      r.grid.innerHTML = this._stateHtml(
+        "user",
+        "Sign in to browse the community",
+        "Add your Govee account in the Librevee integration settings. It only reads shared effects. Nothing is posted.",
+        `<button type="button" class="ll-btn" data-act="comm-retry">${icon("refresh", 16)}I have signed in</button>`
+      );
+    } else if (c.status === "error") {
+      r.grid.innerHTML = this._stateHtml("offline", "Could not reach the community", "Check your connection and try again.", `<button type="button" class="ll-btn" data-act="comm-retry">${icon("refresh", 16)}Try again</button>`);
+    } else if (!c.items.length) {
+      r.grid.innerHTML = this._stateHtml("search", "No effects found", this._ui.q.trim() ? `Nothing for “${this._ui.q.trim()}”.` : "Nothing shared yet.");
+    } else {
+      r.grid.innerHTML = `<div class="ll-tiles">${c.items
+        .map((it) =>
+          this._tileHtml({
+            src: "community",
+            id: it.id,
+            name: it.title || "Untitled",
+            img: it.image || "",
+            bg: tileArt(it.title || String(it.id), it.colors),
+            meta: [
+              ...(it.likes != null ? [["heart", this._short(it.likes)]] : []),
+              ...(it.downloads != null ? [["download", this._short(it.downloads)]] : []),
+            ],
+            sub: it.author ? `by ${it.author}` : "",
+          })
+        )
+        .join("")}</div>`;
+      r.gridFoot.innerHTML = c.more ? `<button type="button" class="ll-btn wide ll-more" data-act="comm-more">Show more</button>` : "";
+    }
+  }
+
+  _short(n) {
+    n = Number(n) || 0;
+    return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
+  }
+
+  _queueCommunity() {
+    const c = this._community;
+    window.clearTimeout(c.timer);
+    c.timer = window.setTimeout(() => this._fetchCommunity(false), 350);
+    this._r.qclear.hidden = !this._ui.q;
+  }
+
+  async _fetchCommunity(append) {
+    const c = this._community;
+    if (!this._hass || !this._map) return;
+    if (typeof this._hass.callWS !== "function") {
+      c.status = "unsupported";
+      this._updateExplore(this._v, true);
+      return;
+    }
+    const req = ++c.req;
+    if (!append) {
+      c.status = "loading";
+      c.page = 1;
+    }
+    this._updateExplore(this._v, true);
+    try {
+      const res = await this._hass.callWS({
+        type: "librevee/community/search",
+        entity_id: this._map.primary,
+        sort: c.sort,
+        query: this._ui.q.trim(),
+        page: c.page,
+      });
+      if (req !== c.req) return;
+      if (res && res.signed_in === false) {
+        c.status = "unsigned";
+        c.items = [];
+      } else {
+        const items = Array.isArray(res?.items) ? res.items : [];
+        c.items = append ? c.items.concat(items) : items;
+        c.more = Boolean(res?.has_more);
+        c.status = "ready";
+      }
+    } catch (err) {
+      if (req !== c.req) return;
+      c.status = err?.code === "unknown_command" ? "unsupported" : "error";
+    }
+    this._updateExplore(this._v, true);
+  }
+
+  // ----- sheet and toast -----
+
+  _openSheet(sheet) {
+    this._ui.opener = this.shadowRoot.activeElement;
+    this._ui.sheet = sheet;
+    this._renderSheet();
+  }
+
+  _closeSheet() {
+    this._ui.sheet = null;
+    this._r.sheet.querySelector("dialog")?.close();
+    this._r.sheet.hidden = true;
+    this._r.sheet.innerHTML = "";
+    const o = this._ui.opener;
+    this._ui.opener = null;
+    if (o && o.isConnected) o.focus();
+  }
+
+  _renderSheet() {
+    const s = this._ui.sheet;
+    const r = this._r;
+    if (!s) return;
+    let title = "";
+    let sub = "";
+    let bg = "";
+    let body = "";
+    if (s.type === "look") {
+      const names = this._lookNames(s.kind);
+      if (!names.includes(s.name)) {
+        this._closeSheet();
+        return;
+      }
+      const pv = this._st(s.kind === "diy" ? "diy" : "looks")?.attributes?.previews || {};
+      title = s.name;
+      sub = s.kind === "snap" ? "Saved look" : "Govee DIY effect";
+      bg = tileArt(s.name, pv[s.name]);
+      if (s.mode === "rename") {
+        body = `<label class="ll-field">New name<input type="text" data-r="sheetName" value="${esc(s.name)}" maxlength="40" autocomplete="off"></label>
+          <div class="ll-row2"><button type="button" class="ll-btn" data-act="sheet-back">Cancel</button><button type="button" class="ll-btn primary" data-act="look-rename-do">Rename</button></div>`;
+      } else if (s.mode === "confirm") {
+        body = `<p class="ll-note">Delete “${esc(s.name)}” from your lamp's looks? This cannot be undone.</p>
+          <div class="ll-row2"><button type="button" class="ll-btn" data-act="sheet-back">Keep it</button><button type="button" class="ll-btn danger solid" data-act="look-delete-do">${icon("trash", 16)}Delete</button></div>`;
+      } else {
+        const svc = this._hass.services?.librevee || {};
+        const act = (a, ic, label, extra = "", dis = false) =>
+          `<button type="button" class="ll-act ${extra}" data-act="${a}" ${dis ? "disabled" : ""}>${icon(ic, 20)}<span>${label}</span></button>`;
+        body = `<div class="ll-acts">
+          ${act("look-play", "play", "Play on the lamp", "primary")}
+          ${s.kind === "snap" ? act("look-edit", "brush", "Edit in Studio", "", !svc.save_look) : ""}
+          ${s.kind === "snap" ? act("look-replace", "download", "Replace with what the lamp shows now", "", !svc.save_look) : ""}
+          ${act("look-rename", "pencil", "Rename", "", !svc.rename_look)}
+          ${act("look-delete", "trash", "Delete", "danger", !svc.delete_look)}
+        </div>`;
+      }
+    } else {
+      const it = s.item;
+      title = it.title || "Untitled";
+      sub = it.author ? `Shared by ${it.author}` : "Shared in the Govee community";
+      bg = tileArt(title, it.colors);
+      body = `${
+        it.likes != null || it.downloads != null
+          ? `<div class="ll-tile-meta">${it.likes != null ? `<span>${icon("heart", 14)}${this._short(it.likes)} likes</span>` : ""}${it.downloads != null ? `<span>${icon("download", 14)}${this._short(it.downloads)} saves</span>` : ""}</div>`
+          : ""
+      }
+        <label class="ll-field">Save as<input type="text" data-r="sheetName" value="${esc(title.slice(0, 40))}" maxlength="40" autocomplete="off"></label>
+        <div class="ll-acts">
+          <button type="button" class="ll-act primary" data-act="comm-save" data-play="1">${icon("play", 20)}<span>Save and play</span></button>
+          <button type="button" class="ll-act" data-act="comm-save" data-play="0">${icon("bookmark", 20)}<span>Save to My looks</span></button>
+        </div>`;
+    }
+    const img = s.type === "community" && s.item.image ? `<img src="${esc(s.item.image)}" alt="" decoding="async">` : "";
+    const swap = Boolean(r.sheet.querySelector("dialog[open]"));
+    r.sheet.hidden = false;
+    r.sheet.innerHTML = `<dialog class="ll-dlg${swap ? " is-swap" : ""}" data-act="sheet-bg" aria-label="${esc(title)}"><div class="ll-sheet">
+      <div class="ll-sheet-head"><div><h3>${esc(title)}</h3><span class="ll-tile-sub">${esc(sub)}</span></div><button type="button" class="ll-sheet-x" data-act="sheet-close" aria-label="Close">${icon("close", 20)}</button></div>
+      <div class="ll-tile-art" style="--ta:${esc(bg)}">${img}</div>
+      ${body}</div></dialog>`;
+    const dlg = r.sheet.querySelector("dialog");
+    dlg.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      this._closeSheet();
+    });
+    dlg.showModal();
+    const input = r.sheet.querySelector("[data-r='sheetName']");
+    (input || r.sheet.querySelector(".ll-act.primary") || r.sheet.querySelector(".ll-btn.primary") || r.sheet.querySelector(".ll-sheet-x"))?.focus();
+    if (input) input.select();
+    r.sheet.querySelector("[data-r='sheetName']")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        r.sheet.querySelector("[data-act='look-rename-do'], [data-act='comm-save'][data-play='1']")?.click();
+      }
+    });
+  }
+
+  _toast(msg, action) {
+    const r = this._r;
+    window.clearTimeout(this._ui.toastTimer);
+    r.toast.innerHTML = `<div class="ll-toast" role="status"><span>${esc(msg)}</span>${action ? `<button type="button" data-act="${action.act}">${esc(action.label)}</button>` : ""}</div>`;
+    this._ui.toastTimer = window.setTimeout(() => {
+      r.toast.innerHTML = "";
+    }, 4200);
+  }
+
+  // ----- explore commands -----
+
+  _selectScene(name) {
+    const st = this._st("scene");
+    if (!st) return;
+    this._setOpt("scene", name, st);
+    this._call("select", "select_option", { entity_id: this._map.scene, option: name });
+    this._store.recent = [name, ...this._store.recent.filter((n) => n !== name)].slice(0, 8);
+    this._saveStore();
+    this._update();
+  }
+
+  _playLook(kind, name) {
+    const role = kind === "diy" ? "diy" : "looks";
+    const st = this._st(role);
+    if (!st) return;
+    this._setOpt(`look:${kind}`, name, st);
+    this._call("select", "select_option", { entity_id: this._map[role], option: name });
+    this._update();
+  }
+
+  async _lookCommand(service, data, done) {
+    const ok = await this._call("librevee", service, { entity_id: this._map.primary, ...data });
+    if (ok === false) return false;
+    if (done) this._toast(done);
+    this._ui.sig = "";
+    this._update();
+    return true;
+  }
+
+  async _communitySave(play) {
+    const s = this._ui.sheet;
+    if (!s || s.type !== "community") return;
+    const name = (this._r.sheet.querySelector("[data-r='sheetName']")?.value || s.item.title || "").trim().slice(0, 40);
+    if (!name) return;
+    try {
+      await this._hass.callWS({ type: "librevee/community/save", entity_id: this._map.primary, id: s.item.id, name, play });
+    } catch (err) {
+      this.dispatchEvent(new CustomEvent("hass-notification", { detail: { message: `Could not save that effect: ${err?.message || err}` }, bubbles: true, composed: true }));
+      return;
+    }
+    this._closeSheet();
+    this._toast(play ? `Saved “${name}” and playing it` : `Saved “${name}” to My looks`, { act: "go-looks", label: "View" });
+    this._ui.sig = "";
+    this._update();
+  }
+
+  _editLook(kind, name) {
+    this._playLook(kind, name);
+    this._editing = { kind, name };
+    this._ui.name = "";
+    this._sel = new Set();
+    this._closeSheet();
+    this._selectTab("studio");
+    this._update();
+  }
+
+  _selectTab(key) {
+    this._tab = key;
+    this._paintTabs();
+    if (this._v) {
+      if (key === "studio") this._updateStudio(this._v);
+      else if (key === "scenes") this._updateExplore(this._v, false);
+      this._paintChips(this._v);
+    }
+  }
+
+  _clearEffect(kind) {
+    const role = kind === "scene" ? "scene" : kind === "diy" ? "diy" : "looks";
+    const st = this._st(role);
+    if (!st) return;
+    const none = (st.attributes?.options || []).find(isNoneOption) || "None";
+    this._setOpt(kind === "scene" ? "scene" : `look:${kind}`, none, st);
+    this._call("select", "select_option", { entity_id: this._map[role], option: none });
+    this._update();
+  }
+
+  _onClick(e) {
+    const t = e.target.closest("[data-act]");
+    if (!t || !this._v) return;
+    const act = t.dataset.act;
+    const sheet = this._ui.sheet;
+    switch (act) {
+      case "surprise":
+        this._surprise();
+        break;
+      case "ask":
+        this._ask();
+        break;
+      case "photo":
+        this._r.photo.click();
+        break;
+      case "idea-theme":
+        this._pickTheme(t.dataset.theme);
+        break;
+      case "again":
+        this._draft?.again?.();
+        break;
+      case "draft-undo": {
+        const prev = this._draft?.prev;
+        this._draft = null;
+        this._r.draft.dataset.sig = "reset";
+        if (prev) this._applyDraft(prev);
+        else this._update();
+        break;
+      }
+      case "draft-save":
+        this._saveLook(false);
+        break;
+      case "theme":
+        this._ui.theme = t.dataset.theme;
+        this._ui.limit = SCENE_CHUNK;
+        this._ui.q = "";
+        this._r.q.value = "";
+        this._updateExplore(this._v, true);
+        this._r.grid.scrollIntoView?.({ block: "nearest", behavior: this._reduced ? "auto" : "smooth" });
+        break;
+      case "theme-back":
+        this._ui.theme = "";
+        this._ui.limit = SCENE_CHUNK;
+        this._updateExplore(this._v, true);
+        break;
+      case "theme-make":
+        this._makeForTheme(THEMES.find((x) => x.id === this._ui.theme), true);
+        break;
+      case "theme-pal": {
+        const th = THEMES.find((x) => x.id === this._ui.theme);
+        const i = Number(t.dataset.i);
+        if (th) this._makeDraft("palette", async () => this._themeDraft(th, i), { go: true });
+        break;
+      }
+      case "power":
+        this._power();
+        break;
+      case "tab":
+        this._selectTab(t.dataset.tab);
+        break;
+      case "zone": {
+        const key = t.dataset.zone;
+        const fromArt = Boolean(t.closest(".ll-art"));
+        if (this._tab === "studio" && fromArt) {
+          this._layer = key;
+        } else {
+          this._zone = !fromArt && this._zone === key ? "all" : key;
+          if (fromArt) this._selectTab(this._tab === "studio" ? "studio" : "light");
+        }
+        this._update();
+        break;
+      }
+      case "zone-all":
+        this._zone = "all";
+        this._update();
+        break;
+      case "zone-toggle":
+        this._toggleZone(t.dataset.zone);
+        break;
+      case "layer":
+        this._layer = t.dataset.layer;
+        this._update();
+        break;
+      case "seg": {
+        const i = Number(t.dataset.i);
+        if (this._model === "h60b0") this._layer = "side";
+        if (this._tab === "studio") this._toggleSeg(i);
+        else {
+          this._sel = new Set([i]);
+          this._selectTab("studio");
+          this._update();
+        }
+        break;
+      }
+      case "cell":
+        this._toggleSeg(Number(t.dataset.i));
+        break;
+      case "selq":
+        this._quickSelect(t.dataset.q);
+        break;
+      case "grad":
+        this._applyGradient(t.dataset.name);
+        break;
+      case "idea":
+        this._applyIdea(Number(t.dataset.i));
+        break;
+      case "grad-mode":
+        this._ui.grad = t.dataset.mode;
+        this._update();
+        break;
+      case "reverse":
+      case "shift":
+        this._rearrange(act);
+        break;
+      case "src":
+        if (this._ui.src !== t.dataset.src) {
+          this._ui.src = t.dataset.src;
+          this._ui.theme = "";
+          this._ui.chip = this._ui.src === "community" ? "popular" : "all";
+          this._ui.limit = SCENE_CHUNK;
+          this._ui.q = "";
+          this._r.q.value = "";
+          if (this._ui.src === "community") this._community.status = "idle";
+          this._updateExplore(this._v, true);
+        }
+        break;
+      case "chip":
+        this._ui.chip = t.dataset.chip;
+        this._ui.limit = SCENE_CHUNK;
+        this._updateExplore(this._v, true);
+        break;
+      case "csort":
+        this._community.sort = t.dataset.sort;
+        this._fetchCommunity(false);
+        break;
+      case "comm-retry":
+        this._fetchCommunity(false);
+        break;
+      case "comm-more":
+        this._community.page += 1;
+        this._fetchCommunity(true);
+        break;
+      case "qclear":
+        this._ui.q = "";
+        this._r.q.value = "";
+        this._ui.limit = SCENE_CHUNK;
+        if (this._ui.src === "community") this._fetchCommunity(false);
+        else this._updateExplore(this._v, true);
+        this._r.q.focus();
+        break;
+      case "more":
+        this._ui.limit += SCENE_CHUNK;
+        this._updateExplore(this._v, true);
+        break;
+      case "tile": {
+        const src = t.dataset.src;
+        if (src === "govee") this._selectScene(t.dataset.name);
+        else if (src === "looks") this._playLook(t.dataset.kind, t.dataset.name);
+        else {
+          const item = this._community.items.find((x) => String(x.id) === t.dataset.id);
+          if (item) this._openSheet({ type: "community", item });
+        }
+        break;
+      }
+      case "fav": {
+        const name = t.dataset.name;
+        const has = this._store.fav.includes(name);
+        this._store.fav = has ? this._store.fav.filter((n) => n !== name) : [...this._store.fav, name];
+        this._saveStore();
+        this._updateExplore(this._v, true);
+        break;
+      }
+      case "look-open":
+        this._openSheet({ type: "look", kind: t.dataset.kind, name: t.dataset.name, mode: "menu" });
+        break;
+      case "look-play":
+        this._playLook(sheet.kind, sheet.name);
+        this._closeSheet();
+        break;
+      case "look-edit":
+        this._editLook(sheet.kind, sheet.name);
+        break;
+      case "look-replace":
+        this._closeSheet();
+        this._lookCommand("save_look", { name: sheet.name, kind: "snapshot", from_current: true }, `Replaced “${sheet.name}” with the current look`);
+        break;
+      case "look-rename":
+        sheet.mode = "rename";
+        this._renderSheet();
+        break;
+      case "look-delete":
+        sheet.mode = "confirm";
+        this._renderSheet();
+        break;
+      case "sheet-back":
+        sheet.mode = "menu";
+        this._renderSheet();
+        break;
+      case "look-rename-do": {
+        const next = (this._r.sheet.querySelector("[data-r='sheetName']")?.value || "").trim();
+        if (!next || next === sheet.name || isNoneOption(next) || next.length > 40) {
+          if (next === sheet.name) this._closeSheet();
+          break;
+        }
+        const { kind, name } = sheet;
+        this._closeSheet();
+        this._lookCommand("rename_look", { name, new_name: next, kind: kind === "diy" ? "diy" : "snapshot" }, `Renamed to “${next}”`);
+        if (this._editing && this._editing.name === name) this._editing.name = next;
+        break;
+      }
+      case "look-delete-do": {
+        const { kind, name } = sheet;
+        this._closeSheet();
+        if (this._editing && this._editing.name === name) this._editing = null;
+        this._lookCommand("delete_look", { name, kind: kind === "diy" ? "diy" : "snapshot" }, `Deleted “${name}”`);
+        break;
+      }
+      case "comm-save":
+        this._communitySave(t.dataset.play === "1");
+        break;
+      case "sheet-close":
+        this._closeSheet();
+        break;
+      case "sheet-bg":
+        if (e.target === t) this._closeSheet();
+        break;
+      case "go-studio":
+        this._selectTab("studio");
+        break;
+      case "go-looks":
+        this._ui.src = "looks";
+        this._ui.chip = "all";
+        this._selectTab("scenes");
+        this._updateExplore(this._v, true);
+        break;
+      case "stop-edit":
+        this._editing = null;
+        this._update();
+        break;
+      case "save-look":
+        this._saveLook(false);
+        break;
+      case "save-changes":
+        this._saveLook(true);
+        break;
+      case "clear-effect":
+        this._clearEffect(t.dataset.kind);
+        break;
+      case "refresh":
+        if (this._map.refresh) {
+          this._call("button", "press", { entity_id: this._map.refresh });
+          this._ui.refreshUntil = Date.now() + 6000;
+          this._updateExplore(this._v, true);
+          window.setTimeout(() => this._updateExplore(this._v, true), 6100);
+        }
+        break;
+      case "music-toggle": {
+        const sw = this._st("musicSwitch");
+        const next = !(this._getOpt("music", sw) ?? sw?.state === "on");
+        this._setOpt("music", next, sw);
+        this._call("switch", next ? "turn_on" : "turn_off", { entity_id: this._map.musicSwitch });
+        this._musicSig = "";
+        this._updateMusic(this._v);
+        break;
+      }
+      case "music-mode":
+        this._call("select", "select_option", { entity_id: this._map.musicMode, option: t.dataset.name });
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// ---------- visual editor ----------
+
+class LibreveeLightCardEditor extends HTMLElement {
+  constructor() {
+    super();
+    this._config = {};
+    this._hass = null;
+    this._built = false;
+    this._optSig = "";
+  }
+
+  setConfig(config) {
+    this._config = { ...(config || {}) };
+    this._sync();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._sync();
+  }
+
+  _emit(next) {
+    this._config = next;
+    this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: next }, bubbles: true, composed: true }));
+  }
+
+  _build() {
+    if (this._built) return;
+    this._built = true;
+    const input =
+      "box-sizing:border-box;width:100%;min-height:44px;padding:8px 10px;border-radius:8px;border:1px solid var(--divider-color,rgba(148,163,184,0.3));background:var(--card-background-color,transparent);color:var(--primary-text-color);font:inherit;font-size:14px;";
+    const field = (label, body, help) => `
+      <label style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
+        <span style="font-weight:500;">${label}</span>${body}
+        ${help ? `<span style="font-size:12px;line-height:1.4;color:var(--secondary-text-color);">${help}</span>` : ""}
+      </label>`;
+    this.innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;padding:8px 0;">
+      ${field("Lamp (its light entity)", `<select data-k="entity" style="${input}"></select>`, "Zones, scenes, looks and music are found from the same device.")}
+      ${field("Name (optional)", `<input data-k="name" type="text" placeholder="Taken from the lamp" style="${input}">`)}
+      ${field(
+        "Lamp model",
+        `<select data-k="model" style="${input}">
+          <option value="auto">Detect automatically</option>
+          <option value="h6072">H6072 Lyra (light bar)</option>
+          <option value="h60b0">H60B0 Uplighter (ripple, side ring, bottom)</option>
+        </select>`
+      )}
+      ${field(
+        "Segment 1 is at the",
+        `<select data-k="segment_order" style="${input}">
+          <option value="top">Top of the light bar</option>
+          <option value="bottom">Bottom of the light bar</option>
+        </select>`,
+        "Only used for the Lyra. Change it if the picture's segments are upside down."
+      )}
+      ${field(
+        "Opens on",
+        `<select data-k="tab" style="${input}">
+          <option value="light">Light</option>
+          <option value="scenes">Explore</option>
+          <option value="studio">Studio</option>
+          <option value="music">Music</option>
+        </select>`
+      )}
+    </div>`;
+    this.addEventListener("change", (e) => {
+      const el = e.target.closest("[data-k]");
+      if (!el) return;
+      const next = { ...this._config };
+      const k = el.dataset.k;
+      const val = el.value.trim();
+      if (val === "" || (k === "model" && val === "auto") || (k === "segment_order" && val === "top") || (k === "tab" && val === "light")) delete next[k];
+      else next[k] = val;
+      if (!next.type) next.type = `custom:${CARD_TAG}`;
+      this._emit(next);
+    });
+  }
+
+  _sync() {
+    this._build();
+    const states = this._hass?.states || {};
+    const lights = Object.keys(states)
+      .filter((e) => e.startsWith("light."))
+      .sort((a, b) => {
+        const la = states[`select.${objectId(a)}_scene`] ? 0 : 1;
+        const lb = states[`select.${objectId(b)}_scene`] ? 0 : 1;
+        return la - lb || a.localeCompare(b);
+      });
+    const sig = lights.join(",") + "|" + (this._config.entity || "");
+    const sel = this.querySelector('[data-k="entity"]');
+    if (sig !== this._optSig) {
+      this._optSig = sig;
+      const items = lights.includes(this._config.entity) || !this._config.entity ? lights : [this._config.entity, ...lights];
+      sel.innerHTML =
+        `<option value="">Pick the first lamp found</option>` +
+        items
+          .map((e) => {
+            const lamp = states[`select.${objectId(e)}_scene`] ? "" : " (not a Librevee lamp)";
+            return `<option value="${esc(e)}">${esc(states[e]?.attributes?.friendly_name || e)}${lamp}</option>`;
+          })
+          .join("");
+    }
+    const set = (k, v) => {
+      const el = this.querySelector(`[data-k="${k}"]`);
+      if (el && el !== this.ownerDocument.activeElement && el.value !== v) el.value = v;
+    };
+    set("entity", this._config.entity || "");
+    set("name", this._config.name || "");
+    set("model", this._config.model || "auto");
+    set("segment_order", this._config.segment_order || "top");
+    set("tab", this._config.tab || "light");
+  }
+}
+
+if (!customElements.get(CARD_TAG)) customElements.define(CARD_TAG, LibreveeLightCard);
+if (!customElements.get(`${CARD_TAG}-editor`)) customElements.define(`${CARD_TAG}-editor`, LibreveeLightCardEditor);
+
+window.customCards = window.customCards || [];
+if (!window.customCards.some((c) => c.type === CARD_TAG)) {
+  window.customCards.push({
+    type: CARD_TAG,
+    name: "Librevee Light Card",
+    preview: true,
+    description: "Local control of Govee floor lamps (H6072 Lyra, H60B0 Uplighter): zones, segments, scenes, looks and music",
+    documentationURL: "https://github.com/nphil/librevee",
+  });
+}
+
+console.info(
+  `%c LIBREVEE-LIGHT-CARD %c v${CARD_VERSION} `,
+  "color:#fff;background:#5b5bd6;font-weight:700;padding:2px 6px;border-radius:4px 0 0 4px;",
+  "color:#f8fafc;background:#192434;font-weight:600;padding:2px 6px;border-radius:0 4px 4px 0;"
+);
