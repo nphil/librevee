@@ -1,9 +1,11 @@
-"""Librevee ESPHome external component for the Govee H6072 "Lyra" floor lamp's Wi-Fi module.
+"""Librevee ESPHome external component for the Govee H6072 "Lyra" floor lamp and the H60B0 uplighter.
 
-Runs on the RTL8720CF (LibreTiny) and talks to the lamp controller over the UART frame
-documented in docs/devices/h6072-wifi.md. Stage 1 (default) listens and answers only what the
-stock firmware answers. Stage 2 (`lan_api: true`) adds the Govee LAN UDP API so the Librevee
-Home Assistant integration works against this firmware unchanged.
+Runs on the lamp's Wi-Fi chip (RTL8720CF / RTL8720CM, LibreTiny) and talks to the lamp controller
+over the UART frame documented in docs/devices/h6072-wifi.md and h60b0-wifi.md. Stage 1 (default)
+listens and answers only what the stock firmware answers. Stage 2 (`lan_api: true`) adds the Govee
+LAN UDP API so the Librevee Home Assistant integration works against this firmware unchanged.
+`model: h60b0` adds the uplighter's zones and, with `probe_patched_controller`, the patched
+controller's direct frames and microphone level (docs/devices/custom-controller-firmware.md).
 """
 
 from __future__ import annotations
@@ -13,12 +15,14 @@ import re
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import socket, time as time_, uart
+from esphome import automation
+import esphome.final_validate as fv
 from esphome.const import CONF_ID, CONF_PORT, CONF_TIME_ID
 from esphome.core import TimePeriod
 
 CODEOWNERS = ["@nphil"]
 DEPENDENCIES = ["uart", "network"]
-AUTO_LOAD = ["socket", "sha256", "binary_sensor", "text_sensor", "button"]
+AUTO_LOAD = ["socket", "sha256", "binary_sensor", "text_sensor", "button", "sensor", "switch"]
 MULTI_CONF = False
 
 CONF_LIBREVEE_LAMP_ID = "librevee_lamp_id"
@@ -26,9 +30,19 @@ CONF_BOOT_HANDSHAKE = "boot_handshake"
 CONF_ANSWER_REQUESTS = "answer_requests"
 CONF_LINK_TIMEOUT = "link_timeout"
 CONF_STATE_POLL_INTERVAL = "state_poll_interval"
-CONF_EXPECTED_SKU = "expected_sku"
+CONF_MODEL = "model"
 CONF_WIFI_VERSION_HARD = "wifi_version_hard"
 CONF_WIFI_VERSION_SOFT = "wifi_version_soft"
+CONF_PROBE_PATCHED_CONTROLLER = "probe_patched_controller"
+CONF_RAZER_DIRECT = "razer_direct"
+CONF_STREAM_LEASE = "stream_lease"
+CONF_RING = "ring"
+CONF_RIPPLE_A = "ripple_a"
+CONF_RIPPLE_B = "ripple_b"
+CONF_WARM = "warm"
+CONF_COLD = "cold"
+
+MODELS = ("h6072", "h60b0")
 CONF_LOG_PAYLOADS = "log_payloads"
 CONF_LAN_API = "lan_api"
 CONF_RAZER_IDLE_TIMEOUT = "razer_idle_timeout"
@@ -38,6 +52,9 @@ CONF_TOKEN = "token"
 
 librevee_lamp_ns = cg.esphome_ns.namespace("librevee_lamp")
 LibreveeLamp = librevee_lamp_ns.class_("LibreveeLamp", cg.Component, uart.UARTDevice)
+StreamAction = librevee_lamp_ns.class_("StreamAction", automation.Action, cg.Parented.template(LibreveeLamp))
+StreamStopAction = librevee_lamp_ns.class_("StreamStopAction", automation.Action, cg.Parented.template(LibreveeLamp))
+
 
 def _match(pattern: str, msg: str):
     compiled = re.compile(pattern)
@@ -84,6 +101,8 @@ def _consume_sockets(config):
 
 
 def _check_options(config):
+    if config[CONF_PROBE_PATCHED_CONTROLLER] and config[CONF_MODEL] != "h60b0":
+        raise cv.Invalid(f"{CONF_PROBE_PATCHED_CONTROLLER} is only for model h60b0 (the patched controller is the uplighter's)")
     if config[CONF_LAN_API] and not config[CONF_BOOT_HANDSHAKE]:
         raise cv.Invalid(
             f"{CONF_LAN_API} needs {CONF_BOOT_HANDSHAKE}: the controller identity and state "
@@ -110,12 +129,24 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_STATE_POLL_INTERVAL, default="0s"): cv.All(
                 cv.positive_time_period_milliseconds, _poll_interval
             ),
-            cv.Optional(CONF_EXPECTED_SKU, default="H6072"): _match(
-                r"[A-Za-z0-9]{1,8}", "1 to 8 letters or digits"
-            ),
-            # What the controller and LAN scans are told about this Wi-Fi software.
-            cv.Optional(CONF_WIFI_VERSION_HARD, default="1.02.00"): _VERSION,
+            # Which lamp this board sits in: sets the white range, razer colour limit, boot order and
+            # zones. The controller must report the matching SKU before any write is accepted.
+            cv.Optional(CONF_MODEL, default="h6072"): cv.one_of(*MODELS, lower=True),
+            # What the controller and LAN scans are told about this Wi-Fi software. The hardware
+            # version defaults to the lamp's own (1.02.00 H6072, 1.04.01 H60B0).
+            cv.Optional(CONF_WIFI_VERSION_HARD): _VERSION,
             cv.Optional(CONF_WIFI_VERSION_SOFT, default="9.00.01"): _VERSION,
+            # H60B0 only. Send E3 at link-up; E-commands (direct frames, microphone) are used only
+            # if the controller answers as a patched one. Off: nothing in the E range is ever sent.
+            cv.Optional(CONF_PROBE_PATCHED_CONTROLLER, default=False): cv.boolean,
+            # On a patched controller, LAN razer packets drive the ring through direct frames.
+            cv.Optional(CONF_RAZER_DIRECT, default=True): cv.boolean,
+            # Lease carried by each direct frame; the lamp returns to its own effect after this long
+            # without a new frame. The controller caps it at 1 s.
+            cv.Optional(CONF_STREAM_LEASE, default="300ms"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=TimePeriod(milliseconds=50), max=TimePeriod(milliseconds=1000)),
+            ),
             # Private: logs up to 48 payload bytes of every frame at INFO. For bench captures only.
             cv.Optional(CONF_LOG_PAYLOADS, default=False): cv.boolean,
             # Stage 2. Off by default.
@@ -154,11 +185,16 @@ async def to_code(config):
     cg.add(var.set_answer_requests(config[CONF_ANSWER_REQUESTS]))
     cg.add(var.set_link_timeout_ms(config[CONF_LINK_TIMEOUT]))
     cg.add(var.set_state_poll_ms(config[CONF_STATE_POLL_INTERVAL]))
-    cg.add(var.set_expected_sku(config[CONF_EXPECTED_SKU]))
-    cg.add(var.set_wifi_versions(config[CONF_WIFI_VERSION_HARD], config[CONF_WIFI_VERSION_SOFT]))
+    cg.add(var.set_profile(cg.RawExpression(f'esphome::librevee_lamp::core::profile_by_name("{config[CONF_MODEL]}")')))
+    if CONF_WIFI_VERSION_HARD in config:
+        cg.add(var.set_wifi_hard(config[CONF_WIFI_VERSION_HARD]))
+    cg.add(var.set_wifi_soft(config[CONF_WIFI_VERSION_SOFT]))
     cg.add(var.set_log_payloads(config[CONF_LOG_PAYLOADS]))
     cg.add(var.set_lan_api(config[CONF_LAN_API]))
     cg.add(var.set_razer_lease_ms(config[CONF_RAZER_IDLE_TIMEOUT]))
+    cg.add(var.set_probe_patched_controller(config[CONF_PROBE_PATCHED_CONTROLLER]))
+    cg.add(var.set_razer_direct(config[CONF_RAZER_DIRECT]))
+    cg.add(var.set_stream_lease_ms(config[CONF_STREAM_LEASE]))
 
     if CONF_TIME_ID in config:
         clock = await cg.get_variable(config[CONF_TIME_ID])
@@ -167,3 +203,56 @@ async def to_code(config):
     if CONF_FLASH_BACKUP in config:
         fb = config[CONF_FLASH_BACKUP]
         cg.add(var.set_flash_backup(fb[CONF_TOKEN], fb[CONF_PORT], fb[CONF_WINDOW]))
+
+
+STREAM_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(LibreveeLamp),
+        # 24 bytes: ring pixel 1..8 as R, G, B. A list, or a lambda returning std::vector<int32_t>
+        # (an API action variable of type `int[]` fits as it is).
+        cv.Required(CONF_RING): cv.templatable(cv.All(cv.ensure_list(cv.uint8_t), cv.Length(min=24, max=24))),
+        cv.Optional(CONF_RIPPLE_A, default=0): cv.templatable(cv.uint8_t),
+        cv.Optional(CONF_RIPPLE_B, default=0): cv.templatable(cv.uint8_t),
+        cv.Optional(CONF_WARM, default=0): cv.templatable(cv.uint8_t),
+        cv.Optional(CONF_COLD, default=0): cv.templatable(cv.uint8_t),
+    }
+)
+
+
+@automation.register_action("librevee_lamp.stream", StreamAction, STREAM_SCHEMA, synchronous=True)
+async def stream_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    ring = config[CONF_RING]
+    if cg.is_template(ring):
+        ring = await cg.templatable(ring, args, cg.std_vector.template(cg.int32))
+    else:
+        ring = cg.RawExpression("std::vector<int32_t>{" + ", ".join(str(v) for v in ring) + "}")
+    cg.add(var.set_ring(ring))
+    for key in (CONF_RIPPLE_A, CONF_RIPPLE_B, CONF_WARM, CONF_COLD):
+        cg.add(getattr(var, f"set_{key}")(await cg.templatable(config[key], args, cg.int32)))
+    return var
+
+
+@automation.register_action(
+    "librevee_lamp.stream_stop",
+    StreamStopAction,
+    cv.Schema({cv.GenerateID(): cv.use_id(LibreveeLamp)}),
+    synchronous=True,
+)
+async def stream_stop_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+def require_options(config, *, zones: tuple[str, ...] = (), patched: tuple[str, ...] = ()):
+    """Final-validate helper for the platforms: zone entities need `model: h60b0`, microphone
+    entities need `probe_patched_controller: true` (nothing else can ever produce their data)."""
+    lamp = fv.full_config.get().get("librevee_lamp") or {}
+    for key in zones:
+        if key in config and lamp.get(CONF_MODEL) != "h60b0":
+            raise cv.Invalid(f"{key} needs librevee_lamp model: h60b0")
+    for key in patched:
+        if key in config and not lamp.get(CONF_PROBE_PATCHED_CONTROLLER):
+            raise cv.Invalid(f"{key} needs librevee_lamp probe_patched_controller: true")

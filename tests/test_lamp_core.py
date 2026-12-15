@@ -1,4 +1,4 @@
-"""Host tests for the portable core of the H6072 firmware (components/librevee_lamp/lamp_core.h).
+"""Host tests for the portable core of the lamp firmware (components/librevee_lamp/lamp_core.h), H6072 and H60B0.
 
 The same header the lamp firmware compiles is built for the host and driven with frames the
 Python integration really produces, so the UART framing and the LAN translation cannot drift
@@ -201,3 +201,253 @@ def test_lan_rejects_malformed_documents(core) -> None:
         assert core("lan", text) == ["reject MALFORMED"], text
     # Unknown extra keys are ignored.
     assert core("lan", '{"msg":{"cmd":"turn","data":{"value":1,"extra":{"a":[1,2]}}}}') == ["frame 86 01"]
+
+
+# ---------------------------------------------------------------------------------------------
+# H60B0 profile and the patched-controller E-commands
+# ---------------------------------------------------------------------------------------------
+
+PATCHED_E3 = "020207E803"  # protocol 2, patch 2, capabilities 7 (stream, microphone, effect gate), lease cap 1000 ms
+
+
+def razer_b0(colors: list[tuple[int, int, int]], gradient: int = 0) -> bytes:
+    return razer_packet(0xB0, bytes([gradient, len(colors)]) + b"".join(bytes(c) for c in colors))
+
+
+def razer_packet(op: int, data: bytes) -> bytes:
+    body = b"\xBB" + len(data).to_bytes(2, "big") + bytes([op]) + data
+    x = 0
+    for b in body:
+        x ^= b
+    return body + bytes([x])
+
+
+def razer_message(packet: bytes) -> dict:
+    return lan.message("razer", {"pt": base64.b64encode(packet).decode()})
+
+
+def script(core, model: str, *lines: str) -> list[str]:
+    return core("script", "\n".join(lines) + "\n", model)
+
+
+def test_h60b0_profile_limits(core) -> None:
+    def write(msg, model):
+        return core("lan", json.dumps(msg), model)
+
+    # White range: 2000-9000 K on the H6072, 2700-6500 K on the H60B0.
+    assert write(lan.msg_color((0, 0, 0), 2700), "h60b0") == ["frame 88 0000000A8C"]
+    assert write(lan.msg_color((0, 0, 0), 6500), "h60b0") == ["frame 88 0000001964"]
+    assert write(lan.msg_color((0, 0, 0), 2000), "h60b0") == [f"reject {REJECT_COLOR}"]
+    assert write(lan.msg_color((0, 0, 0), 9000), "h60b0") == [f"reject {REJECT_COLOR}"]
+    assert write(lan.msg_color((0, 0, 0), 2000), "h6072") == ["frame 88 00000007D0"]
+    assert write(lan.msg_color((0, 0, 0), 9000), "h6072") == ["frame 88 0000002328"]
+
+    # Razer colour points: at most 9 on the H60B0, 16 on the H6072.
+    nine = [(i, i, i) for i in range(9)]
+    sixteen = [(i, i, i) for i in range(16)]
+    assert write(razer_message(razer_b0(nine)), "h60b0") == ["frame 30 " + razer_b0(nine).hex().upper()]
+    assert write(razer_message(razer_b0(nine + [(1, 1, 1)])), "h60b0") == [f"reject {REJECT_RAZER}"]
+    assert write(razer_message(razer_b0(sixteen)), "h6072") == ["frame 30 " + razer_b0(sixteen).hex().upper()]
+    assert write(razer_message(razer_b0(sixteen + [(1, 1, 1)])), "h6072") == [f"reject {REJECT_RAZER}"]
+
+
+def test_razer_packets_are_checked_per_operation(core) -> None:
+    def write(packet: bytes):
+        return core("lan", json.dumps(razer_message(packet)), "h60b0")
+
+    assert write(razer_b0([(1, 2, 3)], gradient=1))[0].startswith("frame 30")
+    assert write(razer_b0([(1, 2, 3)], gradient=2)) == [f"reject {REJECT_RAZER}"]  # gradient flag is 0 or 1
+    assert write(razer_packet(0xB0, bytes([0, 0]))) == [f"reject {REJECT_RAZER}"]  # no colour point
+    assert write(razer_packet(0xB0, bytes([0, 2, 1, 2, 3]))) == [f"reject {REJECT_RAZER}"]  # count > data
+    assert write(razer_packet(0xB0, bytes([0, 1, 1, 2, 3, 9]))) == [f"reject {REJECT_RAZER}"]  # data > count
+    assert write(razer_packet(0xB1, b"\x01"))[0].startswith("frame 30")
+    assert write(razer_packet(0xB1, b"\x02")) == [f"reject {REJECT_RAZER}"]
+    assert write(razer_packet(0xB1, b"")) == [f"reject {REJECT_RAZER}"]
+    assert write(razer_packet(0xB3, b"\x00"))[0].startswith("frame 30")
+    assert write(razer_packet(0xB3, b"\x01")) == [f"reject {REJECT_RAZER}"]
+
+
+def zone_report(master: bool, ripple: bool, side: bool, bottom: bool, tail_first: bool = False) -> str:
+    header = bytes([13, 1, 1, 80, 0, 1, 0, 2, 255, 10, 20, 0x0B, 0xB8])
+    flags = (master << 7) | (ripple << 6) | (side << 5) | (bottom << 4)
+    zones = frames.xor_frame(bytes([0xAA, 0x42, flags, 0x0A, 0x8C, 50, 0x0F, 0xA0, 70]))
+    other = frames.xor_frame(bytes([0xAA, 0x01, 1, 2, 3]))
+    return (header + (zones + other if tail_first else other + zones)).hex()
+
+
+def test_h60b0_zone_report_decoding(core) -> None:
+    assert core("zones", zone_report(True, True, False, True)) == ["zones 1 1 0 1 2700 50 4000 70"]
+    assert core("zones", zone_report(True, False, True, False, tail_first=True)) == ["zones 1 0 1 0 2700 50 4000 70"]
+    # No AA 42 record, a record with a bad XOR, or a header longer than the payload: no zone data.
+    header = bytes([13, 1, 1, 80, 0, 1, 0, 2, 255, 10, 20, 0x0B, 0xB8])
+    assert core("zones", header.hex()) == ["none"]
+    bad = bytearray(bytes.fromhex(zone_report(True, True, True, False)))
+    bad[-1] ^= 1
+    assert core("zones", bad.hex()) == ["none"]
+    assert core("zones", bytes([40]).hex() + zone_report(True, True, True, False)[2:]) == ["none"]
+
+
+def test_zone_rule_matches_the_integration(core) -> None:
+    from custom_components.librevee.models import ZONE_IDS, ZONE_ON_TURNS_OFF, ZONES
+
+    names = list(ZONES)  # ripple, side, bottom
+    assert names == ["ripple", "side", "bottom"]
+    for start in range(8):
+        lit = {name: bool(start >> i & 1) for i, name in enumerate(names)}
+        if all(lit.values()):
+            continue  # the lamp never reports all three
+        for name in names:
+            for on in (True, False):
+                expect = dict(lit)
+                expect[name] = on
+                if on and all(expect.values()):
+                    expect[ZONE_ON_TURNS_OFF[name]] = False
+                rsb = "".join("1" if lit[n] else "0" for n in names)
+                got = core("zonerule", "", rsb, str(ZONE_IDS[name]), "1" if on else "0")[0]
+                assert got == "".join("1" if expect[n] else "0" for n in names), (rsb, name, on)
+
+    for name in names:
+        for on in (True, False):
+            assert core("zoneframe", "", str(ZONE_IDS[name]), "1" if on else "0") == [frames.zone_power(ZONE_IDS[name], on).hex().upper()]
+    assert core("zoneframe", "", "4", "1") == ["invalid"]
+    assert core("zoneframe", "", "0", "1") == ["invalid"]
+
+
+def handshake(core, model: str, identity_at: int, state_at: int, end: int) -> list[tuple[int, str]]:
+    rows = [line.split() for line in core("handshake", "", model, str(identity_at), str(state_at), str(end))]
+    return [(int(t), action) for t, action in rows]
+
+
+def test_boot_order_per_profile(core) -> None:
+    # Lyra: versions at 1 s, identity from 2 s every 2 s, state only once the identity is known.
+    silent = handshake(core, "h6072", -1, -1, 9000)
+    assert silent[:3] == [(1000, "VERSIONS"), (2000, "IDENTITY"), (4000, "IDENTITY")]
+    assert {a for _, a in silent} == {"VERSIONS", "IDENTITY"}
+    answered = handshake(core, "h6072", 1500, -1, 4000)
+    assert answered[:2] == [(1000, "VERSIONS"), (1500, "STATE")]
+    assert all(a in ("VERSIONS", "STATE") for _, a in answered)
+
+    # Uplighter: versions at 1 s, state from 2 s, one B3 query after the first state request,
+    # identity from 3 s. The first request does not wait for the identity.
+    uplighter = handshake(core, "h60b0", -1, -1, 5000)
+    assert uplighter[:4] == [(1000, "VERSIONS"), (2000, "STATE"), (2010, "STATE_QUERY"), (3000, "STATE")]
+    assert sum(a == "STATE_QUERY" for _, a in handshake(core, "h60b0", -1, -1, 70000)) == 1
+    assert (3010, "IDENTITY") in uplighter
+    # Once both are answered the lamp is left alone.
+    quiet = handshake(core, "h60b0", 100, 300, 70000)
+    assert quiet == [(1000, "VERSIONS")]
+
+
+def test_e3_gates_every_e_command(core) -> None:
+    frame = "10" * 24 + "01020304"
+    # Nothing is probed until the link-up edge restarts the gate; a stock controller never answers.
+    out = script(core, "h60b0", "t 0", "probe", "frame " + frame, "micwant 1", "micpoll", "poll")
+    assert out == ["probe none", "submit NOT_PATCHED", "e2 none", "e0 none"]
+
+    out = script(core, "h60b0", "restart", "t 0", "probe", "t 1000", "probe", "t 3000", "probe", "t 4999", "probe", "state")
+    assert out == ["probe due", "probe due", "probe due", "probe none", "state probing"]
+    out = script(
+        core, "h60b0", "restart", "t 0", "probe", "t 1000", "probe", "t 3000", "probe", "t 5000", "probe", "state",
+        "frame " + frame, "poll", "micwant 1", "micpoll", "t 9000", "probe",
+    )
+    assert out == [
+        "probe due", "probe due", "probe due", "probe none", "state stock",
+        "submit NOT_PATCHED", "e0 none", "e2 none", "probe none",
+    ]
+
+    # Replies that do not prove a patched controller are refused: protocol 1, lease 0, wrong length,
+    # and one that was never asked for.
+    for reply in ("010201E803", "020200 0000".replace(" ", ""), "0202", "02020700", "0202 07E8 03 00".replace(" ", "")):
+        out = script(core, "h60b0", "restart", "t 0", "probe", "e3 " + reply, "state", "frame " + frame, "poll")
+        assert out == ["probe due", "e3 refused", "state probing", "submit NOT_PATCHED", "e0 none"], reply
+    assert script(core, "h60b0", "e3 " + PATCHED_E3, "state") == ["e3 refused", "state unknown"]
+
+    # A reset (link lost, identity conflict) forgets the answer and everything it enabled.
+    out = script(
+        core, "h60b0", "restart", "probe", "e3 " + PATCHED_E3, "frame " + frame, "reset", "frame " + frame, "state"
+    )
+    assert out == ["probe due", "e3 accepted", "submit ACCEPTED", "submit NOT_PATCHED", "state unknown"]
+
+
+def test_stream_frames_pacing_lease_and_stop(core) -> None:
+    frame = "10" * 24 + "01020304"
+    up = ["restart", "probe", "e3 " + PATCHED_E3, "t 1000"]
+
+    # Payload: seq u16 LE, lease u16 LE (300 ms), ring 24 bytes, ripple A/B, warm, cold.
+    out = script(core, "h60b0", *up, "frame " + frame, "poll")
+    assert out[-1] == "e0 0000" + "2C01" + "10" * 24 + "01020304"
+
+    # Max 50 frames/s: nothing inside 20 ms, the latest frame wins, the sequence counts frames sent.
+    newer = "20" * 24 + "05060708"
+    out = script(
+        core, "h60b0", *up, "frame " + frame, "poll", "t 1010", "frame " + newer, "poll", "t 1020", "poll", "poll"
+    )
+    first = "e0 0000" + "2C01" + "10" * 24 + "01020304"
+    second = "e0 0100" + "2C01" + "20" * 24 + "05060708"
+    assert out[2:] == ["submit ACCEPTED", first, "submit ACCEPTED", "e0 none", second, "e0 none"]
+
+    # A stream that stops leaves exactly one lease-0 frame so the lamp returns to its own effect.
+    out = script(core, "h60b0", *up, "frame " + frame, "poll", "t 1100", "stop", "poll", "t 1200", "poll", "poll")
+    assert out[2:] == ["submit ACCEPTED", first, "e0 0100" + "0000" + "00" * 28, "e0 none", "e0 none"]
+    # No frame at all was sent after a stop with nothing streamed.
+    assert script(core, "h60b0", *up, "stop", "poll")[2:] == ["e0 none"]
+
+    # The lamp being off or not yet read (not ready) refuses frames; the planner holds nothing.
+    out = script(core, "h60b0", *up, "ready 0", "frame " + frame, "poll")
+    assert out[2:] == ["submit NOT_READY", "e0 none"]
+
+    # A short lease from the config, never above the controller's cap (1000 ms in the E3 reply).
+    out = script(core, "h60b0", *up, "lease 50", "frame " + frame, "poll")
+    assert out[-1].startswith("e0 00003200")
+    out = script(core, "h60b0", *up, "lease 5000", "frame " + frame, "poll")
+    assert out[-1].startswith("e0 0000E803")
+
+
+def test_razer_packets_become_ring_frames(core) -> None:
+    def ring(packet: bytes, model: str = "h60b0") -> str:
+        out = script(core, model, "restart", "probe", "e3 " + PATCHED_E3, "razer " + packet.hex())
+        return out[-2].removeprefix("ring ") if out[-1].startswith("submit") else out[-1]
+
+    colors = [(10 * i + 1, 10 * i + 2, 10 * i + 3) for i in range(9)]
+    eight = "".join(f"{r:02X}{g:02X}{b:02X}" for r, g, b in colors[:8])
+    assert ring(razer_b0(colors[:8])) == eight
+    assert ring(razer_b0(colors)) == eight  # a 9th point has no pixel
+    # Fewer points are stepped, or blended with the gradient flag; ripple and white stay off.
+    assert ring(razer_b0(colors[:2])) == "".join(f"{r:02X}{g:02X}{b:02X}" for r, g, b in [colors[0]] * 4 + [colors[1]] * 4)
+    assert ring(razer_b0([(1, 2, 3)])) == "010203" * 8
+    blended = ring(razer_b0(colors[:2], gradient=1))
+    assert blended.startswith("010203") and blended.endswith("0B0C0D") and len(blended) == 48
+    assert blended != ring(razer_b0(colors[:2]))
+    # Exit and the other operations do not make ring frames.
+    assert ring(razer_packet(0xB1, b"\x00")) == "razer invalid"
+    assert ring(razer_b0(colors + colors)) == "razer invalid"
+    # A controller that never answered E3 still refuses the converted frame.
+    out = script(core, "h60b0", "razer " + razer_b0(colors[:8]).hex())
+    assert out[-1] == "submit NOT_PATCHED"
+
+
+def test_microphone_is_gated_and_switch_driven(core) -> None:
+    up = ["restart", "probe", "e3 " + PATCHED_E3]
+    # Nothing is asked until the switch wants it; then E2 {1}, retried every 2 s until answered.
+    assert script(core, "h60b0", *up, "t 100", "micpoll") == ["probe due", "e3 accepted", "e2 none"]
+    out = script(core, "h60b0", *up, "micwant 1", "t 100", "micpoll", "t 600", "micpoll", "t 2200", "micpoll")
+    assert out[2:] == ["e2 01", "e2 none", "e2 01"]
+    # Reports are taken only from a patched controller while the switch wants them; level, beat and
+    # peak parse, a beat above 1 or a short report is refused.
+    out = script(core, "h60b0", *up, "micwant 1", "micpoll", "e1 0A0105", "e2 0105", "e1 FF0000", "e1 0A0205", "e1 0A01")
+    assert out[2:] == ["e2 01", "e1 10 1 5", "e2 reply accepted confirmed 1", "e1 255 0 0", "e1 refused", "e1 refused"]
+    assert script(core, "h60b0", *up, "e1 0A0105")[-1] == "e1 refused"  # nobody asked for reports
+    # The switch off again: stop asking and drop reports.
+    out = script(core, "h60b0", *up, "micwant 1", "micpoll", "e2 0105", "micwant 0", "micpoll", "e2 0005", "e1 0A0105")
+    assert out[-1] == "e1 refused"
+    # A stock controller: no E2 ever, no E1 ever.
+    out = script(
+        core, "h60b0", "restart", "t 0", "probe", "t 1000", "probe", "t 3000", "probe", "t 5000", "probe", "state",
+        "micwant 1", "micpoll", "e1 0A0105", "e2 0105",
+    )
+    assert out[3:] == ["probe none", "state stock", "e2 none", "e1 refused", "e2 reply refused confirmed 0"]
+    # Gives up after five unanswered tries rather than asking forever.
+    asks = ["t %d\nmicpoll" % (t * 2100) for t in range(1, 12)]
+    out = script(core, "h60b0", *up, "micwant 1", *"\n".join(asks).split("\n"))
+    assert out[2:].count("e2 01") == 5
+    assert script(core, "h60b0", *up, "micwant 1", "t 100000", "gaveup")[-1].startswith("gaveup")

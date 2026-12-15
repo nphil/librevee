@@ -1,11 +1,11 @@
 # ESPHome on the lamp Wi-Fi module
 
-**Keep both lamps stock until a spare has passed the gates below.** The H6072 firmware is built and packaged but not installed anywhere: see [H6072 build](#h6072-build). The H60B0 has a built stage-0 image and a planned wireless route through its own Matter update support, also not installed: see [H60B0 Matter OTA route](#h60b0-matter-ota-route). A lamp has two computers. Replace only the Realtek network module; leave the light controller in charge of LEDs, motor, physical controls, Bluetooth, saved settings and effect playback. This is not a replacement for every stock service. If vendor cloud, an existing Matter pairing or a Realtek Bluetooth gateway must keep working, do not migrate.
+**Keep both lamps stock until a spare has passed the gates below.** The H6072 firmware is built and packaged but not installed anywhere: see [H6072 build](#h6072-build). The H60B0 has a built image (own profile, zones, optional patched-controller support: see [H60B0 build](#h60b0-build)) and a planned wireless route through its own Matter update support, also not installed: see [H60B0 Matter OTA route](#h60b0-matter-ota-route). A lamp has two computers. Replace only the Realtek network module; leave the light controller in charge of LEDs, motor, physical controls, Bluetooth, saved settings and effect playback. This is not a replacement for every stock service. If vendor cloud, an existing Matter pairing or a Realtek Bluetooth gateway must keep working, do not migrate.
 
 | Board | Evidence | Decision |
 |---|---|---|
 | [H6072 Lyra, RTL8720CF](h6072-wifi.md) | Stock 2.06.02 is 770,500 bytes, 147,004 below the updater ceiling. Same chip and image family as [H7131](../esphome.md); normal version check uses HTTP. No Lyra controller image. | First candidate for a **recoverable spare**. Neither the physical map, controller startup nor boot of a custom image has been verified. |
-| [H60B0 Uplighter, RTL8720CM](h60b0-wifi.md) | Stock 1.06.24 is 1,543,940 bytes, 356,604 below its own updater ceiling. The [controller image](h60b0-light-controller.md) explains the handoff. Normal Realtek update check uses HTTPS, but the stock Matter update client takes any image served to it over Matter. | A stage-0 ESPHome image is built (578,692 bytes). The stock Matter updater would write it to the other slot with no vendor, product or version check on the lamp (observed in code, not run). Boot of it, the real partition table and fallback are unverified. See [H60B0 Matter OTA route](#h60b0-matter-ota-route). |
+| [H60B0 Uplighter, RTL8720CM](h60b0-wifi.md) | Stock 1.06.24 is 1,543,940 bytes. The [controller image](h60b0-light-controller.md) explains the handoff. The stock Matter update client is a candidate delivery path, not a demonstrated installer. | [H60B0 build](#h60b0-build): 596,612 bytes. No proof of acceptance, boot, partition layout or fallback. See [current blockers](../HANDOFF.md#firmware-evidence-and-stop-conditions). |
 
 Stock application sizes do not measure room to extend ESPHome. The new application replaces, rather than appends to, one slot. The [updater evidence](../protocol.md#what-the-two-stock-updaters-actually-check) and [Android evidence](../protocol.md#android-side-of-pairing-and-updates) distinguish a version offer, file validation, slot selection and controller update. None substitutes for the other three.
 
@@ -174,11 +174,11 @@ Not covered: the lamp's own MQTT update path is not used and would need the clou
 | File | Purpose |
 |---|---|
 | [`esphome/librevee-h6072.yaml`](../../esphome/librevee-h6072.yaml) | Copy-paste ESPHome config like the heater's. `!secret` placeholders only: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `h6072_backup_token` (16–64 characters of `A-Za-z0-9_-`). Board `generic-rtl8720cf-2mb-896k`, UART0 on PA14 TX / PA13 RX at 115200 8N1, `wifi: power_save_mode: none`, encrypted API and OTA, `logger: baud_rate: 0`, web server off. |
-| `components/librevee_lamp/lamp_core.h` | Portable core, no ESPHome dependency: frame codec and parser, `C0`/`C1`/`C2`/`C3`/`CF` decoders, base64, the strict LAN JSON reader, LAN-to-controller translation. Host-tested. |
+| `components/librevee_lamp/lamp_core.h` | Portable core, no ESPHome dependency: frame codec and parser, `C0`/`C1`/`C2`/`C3`/`CF` decoders, base64, the strict LAN JSON reader, LAN-to-controller translation, the per-lamp profiles (H6072, H60B0), the zone decoder and rule, boot-order planner, and the patched-controller `E`-command gate, stream planner and microphone control. Host-tested. |
 | `components/librevee_lamp/librevee_lamp.{h,cpp}` | ESPHome adapter: UART link, boot handshake, replies, LAN sockets, diagnostics. |
 | `components/librevee_lamp/flash_backup.{h,cpp}` | Read-only flash backup over HTTP. |
-| `components/librevee_lamp/{__init__,binary_sensor,text_sensor,button}.py` | YAML schema and entities. |
-| `tests/test_lamp_core.py`, `tests/firmware/sim_lamp_core.cpp` | Builds `lamp_core.h` for the host and checks framing, resynchronisation, decoders and every LAN write against frames `custom_components/librevee/frames.py` and `lan.py` really produce. |
+| `components/librevee_lamp/{__init__,binary_sensor,text_sensor,button,switch,sensor}.py` | YAML schema and entities (`model: h6072` or `h60b0` picks the profile). |
+| `tests/test_lamp_core.py`, `tests/firmware/sim_lamp_core.cpp` | Builds `lamp_core.h` for the host and checks framing, resynchronisation, decoders, every LAN write against frames `custom_components/librevee/frames.py` and `lan.py` really produce, and for the H60B0: profile limits, zone report and rule, both boot orders, the `E3` gate and the `E0`/`E1`/`E2` rules. |
 
 **Inferred, not observed on this lamp:** the `ota1`/`ota2` addresses (copied from the heater's map), UART0 on PA14/PA13 (taken from the stock firmware's code, wiring not checked), and that the controller tolerates the replacement Wi-Fi software string (`wifi_version_soft`, default `9.00.01`).
 
@@ -202,7 +202,7 @@ For a local component checkout, replace the `external_components` block with `ty
 
 | | Bytes | vs slot `0x0E0000` (917,504) |
 |---|---|---|
-| ESPHome H6072 image, packaged (`--serial 20700`) | **578,692** (`0x08D484`) | 338,812 free; all sub-image hashes, `ota_signature` and trailing sum32 OK |
+| ESPHome H6072 image, packaged (`--serial 20700`) | **579,524** | 337,980 free; all sub-image hashes, `ota_signature` and trailing sum32 OK |
 | Stock 2.06.02 image, for comparison | 770,500 | 147,004 free |
 
 Static RAM 13,417 of 262,144 bytes. `firmware/*.bin` is git-ignored. The packaged serial (`20700`) is above the stock `20602`; later ESPHome builds carry a LibreTiny timestamp serial that is far larger, so an update never needs repackaging.
@@ -277,6 +277,65 @@ The repackaged file was checked offline (770,500 bytes, all hashes OK, serial 99
 - Multicast join and scan reply timing on the RTL8720CF driver; whether `power_save_mode: none` is honoured.
 - Whether the `device` string produced from `C0` equals the stock scan's.
 
+## H60B0 build
+
+**Built and packaged. Not installed on any lamp, nothing sent to one.** The same `librevee_lamp` component as the H6072 build, with `model: h60b0` (a profile in `lamp_core.h`) and [`esphome/librevee-h60b0.yaml`](../../esphome/librevee-h60b0.yaml). Everything below is host-tested against the Librevee integration's own frames; the protocol facts come from [h60b0-wifi.md](h60b0-wifi.md) and [custom-controller-firmware.md](custom-controller-firmware.md) §11 and §15, not from the running lamp.
+
+### What the profile changes
+
+| | H6072 | H60B0 |
+|---|---|---|
+| White range (LAN `colorwc`) | 2000–9000 K | 2700–6500 K |
+| Razer colour points (`B0`) | up to 16 | up to 9 |
+| Boot order | `A8` at 1 s, `81` from 2 s, `82` once identity is known | `A8` at 1 s, `82` from 2 s (1 s ×3, 10 s, 60 s), one `B3` query after the first `82`, `81` from 3 s (1 s ×8, then 30 s). The first state read does not wait for the identity. |
+| Wi-Fi hardware version told to the controller | `1.02.00` | `1.04.01` (`wifi_version_hard`, else the profile's; soft is `9.00.01`) |
+| Service config (`CF`) | versions 1–3 | versions 1–5 (4–9 bytes); the v4/v5 sub-contract and indexed flags are refused and counted as ignored |
+| Zones | none | ripple, side, bottom |
+
+`razer` data is checked per operation before it is forwarded: `B0` = `[gradient 0/1, count 1..max, RGB × count]` with the length matching; `B1` = one byte 0 or 1; `B3` = one byte 0. The controller's own SKU must be `H60B0` before any write is accepted (identity conflict resets everything below).
+
+### Zones
+
+`C1` carries the zone report in its tail (`AA 42` record, XOR-checked: master, ripple, side, bottom bits, ripple Kelvin and speed, bottom Kelvin and brightness). Three switches (`Ripple`, `Side Light`, `Bottom Light`) follow that report and send `33 30 zone on` through `83`. The lamp lights at most two of the three: the component applies the same rule as the Librevee integration (`ZONE_ON_TURNS_OFF`: turning ripple or side on with the other two lit drops bottom, bottom drops ripple), uses it only to predict the answer, asks the lamp for fresh state 300 ms after a zone write, and counts a prediction that the lamp contradicted (`zone mismatch` in `Controller Link Stats`). The lamp's report always wins.
+
+### LAN API (`lan_api: true`, default off)
+
+Same stage 2 as the [H6072](#what-stage-2-does-lan_api-true-default-off), with the H60B0 limits above, scan reply for SKU `H60B0` and `ptReal` forwarded as in the integration (the zone frames above go through it). Off in the shipped yaml until the boot and answers have been checked on the lamp.
+
+### Patched controller (`probe_patched_controller: true`)
+
+For the patched controller of [custom-controller-firmware.md](custom-controller-firmware.md) (§11 command table, §15 patch 2). The rule is: **a controller that has not answered `E3` with protocol 2 or newer is never sent anything in the `E0`–`E7` range.**
+
+- At every controller link-up the component sends one empty `E3` (at 0 s, again at 1 s and 3 s); the gate then reads *probing*, becomes *patched* on a valid reply (5 bytes `proto, patch id, caps, max lease`, protocol ≥ 2, lease ≠ 0; the patched controller sends `02 02 07 E8 03`), or *stock* after 5 s without one. A late valid reply still upgrades it. A reply nobody asked for, protocol 1, or a wrong length is refused. Link loss or an identity conflict resets the gate and drops everything below. `Controller Patch` shows the state.
+- **Direct frames (`E0`)**, needs caps bit 0: payload `seq u16, lease u16, ring 8×RGB, ripple_a, ripple_b, warm, cold` (32 bytes, pairs clamped to a sum of 255). Two ways in, both through one planner that sends at most one frame per 20 ms (50 fps), keeps only the newest, and gives each frame a lease of `stream_lease` (300 ms, never above the controller's cap): the API action `lamp_stream` (YAML `librevee_lamp.stream`: `ring` 24 values, `ripple_a`, `ripple_b`, `warm`, `cold`), and, with `razer_direct: true`, LAN `razer` packets (up to 8 colour points go to the ring pixels, a 9th is ignored, fewer are stepped or blended when the gradient flag is set; ripple and white stay 0). Stopping (`lamp_stream_stop`, a razer exit packet, the lamp reported off, link loss, shutdown) sends one lease-0 frame so the lamp returns to its own effect. Frames are refused while the lamp is off or before identity and state are known.
+- **Microphone (`E2`/`E1`)**, needs caps bit 1: only the `Microphone` switch asks for it (`E2 01`, repeated every 2 s up to 5 times until the controller answers `flags, max reports/s`; the switch falls back to off if it gives up or the controller is stock). Reports (`level, beat, peak`) feed `Microphone Level`, `Microphone Peak` and `Microphone Beat`, and are dropped unless the switch wants them. The controller only reports while the stock music analysis runs (a music scene); the scale is raw and uncalibrated.
+- `probe_patched_controller: false` (default for the component) sends nothing from the `E` range, ever.
+
+### Entities and actions
+
+As the [H6072 build](#what-stage-1-does-default) plus: switches `Ripple`, `Side Light`, `Bottom Light`, `Microphone`; sensors `Microphone Level`, `Microphone Peak`; binary sensor `Microphone Beat`; text sensor `Controller Patch`; native API actions `lamp_stream` and `lamp_stream_stop`. Zone switches need `model: h60b0`, microphone entities need `probe_patched_controller: true` (the config check says so otherwise). Everything is optional in the yaml; `model` and `wifi_version_hard` replace the old `expected_sku`.
+
+### Build, size and packaging
+
+```bash
+# secrets.yaml: wifi_ssid, wifi_password, api_encryption_key, h60b0_backup_token; local component checkout
+esphome compile esphome/librevee-h60b0.yaml
+python3 tools/prepare_esphome_ota.py .esphome/build/librevee-h60b0/.pioenvs/librevee-h60b0/image_firmware_is.0x00C000.bin \
+  --out firmware/librevee-h60b0-esphome.ota.bin --serial 20700 --min-serial 10624 --slot-size 0x1AC000
+```
+
+| 2026-12-15 build (ESPHome 2026.11.3, LibreTiny 1.14.0) | Bytes | Room |
+|---|---|---|
+| H60B0 image, packaged | **596,612** | slot `0x1AC000` (1,753,088): 1,156,476 free; Govee OTA check ready, hashes OK |
+| H6072 image, packaged (same component) | 579,524 | slot `0x0E0000`: 337,980 free |
+
+### Open questions (need the lamp)
+
+- Real controller reaction to the Uplighter boot order and the answers (versions `1.04.01`/`9.00.01`, the `B3` reply, whether `C1` is pushed after local changes).
+- Which colour each ripple channel makes, how razer colours should map to ripple and bottom, and `E0` with the lamp off or before the first state (frames are refused then).
+- Controller reboot without link loss (the gate keeps its answer until the link drops); whether a stock 1.00.15 controller ignores `E3`; the real scale of the `E1` level.
+- Multicast join and scan timing on the RTL8720CM, UART pins, flash map: as for the [Matter OTA route](#open-questions-need-the-lamp-2).
+
 ## H60B0 Matter OTA route
 
 **Offline feasibility study, not an installation procedure.** No commissioning, update offer or install was performed for this study. The stock Matter client is a possible delivery mechanism only. The [installation gates](#installation-gates-and-rollback) are unmet; consent to investigate, pair or read identification is not approval to update, and approval cannot substitute for recovery evidence.
@@ -292,17 +351,17 @@ The repackaged file was checked offline (770,500 bytes, all hashes OK, serial 99
 
 | Item | State |
 |---|---|
-| [`esphome/librevee-h60b0.yaml`](../../esphome/librevee-h60b0.yaml) | **Built** with ESPHome 2026.11.3 and LibreTiny 1.14.0 (compile checked with a local `librevee_lamp` checkout). Board `generic-rtl8720cm-4mb-1712k`, UART0 on PA14/PA13 at 115200. Image 578,692 bytes (slot `0x1AC000`), RAM 5.1 % (13,417 bytes). Secrets: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `h60b0_backup_token` (16–64 characters of `A-Za-z0-9_-`). |
-| Stage 0 behaviour | Listens to the controller UART and decodes frames; **sends nothing and answers nothing** (`boot_handshake`, `answer_requests`, `lan_api` all off). The component's boot order and replies are written for the Lyra (H6072); the Uplighter's own order (82/B3 then 81, frequent time requests, 2700–6500 K) is documented in [h60b0-wifi.md](h60b0-wifi.md) but **not implemented**, so this build has no H60B0 LAN API and no light control. It joins Wi-Fi, offers the ESPHome API/OTA, and the read-only [flash backup helper](#flash-backup-helper) for the whole 4 MB chip. |
+| [`esphome/librevee-h60b0.yaml`](../../esphome/librevee-h60b0.yaml) | **Built** with ESPHome 2026.11.3 and LibreTiny 1.14.0 (compile checked with a local `librevee_lamp` checkout). Board `generic-rtl8720cm-4mb-1712k`, UART0 on PA14/PA13 at 115200. Image 596,612 bytes (slot `0x1AC000`). Secrets: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `h60b0_backup_token` (16–64 characters of `A-Za-z0-9_-`). |
+| Behaviour of the yaml | The [H60B0 build](#h60b0-build) profile: the Uplighter's own boot order and answers, zones, the E3 probe for a patched controller; the Govee LAN API is off (`lan_api: false`). For a passive first boot that only listens, set `boot_handshake: false`, `answer_requests: false` and `probe_patched_controller: false` (then nothing is sent to the controller). It joins Wi-Fi, offers the ESPHome API/OTA, and the read-only [flash backup helper](#flash-backup-helper) for the whole 4 MB chip. |
 | Flash map in the yaml | **Inferred, not read from the lamp.** `ota1 0x00C000+0x1AC000`, `ota2 0x1DC000+0x1AC000` (equal slots from the Govee updater's window, declared at the smaller of the updater ceiling `0x1D0000` and the Matter abort length `0x1AC000`). `kvs 0x3FB000+0x4000` and `tail 0x3FF000+0x1000`: LibreTiny's default for this board (`0x3F8000+0x8000`) would overwrite the per-unit Matter factory data (attestation certificate and keys, unrecoverable), so preferences go to a gap in every address the stock image uses. The gap is **not proven free**, and ESPHome formats it on first boot. |
-| Packaged image | `firmware/librevee-h60b0-esphome.ota.bin` (git-ignored): serial 20700, above stock 10624, hashes and sum32 checked, 578,692 bytes. |
+| Packaged image | `firmware/librevee-h60b0-esphome.ota.bin` (git-ignored): serial 20700, above stock 10624, hashes and sum32 checked, 596,612 bytes (see [H60B0 build](#h60b0-build)). The placeholder Matter wrapper next to it wraps an earlier, smaller build: re-wrap before using it. |
 | Rollback image | `firmware/H60B0_stock_for_esphome_ota.bin` (git-ignored): the stock image repackaged with serial 1000000000, 1,543,940 bytes, all hashes OK. Untested. |
 | Matter wrapper | **Placeholder only:** `firmware/librevee-h60b0-esphome.PLACEHOLDER-vid1387-pidFFF1.matter.ota.bin` proves the wrapping command works. Its product ID is invented. **Never serve it**; rebuild with the node's real VID and PID. |
 
 ### Rebuild and package
 
 ```bash
-# build (stage 0; secrets.yaml needs the four keys above)
+# build (secrets.yaml needs the four keys above)
 esphome compile esphome/librevee-h60b0.yaml
 B=.esphome/build/librevee-h60b0/.pioenvs/librevee-h60b0
 python3 tools/prepare_esphome_ota.py $B/image_firmware_is.0x00C000.bin \
@@ -357,7 +416,7 @@ Use only if the Matter server will not serve the image. **Inferred from the conn
 ### Rollback
 
 - **ESPHome runs and joins Wi-Fi (preferred path):** after step 8 has confirmed the real `ota1`/`ota2`, upload `firmware/H60B0_stock_for_esphome_ota.bin` with ESPHome (`esphome upload esphome/librevee-h60b0.yaml --device <ip> --file firmware/H60B0_stock_for_esphome_ota.bin`). Its serial (1000000000) is far above any LibreTiny build's timestamp-like serial (61,626,365 at build time). It restores the stock *application* only; the preferences range stays formatted, and the Matter fabric and Govee provisioning stored in untouched regions should still be there (inferred, untested). To go back to ESPHome afterwards, repackage with a serial above 1000000000.
-- **Stage 0 does not boot or cannot join Wi-Fi:** the stock image is still in the other slot until something overwrites it, but the Realtek reference bootloader does **not** revert by itself (inferred for this lamp, observed in the SDK bootloader): a failed hash check hangs, and an image that passes but never joins Wi-Fi is selected again on every boot. Wait, power-cycle a few times (ESPHome safe mode only helps if the application starts), try the fallback hotspot. There is no other wireless way back. Recovery then needs the wired route (opening the lamp), which Nitin has ruled out for now.
+- **The first image does not boot or cannot join Wi-Fi:** the stock image is still in the other slot until something overwrites it, but the Realtek reference bootloader does **not** revert by itself (inferred for this lamp, observed in the SDK bootloader): a failed hash check hangs, and an image that passes but never joins Wi-Fi is selected again on every boot. Wait, power-cycle a few times (ESPHome safe mode only helps if the application starts), try the fallback hotspot. There is no other wireless way back. Recovery then needs the wired route (opening the lamp), which Nitin has ruled out for now.
 - **Controller:** the light controller is a separate chip with its own updater and is not touched by any step here.
 
 ### Risks
@@ -365,7 +424,7 @@ Use only if the Matter server will not serve the image. **Inferred from the conn
 - Unknown partition table, boot-slot rule and fallback; the inferred slot addresses in the yaml are used by ESPHome's own OTA.
 - The preferences range `0x3FB000–0x3FEFFF` is formatted on first boot and is not proven unused (a Bluetooth key store or other SDK data may live there).
 - Replacing the image removes Matter, Govee cloud and the Realtek Bluetooth gateway on this lamp.
-- Whether the controller tolerates a Wi-Fi module that never answers (stage 0) is untested; lighting should keep working on its own, per the design above.
+- Whether the controller tolerates a Wi-Fi module that never answers (the passive settings above) is untested; lighting should keep working on its own, per the design above.
 - Rollback through ESPHome OTA is untested.
 - The Matter factory data at `0x3F8000` and the GID copies are not touched by design; nothing here was validated against a real flash read.
 
@@ -374,4 +433,4 @@ Use only if the Matter server will not serve the image. **Inferred from the conn
 - Real VID, PID, SoftwareVersion; whether the Govee app can open a sharing window on this model.
 - Real partition table, active slot and boot fallback; contents of `0x3FB000–0x3FEFFF`.
 - Whether the lamp's update client accepts the image over BDX as analysed, and how long the lamp waits before it reboots.
-- Whether the controller keeps working with a silent Wi-Fi module; the Uplighter profile for the component.
+- Whether the controller keeps working with the Uplighter boot order and answers of the [H60B0 build](#h60b0-build) (unverified on the lamp), and with a silent Wi-Fi module.

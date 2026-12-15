@@ -2,9 +2,10 @@ substitutions:
   name: librevee-h60b0
   friendly_name: "Uplighter"
 
-# STAGE 0 build for the Govee H60B0 Uplighter (RTL8720CM Wi-Fi module): it listens and takes a
-# flash backup, nothing else. It is meant to be delivered through the stock firmware's own Matter
-# OTA slot. Read docs/devices/esphome-lamps.md ("H60B0 Matter OTA route") before using it:
+# Build for the Govee H60B0 Uplighter (RTL8720CM Wi-Fi module). It carries the lamp's own boot
+# order, zones, Kelvin range and answers, an optional Govee LAN API, and support for the patched
+# controller. It is meant to be delivered through the stock firmware's own Matter OTA slot. Read
+# docs/devices/esphome-lamps.md ("H60B0 build" and "H60B0 Matter OTA route") before using it:
 # the flash map below is INFERRED, not read from the lamp.
 
 esphome:
@@ -56,6 +57,27 @@ logger:
 api:
   encryption:
     key: !secret api_encryption_key
+  # Direct frames to a patched controller, for effects that run in Home Assistant. A frame needs
+  # the Uplighter on and the controller to have answered E3; otherwise it is refused (and logged).
+  # At most 50 frames a second are sent; the lamp returns to its own effect 300 ms after the last.
+  actions:
+    - action: lamp_stream
+      variables:
+        ring: int[]  # 24 values: ring pixel 1..8 as R, G, B
+        ripple_a: int
+        ripple_b: int
+        warm: int
+        cold: int
+      then:
+        - librevee_lamp.stream:
+            ring: !lambda 'return ring;'
+            ripple_a: !lambda 'return ripple_a;'
+            ripple_b: !lambda 'return ripple_b;'
+            warm: !lambda 'return warm;'
+            cold: !lambda 'return cold;'
+    - action: lamp_stream_stop
+      then:
+        - librevee_lamp.stream_stop:
 
 ota:
   - platform: esphome
@@ -95,17 +117,24 @@ librevee_lamp:
   id: lamp_hub
   uart_id: controller_uart
   time_id: ha_time
-  expected_sku: H60B0
-  # Stage 0 sends nothing and answers nothing: the component's boot order and replies follow the
-  # Lyra (H6072) controller. The Uplighter's own order (82/B3 then 81, frequent time requests) is
-  # documented but not implemented in the component yet, and the Uplighter's Kelvin range
-  # (2700-6500) differs from the LAN API's. Frames from the controller are still decoded and
-  # counted. Switch these on only after the Uplighter profile exists and has been tested.
-  boot_handshake: false
-  answer_requests: false
+  model: h60b0
+  # The Uplighter's own boot order (versions, state, B3 query, identity), its answers to the
+  # controller's requests, and its zone and Kelvin rules.
+  boot_handshake: true
+  answer_requests: true
   log_payloads: false
   state_poll_interval: 0s
+  # Stage 2: the Govee LAN API (UDP 4001/4002) so the Librevee integration works as with the
+  # stock firmware. Off until the stage 1 behaviour has been checked on the lamp.
   lan_api: false
+  # Patched controller (docs/devices/custom-controller-firmware.md): send E3 once when the
+  # controller link comes up. Only a controller that answers protocol 2 or newer ever gets direct
+  # frames (E0) or the microphone request (E2). A stock controller is sent the E3 and nothing else
+  # from the E range; set false to send nothing at all.
+  probe_patched_controller: true
+  # With a patched controller, LAN razer packets drive the ring through direct frames.
+  razer_direct: true
+  stream_lease: 300ms
   # First-boot flash backup (the whole 4 MB chip, read-only). Press "Start flash backup" in
   # Home Assistant, then download twice and compare:
   #   curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
@@ -119,6 +148,34 @@ binary_sensor:
     librevee_lamp_id: lamp_hub
     controller_link_ok:
       name: "Controller Link OK"
+    # Beat flag of the patched controller's microphone (only while the Microphone switch is on).
+    microphone_beat:
+      name: "Microphone Beat"
+
+sensor:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    # Raw controller units 0-255, reported by the controller while the Microphone switch is on
+    # and a music scene is running.
+    microphone_level:
+      name: "Microphone Level"
+    microphone_peak:
+      name: "Microphone Peak"
+
+switch:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    # Zones as the lamp reports them. The lamp lights at most two of the three; switching one on
+    # can switch another off, and the switches follow the lamp's report.
+    zone_ripple:
+      name: "Ripple"
+    zone_side:
+      name: "Side Light"
+    zone_bottom:
+      name: "Bottom Light"
+    # Asks a patched controller for microphone reports. Does nothing on a stock controller.
+    microphone:
+      name: "Microphone"
 
 text_sensor:
   - platform: librevee_lamp
@@ -134,6 +191,9 @@ text_sensor:
       name: "Controller Link Stats"
     flash_backup_status:
       name: "Flash Backup Status"
+    # not probed / probing / stock controller / patched controller (protocol, capabilities, lease cap)
+    controller_patch:
+      name: "Controller Patch"
 
 button:
   - platform: librevee_lamp
