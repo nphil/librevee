@@ -31,7 +31,7 @@ Each item was sent from Home Assistant's side and confirmed by eye at the lamp; 
 | What | Result |
 | --- | --- |
 | Built-in scene, H6072 ("Sunrise") | Plays. One `ptReal` message of 9 frames: `a3 00 01 <parts> 02` + the catalogue's `scenceParam` in 17-byte parts (index `00`, `01`…, last `ff`), then `33 05 04 <code lo> <code hi>`. |
-| Built-in scene, H60B0 ("Aurora") | Plays with the same recipe (5 frames). |
+| Built-in scene, H60B0 ("Aurora") | Played with the `02` recipe (5 frames); the integration now sends H60B0 scenes as opcode `5a` (see `effect-format.md` §7). |
 | Saved look, H60B0 ("Isabel’s") | The app's snapshot is 12 plain zone frames (decoded from a Bluetooth capture); replaying them in one `ptReal` message reproduces it. |
 | H6072 segment order | Segment colour `33 05 15 01 RR GG BB 00 00 00 00 00 <mask>`; mask bit 7 (`0x80`) is the top segment, counting down to bit 0. |
 | H60B0 side segments and ripple speed | Decoded from the app's own commands (not yet sent by us): side colour `33 05 2c 02 01 RR GG BB KK KK <mask>` with a one-byte mask, bit 0 = top, clockwise; ripple speed `33 05 2c 01 03 <0-100>`. |

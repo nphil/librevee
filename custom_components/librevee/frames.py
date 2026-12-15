@@ -174,14 +174,98 @@ def music(mode: int, sensitivity: int) -> bytes:
 # --- scenes (stream verified on hardware on both lamps) -------------------------------------
 
 
+CUSTOM_CODE = 0x0192  # label for a stream we built ourselves; the lamp stores it without lookup
+OP_SCENE = 0x02  # H6072 effect block (no zone section)
+OP_SCENE_ZONES = 0x5A  # H60B0 effect block + ripple block (ack `a3 5a 00`)
+
+
+def select_scene(code: int) -> bytes:
+    """Activation frame `33 05 04 <code LE16>`: plays the stream just sent (or a built-in scene)."""
+    return xor_frame(bytes([0x33, 0x05, 0x04, code & 0xFF, (code >> 8) & 0xFF]))
+
+
+def stream_frames(opcode: int, data: bytes) -> list[bytes]:
+    """The `a3` data stream `01 <parts> <opcode> <data>`, cut into 17-byte parts.
+
+    `parts` counts every `a3` frame including the first. Part index: `00` first, `ff` last,
+    the part number in between. The lamp answers `a3 <opcode> 00` when it accepts it.
+    """
+    parts_total = ceil((3 + len(data)) / SCENE_PART_LEN)
+    if not 2 <= parts_total <= 254:
+        raise ValueError(f"stream needs {parts_total} parts, expected 2 to 254")
+    stream = bytes([0x01, parts_total, opcode]) + data
+    frames: list[bytes] = []
+    for i in range(parts_total):
+        chunk = stream[i * SCENE_PART_LEN : (i + 1) * SCENE_PART_LEN].ljust(SCENE_PART_LEN, b"\x00")
+        index = 0x00 if i == 0 else 0xFF if i == parts_total - 1 else i
+        frames.append(xor_frame(bytes([0xA3, index]) + chunk))
+    return frames
+
+
+def native_frames(opcode: int, data: bytes, code: int = CUSTOM_CODE) -> list[bytes]:
+    """Frames that play an effect we built: the stream, then the selector."""
+    return [*stream_frames(opcode, data), select_scene(code)]
+
+
+def repack_h60b0(param: bytes) -> bytes:
+    """Catalogue H60B0 parameter to the `5a` payload.
+
+    Catalogue: `51 | u16 L1 | 0a | effect block | u16 L2 | ripple block` (L1 counts the `0a`).
+    Wire: `u16 len(effect block) | effect block | u16 L2 | ripple block`: drop `51` and `0a`.
+    """
+    if len(param) < 8 or param[0] != 0x51 or param[3] != 0x0A:
+        raise ValueError("not an H60B0 catalogue parameter")
+    l1 = int.from_bytes(param[1:3], "big")
+    l2 = int.from_bytes(param[3 + l1 : 5 + l1], "big")
+    if 5 + l1 + l2 != len(param):
+        raise ValueError("H60B0 scene parameter has an inconsistent length")
+    return (l1 - 1).to_bytes(2, "big") + param[4:]
+
+
+def _stream_data(frames: list[bytes]) -> tuple[int, bytes] | None:
+    """`(opcode, data)` of the `a3` stream in `frames`, else None (a partial stream is None)."""
+    parts = [f for f in frames if f[0] == 0xA3]
+    if not parts or parts[0][1] != 0x00 or parts[0][2] != 0x01 or len(parts) != parts[0][3]:
+        return None
+    stream = b"".join(f[2:19] for f in parts)
+    return stream[2], stream[3:]
+
+
+def upgrade_stream(frames: list[bytes]) -> list[bytes]:
+    """Rewrite an old H60B0 look (opcode 02 + catalogue parameter) as the `5a` upload.
+
+    Looks saved before the lamp was known to want `5a` hold the catalogue parameter streamed
+    as `02`. Anything else comes back unchanged.
+    """
+    stream = _stream_data(frames)
+    if stream is None or stream[0] != OP_SCENE or stream[1][:1] != b"\x51":
+        return frames
+    try:
+        data = repack_h60b0(stream[1][: _catalogue_len(stream[1])])
+    except ValueError:
+        return frames
+    rest = [f for f in frames if f[0] != 0xA3]
+    return [*stream_frames(OP_SCENE_ZONES, data), *rest]
+
+
+def _catalogue_len(data: bytes) -> int:
+    """Length of a `51 …` parameter inside zero-padded stream data."""
+    if len(data) < 5:
+        return len(data)
+    l1 = int.from_bytes(data[1:3], "big")
+    if len(data) < 5 + l1:
+        return len(data)
+    return 5 + l1 + int.from_bytes(data[3 + l1 : 5 + l1], "big")
+
+
 def scene_frames(param_b64: str | None, code: int) -> list[bytes]:
     """Frames that play a catalogue scene: the `a3` data stream, then `33 05 04 <code LE16>`.
 
-    The stream is `01 <parts> 02` followed by the decoded `scenceParam`, cut into 17-byte
-    parts. `parts` counts every `a3` frame including the first. Part index: `00` first, `ff`
-    last, the part number in between. An empty parameter sends only the activation frame.
+    H6072 scenes stream the decoded `scenceParam` as opcode `02`. H60B0 scenes (parameter
+    starting `51`) are re-packed and streamed as opcode `5a` (hardware-verified 2026-12-14).
+    An empty parameter sends only the activation frame.
     """
-    select = xor_frame(bytes([0x33, 0x05, 0x04, code & 0xFF, (code >> 8) & 0xFF]))
+    select = select_scene(code)
     if not param_b64:
         return [select]
     try:
@@ -190,17 +274,9 @@ def scene_frames(param_b64: str | None, code: int) -> list[bytes]:
         raise ValueError("scene parameter is not valid base64") from err
     if not param:
         return [select]
-    parts_total = ceil((3 + len(param)) / SCENE_PART_LEN)
-    if parts_total > 254:
-        raise ValueError(f"scene needs {parts_total} parts, at most 254")
-    data = bytes([0x01, parts_total, 0x02]) + param
-    frames: list[bytes] = []
-    for i in range(parts_total):
-        chunk = data[i * SCENE_PART_LEN : (i + 1) * SCENE_PART_LEN].ljust(SCENE_PART_LEN, b"\x00")
-        index = 0x00 if i == 0 else 0xFF if i == parts_total - 1 else i
-        frames.append(xor_frame(bytes([0xA3, index]) + chunk))
-    frames.append(select)
-    return frames
+    if param[0] == 0x51:
+        return native_frames(OP_SCENE_ZONES, repack_h60b0(param), code)
+    return native_frames(OP_SCENE, param, code)
 
 
 def frames_to_b64(frames: list[bytes]) -> list[str]:

@@ -211,12 +211,9 @@ ack: a3 5a 00 = ok, a3 5a 01 = rejected
 
 The catalogue param has the same pieces in a different frame (`51`, `L1` including `0a`). Repacking = drop `51` and `0a`, write `L1 − 1`. [INFERRED: the app's own repacking was not observed; the firmware layout is exact.] Calibration: the repacked catalogue scene "Aurora" (13837) is `002a 01 28 … 000c 01 0a …` and must look like the app's Aurora.
 
-**Risk for the current integration.** `custom_components/librevee/frames.py::scene_frames` streams opcode `02` + the catalogue param unchanged for every model. That matches the H6072 (hardware-confirmed). For the H60B0 the firmware says otherwise:
+**What the integration does.** `custom_components/librevee/frames.py::scene_frames` streams opcode `02` + the catalogue param for the H6072 (hardware-confirmed) and, for a param that starts with `51` (every H60B0 scene), the repacked `5a` payload (`repack_h60b0`): drop `51` and `0a`, write `L1 − 1`. Saved H60B0 looks that still hold the old `02` upload are rewritten the same way when they are replayed (`frames.upgrade_stream`). A new effect with selector `0x0192` sent as `5a` played exactly as designed on the H60B0 (hardware, 2026-12-14). The integration's own effects (`effects/encoder.py`) use `02` (H6072) and `5a` (H60B0) with that selector.
 
-* The `02` handler reads the first payload byte as the effect count and rejects counts above 10 [FW 0x01016f4c, `count < 0xb`; re-read 0x010180e4/0x010173d8]. The H60B0 catalogue param starts with `0x51` = 81, so the expected ack is `a3 02 01` (rejected).
-* The pending-mode flag is set **before** parsing [FW 0x0102b7d4, mode var `0x20004ea0 = 7`], so the selector that follows still goes through and the lamp then plays **whatever scene buffer it already held**. A rejected stream can therefore look like success, for example when the lamp was already showing that scene.
-
-`docs/devices/README.md` records that "Aurora" and "Carnival" played on the H60B0 with the `02` recipe, confirmed by eye, while the lamp was showing a static look, so it did not merely keep a scene it already held. That conflicts with the firmware reading and is **not resolved**; one explanation is that the selector code alone picks a built-in copy of a catalogue scene. **Decision: use opcode `5a` for every H60B0 upload** (verified with new data); the open question only matters for understanding, not for use. Original note: either the lamp was already on that look, or the firmware reading is incomplete. The test that settles it is the ack: `a3 02 01` means rejected, and a different, non-default scene sent with the same recipe should not change the lamp. **[INFERRED from firmware; the hardware note says the opposite.]**
+Why `02` is the wrong opcode for the H60B0, from firmware: the `02` handler reads the first payload byte as the effect count and rejects counts above 10 [FW 0x01016f4c, `count < 0xb`]; the catalogue param starts with `0x51` = 81, so the expected ack is `a3 02 01`. The pending-mode flag is set before parsing [FW 0x0102b7d4], so the selector still goes through and the lamp plays whatever it already held. `docs/devices/README.md` records that "Aurora" and "Carnival" appeared to play with the `02` recipe; that conflicts with this reading and stays unexplained (one idea: the selector code alone picked a built-in copy of the scene). It no longer matters for use.
 
 ### Selector and custom codes
 `33 05 04 <code>` [FW 0x0102c1cc]:
@@ -227,7 +224,7 @@ The catalogue param has the same pieces in a different frame (`51`, `L1` includi
 
 ## 8. Codec and test effects
 
-The codec is published at `custom_components/librevee/effects/codec.py` (decode/encode, a3 framing and `stream_from_frames`, builders, validators; `decode_*` take `exact=False` for stream padding). `effects/sim.py` draws effects from section 5 for the card (approximate for anything that moves). Private (git-ignored) in `captures/`, not published:
+The codec is published at `custom_components/librevee/effects/codec.py` (decode/encode, a3 framing and `stream_from_frames`, builders, validators; `decode_*` take `exact=False` for stream padding). `effects/sim.py` draws effects from section 5 for the card (approximate for anything that moves). `effects/encoder.py` turns a look plus a motion (`flow`, `breathe`, `twinkle`, `chase`, `step`) into layers: colour motion 3/2 for flow, brightness entries (shape 1, ramp byte from section 5.2) for breathe and twinkle, colour motion 0 for step, a priority-1 window with `f_out` for chase; H60B0 layers carry `00 02 00 01 ff` and are limited to 5 (one ripple entry each). These timings are derived from sections 5.2 to 5.5, not yet measured on a lamp. Private (git-ignored) in `captures/`, not published:
 
 * `captures/effect-codec/`: the original of the codec above. `roundtrip.py` re-encodes every catalogue scene: **143 of 143 byte-exact** (49 H6072, 94 H60B0), and reproduces the captured Snow DIY frames byte for byte.
 * `captures/effect-codec/gen_test_effects.py` → `captures/test-effects.json`: six new effects per lamp as 20-byte frame lists (stream + selector), each with a one-line expected look, plus two H60B0 calibration entries. **Nothing has been sent.**
@@ -237,7 +234,7 @@ Suggested order on hardware: (1) H6072 `solid-red`; (2) H60B0 `calib-aurora-5a` 
 
 ## 9. Open questions
 
-1. H60B0 opcode `5a` payload and ack are firmware-derived only; the `02` recipe prediction (§7) is unverified.
+1. H60B0 opcode `5a` is hardware-verified with one new effect (2026-12-14); the ack bytes and the unexplained `02` behaviour (§7) are not.
 2. Meaning of ripple bytes `r0 r2..r6`; whether ripples must equal the effect count.
 3. Which LEDs are channel 0 and channel 1 (`ext`); the `channel-split-red-blue` test effect answers this.
 4. Where the bottom light (`33 30 03`) is addressed: the mix store (`0x20004cc8`, 0x102 bytes, [FW 0x01029530]) may hold it.

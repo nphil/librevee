@@ -15,12 +15,11 @@ from homeassistant.exceptions import HomeAssistantError
 
 from ..ai import AiError
 from ..ai.context import build_context
-from ..ai.render import async_apply, render
+from ..ai.render import Render, async_apply, render
 from ..ai.spec import validate_spec
 from ..lamp import LampState, LibreveeLamp, approx_rgb
 from ..palettes.layout import parse_stops, render_palette
 from . import codec
-from .motion import MOTIONS, frames_for
 from .sim import FPS, Loop, Rgb, render_effects
 
 _CACHE: OrderedDict[tuple[str, int, str, int], Loop] = OrderedDict()
@@ -127,19 +126,27 @@ def state_loop(lamp: LibreveeLamp, state: LampState) -> Loop:
     return Loop([colours], ripple, 0, approximate=False)
 
 
-def _percent(value: Any, default: int) -> int:
-    return max(0, min(100, value)) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+def _still(preview: dict[str, Any]) -> Loop:
+    """One frame of a render's preview: the body colours (dark when it is off) and the ripple."""
+    base = [tuple(c) for c in preview["body"]["colors"]]
+    if not preview["body"]["on"]:
+        base = [(0, 0, 0)] * len(base)
+    ripple = [tuple(p["color"])] if (p := preview.get("projector")) and p["on"] else None
+    return Loop([base], ripple, 0, approximate=False)
 
 
-def _moving(base: list[Rgb], ripple: Rgb | None, motion: Any) -> Loop:
-    kind = motion.get("type", "none") if isinstance(motion, dict) else "none"
-    if kind not in MOTIONS:
-        return Loop([base], None if ripple is None else [ripple], 0, approximate=False)
-    frames = frames_for(
-        base, kind, speed=_percent(motion.get("speed"), 30), depth=_percent(motion.get("depth"), 50),
-        reverse=motion.get("dir") in ("ccw", "up"),
-    )
-    return Loop(frames, None if ripple is None else [ripple] * len(frames), 0, approximate=True)
+def render_loop(lamp: LibreveeLamp, rendered: Render) -> Loop:
+    """What a render looks like on the lamp: the encoded effect itself, or the still look."""
+    if rendered.engine == "native":
+        return frames_loop(lamp, rendered.frames)
+    return _still(rendered.preview)
+
+
+def _motion_of(item: dict[str, Any]) -> dict[str, Any] | None:
+    kind = item.get("motion", "static")
+    if kind in ("static", "none"):
+        return None
+    return {"type": kind, **{k: item[k] for k in ("speed", "depth", "dir") if k in item}}
 
 
 # -- the item types --------------------------------------------------------------------------
@@ -188,27 +195,16 @@ def loop_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, Any]) -> L
         active = lamp.state.active
         if active and active["kind"] == "scene" and (scene := lamp.catalogue.get(active["name"])):
             return scene_loop(lamp, scene)
+        if active and active["kind"] == "native":
+            return frames_loop(lamp, [bytes.fromhex(h) for h in active["frames"]])
         if active and active["kind"] in ("diy", "snapshot"):
             if (frames := lamp.looks.frames(lamp.device_id, active["kind"], active["name"])) is not None:
                 return frames_loop(lamp, frames)
         return state_loop(lamp, lamp.state)
     if kind == "palette":
         stops, gradient, options = _palette(lamp, item)
-        rendered = render_palette(lamp, stops, gradient=gradient, **options)
-        base = [tuple(c) for c in rendered.preview["body"]["colors"]]
-        ripple = None
-        if (p := rendered.preview.get("projector")) and p["on"]:
-            ripple = tuple(p["color"])
-        motion = {"type": item.get("motion", "static"), **{k: item[k] for k in ("speed", "depth", "dir") if k in item}}
-        return _moving(base, ripple, motion)
-    spec = _spec(hass, lamp, item)
-    preview = render(spec, lamp).preview
-    base = [tuple(c) for c in preview["body"]["colors"]]
-    if not preview["body"]["on"]:
-        base = [(0, 0, 0)] * len(base)
-    ripple = tuple(preview["projector"]["color"]) if (p := preview.get("projector")) and p["on"] else None
-    body = ((item.get("spec") or {}).get("parts") or {}).get("body")
-    return _moving(base, ripple, body.get("motion") if isinstance(body, dict) else None)
+        return render_loop(lamp, render_palette(lamp, stops, gradient=gradient, motion=_motion_of(item), **options))
+    return render_loop(lamp, render(_spec(hass, lamp, item), lamp))
 
 
 # -- playing an item (the preview) -----------------------------------------------------------
@@ -232,8 +228,9 @@ def prepare_apply(
         return item["name"], lambda: lamp.async_apply_look(look_kind, item["name"])
     if kind == "palette":
         stops, gradient, options = _palette(lamp, item)
-        rendered = render_palette(lamp, stops, gradient=gradient, **options)
-        return item.get("name") or "Palette", lambda: async_apply(lamp, rendered)
+        rendered = render_palette(lamp, stops, gradient=gradient, motion=_motion_of(item), **options)
+        rendered.name = item.get("name") or "Palette"
+        return rendered.name, lambda: async_apply(lamp, rendered)
     if kind == "spec":
         spec = _spec(hass, lamp, item)
         rendered = render(spec, lamp)

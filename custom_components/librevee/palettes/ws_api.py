@@ -12,6 +12,7 @@ from homeassistant.helpers import config_validation as cv
 
 from ..ai import DATA_KEY as AI_KEY, AiError
 from ..ai.ws_api import _fail, _lamp
+from ..effects import encoder
 from . import DATA_KEY, SOURCES
 
 _HEX = vol.All(str, vol.Length(min=1, max=9))
@@ -53,7 +54,10 @@ async def ws_search(hass: HomeAssistant, connection: websocket_api.ActiveConnect
             vol.Required("entity_id"): cv.entity_id,
             vol.Exclusive("colors", "palette"): vol.All([_HEX], vol.Length(min=1, max=32)),
             vol.Exclusive("stops", "palette"): vol.All([_STOP], vol.Length(min=2, max=32)),
-            vol.Optional("motion", default="static"): vol.In(("static",)),
+            vol.Optional("motion", default="static"): vol.In(("static", *encoder.NATIVE_MOTIONS)),
+            vol.Optional("speed"): vol.All(int, vol.Range(min=0, max=100)),
+            vol.Optional("depth"): vol.All(int, vol.Range(min=0, max=100)),
+            vol.Optional("dir"): vol.In(("cw", "ccw", "up", "down")),
             vol.Optional("layout"): vol.Any(None, vol.In(("bands", "smooth"))),
             vol.Optional("reverse", default=False): bool,
             vol.Optional("mirror", default=False): bool,

@@ -111,7 +111,7 @@ class AiManager:
                 "photo": True,
                 "suggest": False,
                 "taste": False,
-                "native_effects": False,
+                "native_effects": True,
                 "stream_effects": False,
                 "stepped_effects": False,
             },
