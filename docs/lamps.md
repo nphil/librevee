@@ -1,4 +1,4 @@
-# Govee LAN lamps (H6072 Lyra, H60B0 Uplighter)
+# Govee LAN lamps (H6072 Lyra, H60B0 Uplighter; H6095 projector, experimental)
 
 Librevee controls these lamps over Govee's own **LAN API** (UDP on the local network). No cloud, no firmware change, no Bluetooth. The lamp must have **LAN Control** switched on in the Govee app once. The only thing that touches the internet is the optional scene-list download (see [Scenes](#scenes)).
 
@@ -13,6 +13,10 @@ Code: `custom_components/librevee/` (`lan.py`, `frames.py`, `lamp.py`, `scenes.p
 - **IP changes:** while a lamp is silent, Librevee scans again every 60 s and follows it to a new address. A scan reply is matched by **device id**, so a lamp that moved is found even if its old address now belongs to another device.
 - **Entity ids:** they are fixed to the old Govee ones (`light.<name>`, `light.<name>_side`, `switch.<name>_side_light`, ...; `lamp_entity_specs()` in `models.py` is the full list). Librevee creates the registry entries with those ids itself before the platforms add entities, so an assigned area or Home Assistant's newer naming (2026.12 adds the area) never changes them. Ids you rename later are left alone. If an id is still held by something else (typically the old Govee entities), Librevee does **not** fall back to `_2`: it logs a warning, raises a Repairs notice (`entity_ids_taken`) and fixes the id on the next reload once the other entity is gone.
 - **Port 4002:** the shared UDP client opens both sockets or none. If the port cannot be bound (another program uses it exclusively) a configured lamp stays in "retrying" (`ConfigEntryNotReady`) and the config flow says it cannot listen (`cannot_listen`) instead of showing an empty list.
+
+## H6095 Star Light Projector (experimental)
+
+The H6095 is in `models.py` as `verified=False`, `basic=True`, `colour_temp=False`: researched, never run on a unit ([`devices/h6095.md`](devices/h6095.md)). The config flow lists it as "untested" and adds a note, and setup logs a warning. It gets `light.<name>` (on/off, brightness, RGB only; attribute `experimental`), `binary_sensor.<name>_connected` and the two firmware sensors. It gets **no** scene, look, music, number, switch or refresh button, the scene list is never downloaded, and the `librevee.*` services and the `librevee/ai|effects|preview` WebSocket commands refuse it, because its scene format (`sceneType 5`, first byte `0x50`) and zone frames are not decoded. Options: status interval only (no segment count). Everything below describes the H6072 and H60B0.
 
 ## How state works
 

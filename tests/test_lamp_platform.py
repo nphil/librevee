@@ -292,6 +292,71 @@ class WholeLampToZonesTest(PlatformTestCase):
         self.assertEqual((lamp.state.zones["bottom"].kelvin, lamp.state.zones["bottom"].brightness), (2700, 100))
 
 
+class BasicModelTest(PlatformTestCase):
+    """H6095 (Star Light Projector Nebula): researched, never run. Power, brightness and colour only."""
+
+    async def _lamp(self):
+        lamp, fake = await self.make("H6095")
+        await self.load_platforms(lamp, self.add_entry("librevee", unique_id=ID))
+        return lamp, fake
+
+    async def test_entities_are_the_basic_set(self) -> None:
+        from custom_components.librevee.models import MODELS, lamp_entity_specs
+
+        await self._lamp()
+        self.assertEqual(
+            self.librevee_entities(),
+            {"light.test_lamp", "binary_sensor.test_lamp_connected", "sensor.test_lamp_wi_fi_firmware", "sensor.test_lamp_controller_firmware"},
+        )
+        self.assertEqual(len(lamp_entity_specs(MODELS["H6095"])), 4)
+        main = self.hass.states.get("light.test_lamp")
+        self.assertEqual(main.attributes["supported_color_modes"], ["rgb"])
+        self.assertEqual(main.attributes["supported_features"], 0)  # no effect list
+        self.assertTrue(main.attributes["experimental"])
+        self.assertNotIn("segment_count", main.attributes)
+
+    async def test_only_power_brightness_colour_reach_the_lamp(self) -> None:
+        from .fake_lamp import until
+
+        lamp, fake = await self._lamp()
+        await lamp.async_turn_on(brightness_pct=60, rgb=(255, 0, 0))
+        self.assertTrue(await until(lambda: "colorwc" in [m["cmd"] for m in fake.actuations()]))
+        self.assertEqual(fake.frames(), [])  # nothing but LAN brightness and colour messages
+        self.assertEqual({m["cmd"] for m in fake.actuations()} - {"turn"}, {"brightness", "colorwc"})
+        await self.hass.async_block_till_done()
+        main = self.hass.states.get("light.test_lamp")
+        self.assertEqual((main.attributes["rgb_color"], main.attributes["color_mode"]), ((255, 0, 0), "rgb"))
+        self.assertEqual(lamp.catalogue.scenes, [])  # no scene list is downloaded
+
+    async def test_status_white_is_shown_as_colour(self) -> None:
+        lamp, _ = await self._lamp()
+        lamp._handle_status({"onOff": 1, "brightness": 50, "colorTemInKelvin": 4000, "color": {"r": 9, "g": 8, "b": 7}})
+        self.assertEqual((lamp.state.kelvin, lamp.state.rgb), (None, (9, 8, 7)))
+
+    async def test_services_and_ws_refuse_it(self) -> None:
+        from unittest.mock import MagicMock
+
+        from custom_components.librevee.effects import ws_api as fx_ws
+        from custom_components.librevee.light import LibreveeLampLight, _lamp_service
+
+        from .ws_call import call_ws, error_code
+
+        lamp, fake = await self._lamp()
+        call = MagicMock(data={"frames": ["33 30 01 01"]})
+        for name in ("send_frames", "set_segments", "save_look"):
+            with self.assertRaises(ServiceValidationError):
+                await _lamp_service(f"async_{name}")(LibreveeLampLight(lamp), call)
+        conn = await call_ws(self.hass, fx_ws.ws_preview_start, type="librevee/preview/start", entity_id="light.test_lamp", item={"type": "scene", "name": "x"})
+        self.assertEqual(error_code(conn), "unsupported_lamp")
+        self.assertEqual(fake.frames(), [])
+
+    def test_flow_marks_it_untested(self) -> None:
+        from custom_components.librevee.models import MODELS
+
+        self.assertFalse(MODELS["H6095"].verified)
+        self.assertTrue(MODELS["H6072"].verified and MODELS["H60B0"].verified)
+
+
 class MigrationTest(PlatformTestCase):
     async def test_snapshot_reads_name_area_and_customised_entities(self) -> None:
         dining = self.build_old_device()

@@ -15,9 +15,10 @@ Librevee is an extensible local Govee platform built for Home Assistant. It libe
 | **H7131** | Govee Smart Space Heater | Patched Stock (`1.00.30`) **or** Full ESPHome (`librevee_h7131`) | Supported |
 | **H6072** | Govee Lyra floor lamp | Stock firmware, Govee LAN API (see [`docs/lamps.md`](docs/lamps.md)) | Supported (LAN) |
 | **H60B0** | Govee Uplighter floor lamp | Stock firmware, Govee LAN API (see [`docs/lamps.md`](docs/lamps.md)) | Supported (LAN) |
+| **H6095** | Govee Star Light Projector (Nebula) | Stock firmware, Govee LAN API (see [`docs/devices/h6095.md`](docs/devices/h6095.md)) | **Experimental, untested**: power, brightness, colour only |
 | *More coming* | Ambient lights, fans, and additional heaters | Modular layout (`components/librevee_<model>/`, `esphome/`, `custom_components/librevee/`) | Extensible platform |
 
-**Lamps (H6072, H60B0)** need no flashing: switch on *LAN Control* in the Govee app, then **Add integration → Librevee → Govee LAN lamp**. You get the light, scenes (cached, work offline), saved looks, segment control, and for the H60B0 the ripple/side/bottom zones. Optional: **AI looks** (add "AI looks" from the same menu to use your own model; without it, built-in rules design the looks) and a palette gallery for the Librevee light card. Details, entity list, services and what is still unverified: [`docs/lamps.md`](docs/lamps.md).
+**Lamps (H6072, H60B0; the H6095 projector with fewer features)** need no flashing: switch on *LAN Control* in the Govee app, then **Add integration → Librevee → Govee LAN lamp**. You get the light, scenes (cached, work offline), saved looks, segment control, and for the H60B0 the ripple/side/bottom zones. Optional: **AI looks** (add "AI looks" from the same menu to use your own model; without it, built-in rules design the looks) and a palette gallery for the Librevee light card. Details, entity list, services and what is still unverified: [`docs/lamps.md`](docs/lamps.md).
 
 ---
 

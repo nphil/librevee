@@ -38,6 +38,8 @@ def _lamp(hass: HomeAssistant, entity_id: str) -> LibreveeLamp:
     lamp = getattr(config_entry, "runtime_data", None) if config_entry else None
     if entry is None or entry.platform != DOMAIN or not isinstance(lamp, LibreveeLamp):
         raise AiError("not_found", f"{entity_id} is not a Librevee lamp light")
+    if lamp.model.basic:
+        raise AiError("unsupported_lamp", f"{lamp.sku} is an untested model: only power, brightness and colour work")
     return lamp
 
 

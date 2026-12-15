@@ -234,7 +234,7 @@ class LibreveeLamp:
         await self._lan.async_wait_first_reply(first_reply_timeout)
         if not self.connected:
             self._ensure_rediscovery()  # it may have a new address since the last run
-        if self._auto_fetch and not self.catalogue.scenes:
+        if self._auto_fetch and not self.model.basic and not self.catalogue.scenes:
             self._spawn(self._async_fetch_quietly())
 
     async def async_stop(self) -> None:
@@ -260,7 +260,7 @@ class LibreveeLamp:
                 s.zones["bottom"].kelvin = self.model.min_kelvin
         count = self.segment_count
         s.segments = (list(s.segments) + [SegmentState() for _ in range(count)])[:count]
-        if s.music_mode not in self.model.music_modes:
+        if self.model.music_modes and s.music_mode not in self.model.music_modes:
             s.music_mode = self.model.music_modes[0]
 
     @callback
@@ -277,6 +277,8 @@ class LibreveeLamp:
 
     @property
     def segment_count(self) -> int:
+        if self.model.basic:
+            return 0
         if self.model.zones:
             return SIDE_SEGMENTS
         return max(1, min(8, int(self.options.get(CONF_SEGMENT_COUNT, DEFAULT_H6072_SEGMENTS))))
@@ -325,7 +327,7 @@ class LibreveeLamp:
                 s.brightness = max(1, min(100, int(data["brightness"])))
             kelvin = int(data.get("colorTemInKelvin") or 0)
             color = data.get("color") or {}
-            if kelvin:
+            if kelvin and self.model.colour_temp:
                 s.kelvin = max(self.model.min_kelvin, min(self.model.max_kelvin, kelvin))
             elif any(color.get(c) for c in "rgb"):
                 s.rgb = (int(color.get("r", 0)), int(color.get("g", 0)), int(color.get("b", 0)))

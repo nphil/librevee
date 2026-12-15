@@ -18,7 +18,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up the lamp numbers (the heater has none)."""
     lamp = entry.runtime_data
-    if not isinstance(lamp, LibreveeLamp):
+    if not isinstance(lamp, LibreveeLamp) or lamp.model.basic:
         return
     entities: list[NumberEntity] = [LampMusicSensitivity(lamp)]
     if lamp.model.zones:

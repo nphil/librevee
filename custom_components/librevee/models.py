@@ -29,6 +29,13 @@ class LampModel:
     max_kelvin: int
     zones: bool
     music_modes: tuple[str, ...] = field(default_factory=tuple)
+    # False: seen in research only, never on a real unit. The config flow says so.
+    verified: bool = True
+    # True: only power, brightness and colour are sent (no scenes, looks, effects, segments,
+    # zones or music), because nothing more is known about the device's frames.
+    basic: bool = False
+    # False: the lamp has no white-temperature mode.
+    colour_temp: bool = True
 
     def music_code(self, mode: str) -> int:
         return self.music_modes.index(mode)
@@ -37,6 +44,9 @@ class LampModel:
 MODELS: dict[str, LampModel] = {
     "H6072": LampModel("H6072", "Lyra floor lamp", 2000, 9000, False, _H6072_MUSIC),
     "H60B0": LampModel("H60B0", "Uplighter floor lamp", 2700, 6500, True, _H60B0_MUSIC),
+    "H6095": LampModel(
+        "H6095", "Star Light Projector (Nebula)", 2000, 9000, False, verified=False, basic=True, colour_temp=False
+    ),
 }
 
 
@@ -47,6 +57,13 @@ def lamp_entity_specs(model: LampModel) -> list[tuple[str, str, str]]:
     old `govee` integration used, which automations and scripts refer to. Kept next to the
     platforms' keys by a test that compares them with the real entity ids.
     """
+    if model.basic:
+        return [
+            ("light", "light", ""),
+            ("binary_sensor", "connected", "connected"),
+            ("sensor", "wifi_firmware", "wi_fi_firmware"),
+            ("sensor", "controller_firmware", "controller_firmware"),
+        ]
     specs = [
         ("light", "light", ""),
         ("select", "scene", "scene"),

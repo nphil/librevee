@@ -36,7 +36,7 @@
       },
       "name": {
         "title": "Name the lamp",
-        "description": "{sku} at {host}. This is the device name; entity ids are made from it. If the old Govee integration has this lamp, its name is offered.",
+        "description": "{sku} at {host}. This is the device name; entity ids are made from it. If the old Govee integration has this lamp, its name is offered.{untested}",
         "data": {
           "name": "Name"
         }

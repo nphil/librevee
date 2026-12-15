@@ -1,4 +1,4 @@
-"""The Librevee local Govee integration: H7131 heaters (MQTT hub) and LAN lamps (H6072, H60B0)."""
+"""The Librevee local Govee integration: H7131 heaters (MQTT hub) and LAN lamps (H6072, H60B0, H6095)."""
 
 from __future__ import annotations
 
@@ -182,7 +182,7 @@ async def _async_get_looks(hass: HomeAssistant) -> LooksStore:
 
 
 async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up one Govee LAN lamp (H6072 or H60B0)."""
+    """Set up one Govee LAN lamp (see models.MODELS)."""
     data = entry.data
     try:
         client = await async_acquire_client(hass)
@@ -212,6 +212,10 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await async_release_client(hass)
         raise
     try:
+        if not lamp.model.verified:
+            _LOGGER.warning(
+                "%s (%s) is an untested Librevee model: only power, brightness and colour are sent", lamp.name, lamp.sku
+            )
         await lamp.async_start()
         first_setup = not lamp.state.migrated
         snapshot = data.get(CONF_MIGRATION)

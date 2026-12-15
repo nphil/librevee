@@ -26,6 +26,8 @@ async def async_setup_entry(
     """Set up Librevee switch entities."""
     if isinstance(entry.runtime_data, LibreveeLamp):
         lamp = entry.runtime_data
+        if lamp.model.basic:
+            return
         entities: list[SwitchEntity] = [LampMusicSwitch(lamp)]
         if lamp.model.zones:
             entities.extend(LampZoneSwitch(lamp, zone) for zone in ZONES)

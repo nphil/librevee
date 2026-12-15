@@ -7,6 +7,7 @@ Static analysis of the stock firmware and the Govee app for two lamps, done 2026
 | [`h6072-wifi.md`](h6072-wifi.md) | H6072 Lyra, Wi-Fi chip (RTL8720CF): UART link to the light controller, pins, LAN API, cloud, Bluetooth, update path, what an ESPHome component needs |
 | [`h60b0-wifi.md`](h60b0-wifi.md) | H60B0 Uplighter, Wi-Fi chip (RTL8720CM, Matter 1.3): the same, plus the Matter data and the flash map |
 | [`h60b0-light-controller.md`](h60b0-light-controller.md) | H60B0 light controller (Freqchip FR801xH BLE SoC): LED outputs, ripple motor, buttons, command frames, effects, Bluetooth, its own update |
+| [`h6095.md`](h6095.md) | H6095 Star Light Projector (Nebula): research only (product page, community projects, Govee app code, scene catalogue), what Librevee sends, what is unverified, first-test checklist |
 | [`esphome-lamps.md`](esphome-lamps.md) | Proposed shared ESPHome lamp component: UART startup and recovery, Librevee-compatible UDP, native API, smooth playback, protected flash map, install gates, rollback and simulator plan |
 | [`govee-ha-integration.md`](govee-ha-integration.md) | The `lasswellt/govee-homeassistant` integration (v2026.12.1) that currently runs the lamps: what it sends, where scenes, DIY and snapshots come from, quirks to copy or avoid |
 | [`govee-app.md`](govee-app.md) | Govee Home 7.8.10: Bluetooth encryption and update sequence (decoded from a capture), state read-back, scene data sources, firmware endpoints, feature inventory |

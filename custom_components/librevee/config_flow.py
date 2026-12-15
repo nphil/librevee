@@ -99,6 +99,12 @@ def default_ai_choice(hass: Any) -> dict[str, Any]:
     return {CONF_AI_KIND: AI_KIND_TASK}
 
 
+UNTESTED_NOTE = (
+    " This model is untested: it was added from research and no one has run it yet. "
+    "Only power, brightness and colour are sent; scenes, looks and effects are off."
+)
+
+
 def control_warning(hass: Any, choice: dict[str, Any]) -> str:
     """A sentence for the settings form when the chosen conversation agent can control the home."""
     entity = str(choice.get(CONF_AI_ENTITY) or "")
@@ -269,7 +275,7 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
             device_id: device for device_id, device in scanned.items() if device_id not in configured
         }
         options = {
-            device_id: f"{device.sku} ({device.ip})" for device_id, device in self._discovered.items()
+            device_id: f"{device.sku} ({device.ip})" + ("" if MODELS[device.sku].verified else " - untested") for device_id, device in self._discovered.items()
         }
         options[MANUAL] = "Enter an IP address"
         return self.async_show_form(
@@ -328,7 +334,11 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="name",
             data_schema=vol.Schema({vol.Required(CONF_LAMP_NAME, default=default): str}),
-            description_placeholders={"sku": device.sku, "host": device.ip},
+            description_placeholders={
+                "sku": device.sku,
+                "host": device.ip,
+                "untested": UNTESTED_NOTE if not MODELS[device.sku].verified else "",
+            },
         )
 
     @staticmethod
@@ -374,7 +384,8 @@ class LibreveeLampOptionsFlow(OptionsFlow):
                 default=current.get(CONF_POLL_INTERVAL, DEFAULT_LAMP_POLL_INTERVAL_S),
             ): vol.All(vol.Coerce(int), vol.Range(min=10, max=300))
         }
-        if not MODELS[self.config_entry.data[CONF_SKU]].zones:
+        model = MODELS[self.config_entry.data[CONF_SKU]]
+        if not model.zones and not model.basic:
             schema[
                 vol.Required(
                     CONF_SEGMENT_COUNT,
