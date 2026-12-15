@@ -23,6 +23,14 @@
  *     It leaves by Done, "Whole lamp", a tap on empty stage, Escape or the device back gesture (a
  *     history entry); never on a timer. A one-time hint is remembered in localStorage
  *     (librevee-seg-hint). Edits are live, so Done only closes.
+ *   - Selection is shown with light, never boxes: selected segments bloom along their own shape and
+ *     breathe (static with reduced motion), the rest dim to ~62% while editing in Studio; Lyra adds
+ *     tiny boundary ticks beside the pole. A picked zone blooms briefly with a name pill. Hit areas are
+ *     invisible; hover (mouse only) brightens the light under it; a thin ring shows for keyboard focus only.
+ *     With the side light off the ring editor shows the segments as dark smoky glass.
+ *   - Narrow cards (<640 px): when the stage scrolls up under the top bar, a ~96 px mini preview (live
+ *     lamp from the same CSS variables, name, state, scene chip) docks there on the theme's card surface
+ *     and blur; tapping it scrolls back to the stage. Wide cards keep the stage itself sticky.
  *   - One accent (the HA theme's primary colour, with a contrast-picked ink) for selection and primary actions; all other colour comes from the lamp. Surfaces, text, borders, radii and blur come from HA theme variables; the card adds no border or shadow of its own.
  *   - Four tabs keep a phone calm: Light, Explore, Studio, Music. Wide cards put the drawing beside them.
  *     Light reads in the order people use it: brightness, a Scenes rail (Surprise me first, then the
@@ -173,6 +181,7 @@ const ICONS = {
   image: '<rect x="4" y="5" width="16" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4.5 17l4.5-4 3.5 3 3-2.5 4.5 3.5"/>',
   chevL: '<path d="M14.5 5.5L8 12l6.5 6.5"/>',
   chevR: '<path d="M9.5 5.5L16 12l-6.5 6.5"/>',
+  chevU: '<path d="M5.5 14.5L12 8l6.5 6.5"/>',
   sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   bars: '<path d="M6 5h12v3H6zM6 10.5h12v3H6zM6 16h12v3H6z"/>',
   history: '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
@@ -582,14 +591,21 @@ function heroLyra(n, order) {
   const h = (y1 - y0) / n;
   let stops = "";
   let hits = "";
-  let sel = "";
+  let halos = "";
+  let cores = "";
+  let ticks = "";
   let lbls = "";
   for (let pos = 0; pos < n; pos++) {
     const i = order === "top" ? pos : n - 1 - pos;
     const y = y0 + pos * h;
+    const ys = y.toFixed(2);
+    const hs = h.toFixed(2);
     stops += `<stop offset="${(((pos + 0.5) / n) * 100).toFixed(2)}%" style="stop-color:var(--c${i})"/>`;
-    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="40" y="${y.toFixed(2)}" width="140" height="${h.toFixed(2)}"/>`;
-    sel += `<rect class="ll-sel" data-sel="${i}" x="98" y="${(y + 1).toFixed(2)}" width="24" height="${(h - 2).toFixed(2)}" rx="4"/>`;
+    hits += `<rect class="ll-hit" data-act="seg" data-i="${i}" x="40" y="${ys}" width="140" height="${hs}"/>`;
+    // Selection is drawn with light: the segment's own wall glow swells and its part of the line brightens.
+    halos += `<g class="ll-sel" data-sel="${i}"><ellipse cx="110" cy="${(y + h / 2).toFixed(2)}" rx="46" ry="${(h * 0.75).toFixed(2)}" style="fill:var(--c${i})" filter="url(#llSelHalo)" opacity=".85"/></g>`;
+    cores += `<g class="ll-sel" data-sel="${i}"><rect x="105" y="${ys}" width="10" height="${hs}" rx="5" style="fill:var(--c${i})" filter="url(#llSelCore)"/><rect x="108" y="${ys}" width="4" height="${hs}" style="fill:var(--c${i})"/><rect x="108.8" y="${ys}" width="2.4" height="${hs}" fill="#fff" opacity=".45"/></g>`;
+    if (pos) ticks += `M117 ${ys}H121`;
     lbls += `<text class="ll-lbl" x="130" y="${(y + h / 2 + 3.5).toFixed(2)}">${i + 1}</text>`;
   }
   const floorSeg = order === "top" ? n - 1 : 0;
@@ -598,6 +614,8 @@ function heroLyra(n, order) {
     <filter id="llBlur" x="-30%" y="-10%" width="160%" height="120%"><feGaussianBlur stdDeviation="13"/></filter>
     <filter id="llBlurC" x="-20%" y="-10%" width="140%" height="120%"><feGaussianBlur stdDeviation="6"/></filter>
     <filter id="llBlurS" x="-80%" y="-10%" width="260%" height="120%"><feGaussianBlur stdDeviation="5"/></filter>
+    <filter id="llSelHalo" x="-80%" y="-200%" width="260%" height="500%"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="llSelCore" x="-150%" y="-60%" width="400%" height="220%"><feGaussianBlur stdDeviation="3"/></filter>
     <linearGradient id="llLine" gradientUnits="userSpaceOnUse" x1="0" y1="${y0}" x2="0" y2="${y1}">${stops}</linearGradient>
     <linearGradient id="llWallX" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".3" stop-color="#fff" stop-opacity=".22"/><stop offset=".5" stop-color="#fff"/><stop offset=".7" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
     <mask id="llWallFade"><rect x="0" y="0" width="220" height="420" fill="url(#llWallX)"/></mask>
@@ -616,16 +634,18 @@ function heroLyra(n, order) {
     <g mask="url(#llWallFade)"><rect x="6" y="${y0 - 6}" width="208" height="${y1 - y0 + 12}" fill="url(#llLine)" filter="url(#llBlur)"/></g>
     <rect x="95" y="${y0 - 2}" width="30" height="${y1 - y0 + 4}" rx="15" fill="url(#llLine)" filter="url(#llBlurS)"/>
   </g>
+  <g class="ll-sels" mask="url(#llWallFade)">${halos}</g>
   <rect x="105.5" y="22" width="9" height="362" rx="4.5" fill="url(#llPoleG)" stroke="rgba(255,255,255,.12)" stroke-width=".8"/>
   <rect x="108" y="${y0 - 2}" width="4" height="${y1 - y0 + 4}" rx="2" fill="#07080b"/>
   <g clip-path="url(#llChan)">
     <g class="ll-segs" style="opacity:var(--bar-op)"><rect x="108" y="${y0 - 2}" width="4" height="${y1 - y0 + 4}" fill="url(#llLine)"/></g>
     <rect class="ll-sheen" x="108" y="${y0}" width="4" height="70" fill="url(#llSheenG)"/>
   </g>
+  <g class="ll-sels">${cores}</g>
   <path d="M80 366A30 6 0 0 0 140 366V380A30 6 0 0 1 80 380Z" fill="url(#llPuck)" stroke="rgba(255,255,255,.1)" stroke-width=".8"/>
   <ellipse cx="110" cy="366" rx="30" ry="6" fill="#1b2029" stroke="rgba(255,255,255,.16)" stroke-width=".8"/>
   <ellipse cx="110" cy="366" rx="9" ry="2" fill="#0a0c10"/>
-  <g class="ll-sels">${sel}</g>
+  <path class="ll-ticks" d="${ticks}"/>
   <g class="ll-lbls">${lbls}</g>
   <g class="ll-hits">${hits}</g>
 </svg>`;
@@ -813,12 +833,15 @@ function heroUplighter() {
     .map(([i, o]) => `<stop offset="${o}%" style="stop-color:var(--c${i})"/>`)
     .join("");
   let segs = "";
+  let glass = "";
   let sels = "";
   let hits = "";
   for (let i = 0; i < 8; i++) {
     const front = (1 - Math.cos(i * 45 * DEG)) / 2;
-    segs += `<path class="ll-rseg" ${at(`seg${i}`)} style="fill:var(--c${i})" opacity="${(0.74 + 0.26 * front).toFixed(2)}"/>`;
-    sels += `<path class="ll-sel" data-sel="${i}" ${at(`sel${i}`)}/>`;
+    segs += `<path class="ll-rseg" data-i="${i}" ${at(`seg${i}`)} style="fill:var(--c${i})" opacity="${(0.74 + 0.26 * front).toFixed(2)}"/>`;
+    glass += `<path ${at(`seg${i}`)}/>`;
+    // Selection is drawn with light: a soft bloom along the segment's own shape, plus (in the editor) a brighter core.
+    sels += `<g class="ll-sel" data-sel="${i}"><path ${at(`sel${i}`)} fill="none" style="stroke:var(--c${i})" stroke-width="7" stroke-linejoin="round" filter="url(#llSelHalo)" opacity=".8"/><path ${at(`sel${i}`)} style="fill:var(--c${i})" filter="url(#llSelHalo)" opacity=".8"/><path class="ll-sel-core" ${at(`sel${i}`)} style="fill:var(--c${i})"/><path class="ll-sel-core" ${at(`sel${i}`)} fill="#fff" opacity=".22"/></g>`;
     hits += `<g class="ll-segg" data-seg="${i}"><path class="ll-hit" data-act="seg" data-i="${i}" tabindex="0" role="button" aria-label="Side segment ${i + 1}" ${at(`hit${i}`)}/><text class="ll-lbl ll-lbl-c" ${at(`lbl${i}`)}>${i + 1}</text></g>`;
   }
   return `<svg class="ll-art" viewBox="0 0 320 520" role="img" aria-label="Uplighter floor lamp">
@@ -828,6 +851,7 @@ function heroUplighter() {
     <filter id="llBlurC" x="-20%" y="-10%" width="140%" height="120%"><feGaussianBlur stdDeviation="7"/></filter>
     <filter id="llBlurW" x="-10%" y="-30%" width="120%" height="160%"><feGaussianBlur stdDeviation="2.4"/></filter>
     <filter id="llBlurS" x="-10%" y="-40%" width="120%" height="180%"><feGaussianBlur stdDeviation="2"/></filter>
+    <filter id="llSelHalo" x="-60%" y="-200%" width="220%" height="500%"><feGaussianBlur stdDeviation="3.6"/></filter>
     <filter id="llBlurH" x="-30%" y="-150%" width="160%" height="400%"><feGaussianBlur stdDeviation="11"/></filter>
     <filter id="llBlurF" x="-60%" y="-300%" width="220%" height="700%"><feGaussianBlur stdDeviation="10"/></filter>
     <radialGradient id="llFade" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
@@ -900,7 +924,7 @@ function heroUplighter() {
   <path ${at("rimEdge")} fill="none" stroke="#fff" stroke-width=".8" stroke-linecap="round" opacity=".28"/>
   <path ${at("shell")} fill="url(#llShell)"/>
   <path ${at("core")} fill="#0f1217" opacity=".5"/>
-  <g class="ll-segs" style="opacity:var(--side-op)">
+  <g class="ll-segs ll-wallglow" style="opacity:var(--side-op)">
     <g ${at("glow")}>
       <g clip-path="url(#llShellClip)" opacity=".55"><path ${at("wallBlur")} fill="url(#llWall)" filter="url(#llBlurT)" transform="translate(0 -5)"/></g>
       <path ${at("wall")} fill="url(#llWall)" filter="url(#llBlurS)"/>
@@ -908,6 +932,7 @@ function heroUplighter() {
       <path ${at("wallShadeH")} fill="url(#llShadeH)"/>
     </g>
   </g>
+  <g class="ll-ringglass"><g ${at("ringSegs")}>${glass}</g></g>
   <g class="ll-ringsegs" style="opacity:var(--side-op)"><g ${at("ringSegs")}>${segs}</g></g>
   <path ${at("shellLine")} fill="url(#llGlass)" stroke="rgba(255,255,255,.2)" stroke-width=".8"/>
   <path ${at("hlL")} fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" opacity=".32"/>
@@ -921,16 +946,26 @@ function heroUplighter() {
   <ellipse cx="160" rx="8" ${at("lensL3")} fill="none" stroke="#fff" stroke-width=".5" opacity=".35"/>
   <ellipse cx="160" rx="26" ${at("lensGlow")} style="fill:var(--rip-a);opacity:calc(var(--rip-op) * .7)" filter="url(#llBlurS)"/>
   <g clip-path="url(#llShellClip)"><rect class="ll-sheen ll-sheen-h" x="84" width="40" ${at("sheenBox")} fill="url(#llSheenH)"/></g>
-  <g class="ll-sels">${sels}</g>
+  <g class="ll-sels" style="opacity:calc(.7 + .3 * var(--side-op))">${sels}</g>
   <g class="ll-ringcue" aria-hidden="true">
     <text class="ll-cue" text-anchor="middle" ${at("cueTop")}>1 is the top · clockwise</text>
     <path ${at("cueArc")} fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
     <path ${at("cueHead")} fill="currentColor"/>
   </g>
   <g class="ll-hits ll-hits-ring">${hits}</g>
-  <ellipse class="ll-hit ll-zonehit" data-act="zone" data-zone="ripple" cx="160" rx="34" ${at("lensHit")}/>
-  <ellipse class="ll-hit ll-zonehit" data-act="zone" data-zone="ripple" cx="160" cy="58" rx="150" ry="52"/>
-  <path class="ll-hit ll-zonehit" data-act="zone" data-zone="bottom" d="M84 160H236V174H270V488H50V174H84Z"/>
+  <g class="ll-zg" data-zone="side"><path class="ll-bloom" ${at("halo")} fill="url(#llWall)" filter="url(#llBlurH)"/></g>
+  <g class="ll-zg" data-zone="ripple">
+    <ellipse class="ll-bloom" cx="160" cy="58" rx="136" ry="42" style="fill:var(--rip-a)" filter="url(#llBlurF)"/>
+    <ellipse class="ll-hit ll-zonehit" data-act="zone" data-zone="ripple" cx="160" rx="34" ${at("lensHit")}/>
+    <ellipse class="ll-hit ll-zonehit" data-act="zone" data-zone="ripple" cx="160" cy="58" rx="150" ry="52"/>
+  </g>
+  <g class="ll-zg" data-zone="bottom">
+    <polygon class="ll-bloom" points="96,166 224,166 300,500 20,500" style="fill:var(--bot)" filter="url(#llBlurC)" mask="url(#llConeMask)"/>
+    <path class="ll-hit ll-zonehit" data-act="zone" data-zone="bottom" d="M84 160H236V174H270V488H50V174H84Z"/>
+  </g>
+  <g class="ll-zpill" data-zone="ripple" transform="translate(160 22)" aria-hidden="true"><rect x="-23" y="-8.5" width="46" height="17" rx="8.5"/><text y="3.3" text-anchor="middle">Ripple</text></g>
+  <g class="ll-zpill" data-zone="side" transform="translate(266 136)" aria-hidden="true"><rect x="-27" y="-8.5" width="54" height="17" rx="8.5"/><text y="3.3" text-anchor="middle">Side ring</text></g>
+  <g class="ll-zpill" data-zone="bottom" transform="translate(252 186)" aria-hidden="true"><rect x="-25" y="-8.5" width="50" height="17" rx="8.5"/><text y="3.3" text-anchor="middle">Bottom</text></g>
 </svg>`;
 }
 
@@ -1201,6 +1236,38 @@ ha-card {
   overflow-x: clip;
 }
 .ll-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
+/* Docked mini preview (narrow cards only; see the container query). It wears the theme's own card surface. */
+.ll-mini-dock { display: none; }
+.ll-mini {
+  pointer-events: auto; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 96px; padding: 8px 14px 8px 10px; text-align: left;
+  /* The theme's card surface, over a veil of the theme's page colour so text stays legible on see-through glass themes. */
+  background:
+    linear-gradient(var(--ha-card-background, var(--card-background-color, #1c1c1e)), var(--ha-card-background, var(--card-background-color, #1c1c1e))),
+    color-mix(in srgb, var(--primary-background-color, #111318) 72%, transparent);
+  -webkit-backdrop-filter: var(--ha-card-backdrop-filter, blur(16px) saturate(1.2));
+  backdrop-filter: var(--ha-card-backdrop-filter, blur(16px) saturate(1.2));
+  border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color, var(--ll-border)));
+  border-radius: var(--ll-radius);
+  box-shadow: var(--ha-card-box-shadow, none), 0 10px 28px -8px rgba(0, 0, 0, 0.45);
+  opacity: 0; visibility: hidden; transform: translateY(-10px) scale(0.97); transform-origin: top center;
+  transition: opacity 200ms ease, transform 320ms var(--ll-ease), visibility 0s linear 320ms;
+}
+.ll[data-mini="1"] .ll-mini { opacity: 1; visibility: visible; transform: none; transition: opacity 220ms ease, transform 360ms var(--ll-ease), visibility 0s; }
+.ll-mini-lamp { position: relative; flex: none; width: 64px; height: 80px; border-radius: var(--ll-r-in); overflow: hidden; background: radial-gradient(ellipse 80% 50% at 50% 30%, var(--ll-glow-a, transparent), transparent 75%), radial-gradient(ellipse 90% 45% at 50% 100%, var(--ll-glow-b, transparent), transparent 80%), linear-gradient(var(--ll-stage-tint), var(--ll-stage-tint)); }
+.ll-mini-lamp i { position: absolute; display: block; }
+.ll-mini-lamp .m-rip { left: 4px; right: 4px; top: 2px; height: 22px; border-radius: 50%; background: var(--rip-a); opacity: calc(var(--rip-op) * 0.8); filter: blur(5px); }
+.ll-mini-lamp .m-pole { left: 31px; width: 2px; top: 34px; bottom: 6px; background: linear-gradient(#59606b, #2a2f37); }
+.ll-mini-lamp .m-cone { left: 14px; right: 14px; top: 36px; bottom: 2px; background: linear-gradient(var(--bot), transparent); clip-path: polygon(34% 0, 66% 0, 100% 100%, 0 100%); opacity: calc(var(--bot-op) * 0.55); filter: blur(2px); }
+.ll-mini-lamp .m-head { left: 18px; width: 28px; top: 26px; height: 10px; border-radius: 3px 3px 14px 14px; background: linear-gradient(#2a2f38, #12151b); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2); }
+.ll-mini-lamp .m-band { left: 18px; width: 28px; top: 27px; height: 7px; border-radius: 3px 3px 12px 12px; background: linear-gradient(90deg, var(--c6), var(--c5), var(--c4), var(--c3), var(--c2)); opacity: var(--side-op); box-shadow: 0 0 10px 2px color-mix(in srgb, var(--c4) 60%, transparent); }
+.ll-mini-lamp .m-aura { left: 14px; right: 14px; top: 8px; bottom: 12px; opacity: var(--aura); filter: blur(8px); }
+.ll[data-model="h6072"] .ll-mini-lamp .m-pole { left: 30px; width: 4px; top: 6px; bottom: 6px; border-radius: 2px; }
+.ll-mini-lamp .m-line { left: 31px; width: 2px; top: 10px; bottom: 14px; border-radius: 1px; opacity: var(--bar-op); }
+.ll-mini-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.ll-mini-name { font-size: 15px; font-weight: 650; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-mini-sub { font-size: 13px; color: var(--ll-fg2); line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-mini-chip { flex: none; max-width: 38%; padding: 5px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 600; background: var(--ll-accent-soft); color: var(--ll-accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-mini-up { flex: none; color: var(--ll-fg2); }
 .ll-title { flex: 1; min-width: 0; }
 .ll-title h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ll-sub { margin-top: 2px; font-size: 13px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1228,7 +1295,8 @@ ha-card {
   .ll-col-stage { position: sticky; top: calc(var(--header-height, 0px) + 8px); }
 }
 @container (max-width: 639px) {
-  .ll[data-tab="studio"] .ll-col-stage { position: sticky; top: var(--header-height, 0px); z-index: 6; margin: 0 -14px; padding: 4px 14px 8px; background: var(--ha-card-background, var(--card-background-color, #1c1c1e)); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+  /* Narrow cards: once the lamp scrolls away a compact live preview docks under the top bar (no band behind the stage). */
+  .ll-mini-dock { display: block; position: sticky; top: calc(var(--header-height, 0px) + 8px); z-index: 8; height: 0; margin-bottom: -12px; pointer-events: none; }
   .ll[data-tab="studio"] .ll-stage { min-height: 0; padding-top: 6px; }
   .ll[data-tab="studio"] .ll-art { height: 168px; }
   .ll[data-ring="1"] .ll-art { height: 236px; }
@@ -1268,17 +1336,44 @@ ha-card {
 .ll-cue { fill: currentColor; font-size: 8.5px !important; font-weight: 600; }
 .ll-art.is-ring .ll-zonehit { display: none; }
 .ll-art.is-ring .ll-rseg { stroke: rgba(8,9,14,0.5); stroke-width: 0.7; }
-.ll-art.is-ring .ll-ringsegs { opacity: max(var(--side-op), 0.4) !important; }
+/* Unlit segments in the editor are the smoky shell itself: dark translucent glass with a faint edge. */
+.ll-ringglass path { fill: rgba(12,14,19,0.34); stroke: rgba(255,255,255,0.1); stroke-width: 0.5; }
 .ll-art.is-ring .ll-segg.is-on .ll-lbl, .ll-art.is-ring .ll-segg:focus-within .ll-lbl { display: block; }
 .ll-hit:focus { outline: none; }
-.ll-hit:focus-visible { stroke: var(--ll-accent); stroke-width: 2; fill: rgba(255,255,255,0.08); }
+/* Keyboard users get a thin ring; touch and mouse never see a shape around a tap target. */
+.ll-hit:focus-visible { stroke: var(--ll-accent); stroke-width: 1.2; stroke-opacity: 0.85; }
 .ll-art { display: block; height: 290px; width: auto; max-width: 100%; overflow: visible; transition: height 520ms cubic-bezier(0.65, 0, 0.35, 1); --aura: 0; --bar-op: 1; --rip-op: 0; --side-op: 0; --bot-op: 0; --rip-dur: 12s; --rip-play: running; }
 .ll[data-model="h60b0"]:not([data-tab="studio"]) .ll-art { height: 400px; }
 .ll-art text { font: 600 9.5px var(--ha-font-family-body, system-ui, sans-serif); }
 .ll-hit { fill: transparent; pointer-events: all; cursor: pointer; }
-.ll-hit:hover { fill: rgba(255,255,255,0.08); }
-.ll-sel { fill: rgba(255,255,255,0.16); stroke: rgba(255,255,255,0.92); stroke-width: 1.6; display: none; pointer-events: none; }
-.ll-sel.is-on { display: block; }
+/* Selection is light, never a box: the selected segments bloom and breathe, the rest dim a little while editing. */
+.ll-sel { display: none; pointer-events: none; }
+.ll-sel.is-on, .ll-sel.is-hot { display: block; }
+.ll-sel.is-hot:not(.is-on) { opacity: 0.45; }
+.ll-sel.is-on { animation: ll-breathe 2.6s ease-in-out infinite alternate; }
+@keyframes ll-breathe { from { opacity: 0.72; } to { opacity: 1; } }
+.ll-sel-core { display: none; }
+.ll-art.is-ring .ll-sel-core { display: block; }
+.ll-art.has-sel .ll-rseg:not(.is-sel) { opacity: 0.62; }
+.ll-art.has-sel .ll-wallglow { opacity: calc(var(--side-op) * 0.65) !important; }
+.ll[data-model="h6072"] .ll-art.has-sel .ll-aura { opacity: calc(var(--aura) * 0.62) !important; }
+.ll[data-model="h6072"] .ll-art.has-sel .ll-segs { opacity: calc(var(--bar-op) * 0.62) !important; }
+.ll-ticks { stroke: rgba(255,255,255,0.34); stroke-width: 1; stroke-linecap: round; fill: none; display: none; }
+.ll-art.show-labels .ll-ticks { display: block; }
+/* Zones answer with their own light: a short bloom when picked, a faint one on mouse hover, and a name pill. */
+.ll-bloom { opacity: 0; pointer-events: none; transition: opacity 240ms ease; }
+.ll-zg.is-hot .ll-bloom { opacity: 0.2; }
+.ll-art[data-bloom="ripple"] .ll-zg[data-zone="ripple"] .ll-bloom,
+.ll-art[data-bloom="side"] .ll-zg[data-zone="side"] .ll-bloom,
+.ll-art[data-bloom="bottom"] .ll-zg[data-zone="bottom"] .ll-bloom { animation: ll-bloom 900ms ease-out; }
+@keyframes ll-bloom { 0% { opacity: 0; } 28% { opacity: 0.55; } 100% { opacity: 0; } }
+.ll-zpill { opacity: 0; pointer-events: none; transition: opacity 260ms ease; }
+.ll-zpill rect { fill: rgba(8,9,14,0.66); stroke: rgba(255,255,255,0.14); stroke-width: 0.6; }
+.ll-zpill text { fill: #f1f2f8; font-size: 8.5px !important; }
+.ll-art[data-pill="ripple"] .ll-zpill[data-zone="ripple"],
+.ll-art[data-pill="side"] .ll-zpill[data-zone="side"],
+.ll-art[data-pill="bottom"] .ll-zpill[data-zone="bottom"] { opacity: 1; }
+.ll-art.is-ring .ll-zpill { display: none; }
 .ll-lbl { fill: #fff; stroke: rgba(8,9,14,0.85); stroke-width: 2.4px; paint-order: stroke; display: none; pointer-events: none; }
 .ll-lbl-c { text-anchor: middle; }
 .ll-art.show-labels .ll-lbl { display: block; }
@@ -1677,7 +1772,7 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-theme-hero h3 { margin: 0; font-size: 22px; font-weight: 650; }
 .ll-theme-hero p { margin: 2px 0 0; font-size: 13px; }
 @media (prefers-reduced-motion: reduce) {
-  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-pvbar, .ll-q-art, .ll-ring-hint { animation: none !important; }
+  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-pvbar, .ll-q-art, .ll-ring-hint, .ll-sel, .ll-bloom { animation: none !important; }
   * { transition-duration: 0.01ms !important; }
   .ll-tile-hit:active { transform: none; }
   .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active { transform: none; }
@@ -2120,6 +2215,8 @@ class LibreveeLightCard extends HTMLElement {
     if (this._anim) this._anim.key = "";
     this._io?.disconnect();
     this._io = null;
+    this._miniIo?.disconnect();
+    this._miniIo = null;
     this._optTimer = null;
     if (this._onPop) window.removeEventListener("popstate", this._onPop);
     this._onPop = null;
@@ -2266,6 +2363,11 @@ class LibreveeLightCard extends HTMLElement {
     if (!tabs.some((t) => t.key === this._tab)) this._tab = "light";
     this._loadStore();
     const art = this._model === "h60b0" ? heroUplighter() : heroLyra(n, this._config.segment_order);
+    // The docked mini preview reuses the stage's colour variables, so it stays live without its own drawing code.
+    const lineStops = Array.from({ length: n }, (_, pos) => `var(--c${this._config.segment_order === "top" ? pos : n - 1 - pos})`).join(",");
+    const miniLamp = this._model === "h60b0"
+      ? `<i class="m-rip"></i><i class="m-pole"></i><i class="m-cone"></i><i class="m-head"></i><i class="m-band"></i>`
+      : `<i class="m-aura" style="background:linear-gradient(${lineStops})"></i><i class="m-pole"></i><i class="m-line" style="background:linear-gradient(${lineStops})"></i>`;
     const zoneTiles = ZONES.map(
       (z) => `
         <div class="ll-zone" data-zone="${z.key}">
@@ -2308,9 +2410,19 @@ class LibreveeLightCard extends HTMLElement {
     const srcBtn = (key, ic, label) =>
       `<button type="button" role="tab" data-act="src" data-src="${key}" aria-selected="false">${icon(ic, 18)}<span>${label}</span></button>`;
 
+    this._miniIo?.disconnect();
+    this._miniIo = null;
     this.shadowRoot.innerHTML = `<style>${STYLES}</style>
     <ha-card>
       <div class="ll" data-model="${this._model}">
+        <div class="ll-mini-dock">
+          <button type="button" class="ll-mini" data-act="mini" data-r="mini" aria-label="Show the lamp" tabindex="-1">
+            <span class="ll-mini-lamp" aria-hidden="true">${miniLamp}</span>
+            <span class="ll-mini-text"><span class="ll-mini-name" data-r="miniName"></span><span class="ll-mini-sub" data-r="miniSub"></span></span>
+            <span class="ll-mini-chip" data-r="miniChip" hidden></span>
+            <span class="ll-mini-up">${icon("chevU", 20)}</span>
+          </button>
+        </div>
         <div class="ll-head">
           <div class="ll-title"><h2 data-r="name"></h2><div class="ll-sub" data-r="sub"></div></div>
           <button type="button" class="ll-power" data-act="power" data-r="power" aria-pressed="false" aria-label="Power">${icon("power", 24)}</button>
@@ -2532,6 +2644,10 @@ class LibreveeLightCard extends HTMLElement {
       draftNote: q('[data-r="draftNote"]'),
       draftName: q('[data-r="draftName"]'),
       again: q('[data-r="again"]'),
+      mini: q('[data-r="mini"]'),
+      miniName: q('[data-r="miniName"]'),
+      miniSub: q('[data-r="miniSub"]'),
+      miniChip: q('[data-r="miniChip"]'),
     };
 
     // Light tab: whole lamp or one zone.
@@ -2603,6 +2719,16 @@ class LibreveeLightCard extends HTMLElement {
 
     // Events.
     root.addEventListener("click", (e) => this._onClick(e));
+    // Desktop hover: the light under the pointer brightens a little. Touch never gets hover state.
+    const hot = (e, on) => {
+      if (e.pointerType !== "mouse") return;
+      const h = e.target.closest?.(".ll-art .ll-hit");
+      if (!h) return;
+      const q = h.dataset.act === "seg" ? `.ll-sel[data-sel="${h.dataset.i}"]` : `.ll-zg[data-zone="${h.dataset.zone}"]`;
+      this._r.art.querySelectorAll(q).forEach((n) => n.classList.toggle("is-hot", on));
+    };
+    root.addEventListener("pointerover", (e) => hot(e, true));
+    root.addEventListener("pointerout", (e) => hot(e, false));
     root.addEventListener("error", (e) => {
       if (e.target instanceof HTMLImageElement) e.target.remove();
     }, true);
@@ -2732,6 +2858,12 @@ class LibreveeLightCard extends HTMLElement {
     }
     r.sub.textContent = sub;
     r.sub.dataset.tone = tone;
+    r.miniName.textContent = v.name;
+    r.miniSub.textContent = v.offline ? "Offline" : v.on ? `On · ${v.bri}%` : "Off";
+    const chip = v.on ? v.scene || v.look?.name || "" : "";
+    r.miniChip.textContent = chip;
+    r.miniChip.hidden = !chip;
+    this._miniWatch();
     r.power.setAttribute("aria-pressed", v.on ? "true" : "false");
     r.power.setAttribute("aria-label", v.on ? "Turn off" : "Turn on");
     r.power.disabled = v.offline;
@@ -2789,7 +2921,10 @@ class LibreveeLightCard extends HTMLElement {
     art.dataset.lit = lit ? "1" : "0";
     art.classList.toggle("is-off-hw", v.offline);
     art.classList.toggle("is-scene", Boolean(v.scene) && lit && !this._anim?.data);
-    const set = (k, val) => art.style.setProperty(k, val);
+    const set = (k, val) => {
+      art.style.setProperty(k, val);
+      r.mini.style.setProperty(k, val);
+    };
     let glowA = "transparent";
     let glowB = "transparent";
     if (this._model === "h6072") {
@@ -2829,10 +2964,15 @@ class LibreveeLightCard extends HTMLElement {
       if (botOn) glowB = cssRgb(botRgb, 0.34 * downStrength(zb.bri));
       else if (sideOn) glowB = cssRgb([0, 1, 2].map((ch) => Math.round(v.cols.reduce((s, c) => s + c.rgb[ch], 0) / v.cols.length)), 0.26 * glowStrength(zs.bri));
     }
-    r.stage.style.setProperty("--ll-glow-a", glowA);
-    r.stage.style.setProperty("--ll-glow-b", glowB);
+    for (const el of [r.stage, r.mini]) {
+      el.style.setProperty("--ll-glow-a", glowA);
+      el.style.setProperty("--ll-glow-b", glowB);
+    }
     this._animApply();
+    const editing = this._tab === "studio" && this._sel.size > 0;
+    art.classList.toggle("has-sel", editing);
     art.querySelectorAll(".ll-sel").forEach((n) => n.classList.toggle("is-on", this._sel.has(Number(n.dataset.sel))));
+    art.querySelectorAll(".ll-rseg").forEach((n) => n.classList.toggle("is-sel", this._sel.has(Number(n.dataset.i))));
     art.querySelectorAll(".ll-segg").forEach((n) => n.classList.toggle("is-on", this._sel.has(Number(n.dataset.seg))));
   }
 
@@ -4697,7 +4837,11 @@ class LibreveeLightCard extends HTMLElement {
     if (!d || !v) return;
     a.last = k;
     const art = this._r.art;
-    const set = (key, val) => art.style.setProperty(key, val);
+    const mini = this._r.mini;
+    const set = (key, val) => {
+      art.style.setProperty(key, val);
+      mini.style.setProperty(key, val);
+    };
     const f = d.frames[k % d.frames.length];
     const n = this._segN;
     for (let i = 0; i < n; i++) set(`--c${i}`, cssRgb(f[Math.min(f.length - 1, Math.floor((i * f.length) / n))]));
@@ -4725,8 +4869,10 @@ class LibreveeLightCard extends HTMLElement {
       const zb = v.zones.bottom;
       glowB = (v.on || this._pvActive()) && zb.on ? cssRgb(cctTint(zb.kelvin), 0.34 * downStrength(zb.bri)) : cssRgb(avg, 0.26 * st);
     }
-    this._r.stage.style.setProperty("--ll-glow-a", glowA);
-    this._r.stage.style.setProperty("--ll-glow-b", glowB);
+    for (const el of [this._r.stage, mini]) {
+      el.style.setProperty("--ll-glow-a", glowA);
+      el.style.setProperty("--ll-glow-b", glowB);
+    }
   }
 
   _editLook(kind, name) {
@@ -4802,6 +4948,38 @@ class LibreveeLightCard extends HTMLElement {
       }
     }
     this._paintRing();
+  }
+
+  // Narrow cards: show the docked mini preview once most of the stage has scrolled up under the top bar.
+  _miniWatch() {
+    if (this._miniIo || typeof IntersectionObserver !== "function" || !this.isConnected) return;
+    const r = this._r;
+    const root = r.mini.closest(".ll");
+    const top = parseFloat(getComputedStyle(this).getPropertyValue("--header-height")) || 0;
+    this._miniIo = new IntersectionObserver((es) => {
+      const e = es[es.length - 1];
+      const gone = e.intersectionRatio < 0.3 && e.boundingClientRect.top < (e.rootBounds?.top ?? top);
+      root.dataset.mini = gone ? "1" : "0";
+      r.mini.tabIndex = gone ? 0 : -1;
+    }, { rootMargin: `-${top}px 0px 0px 0px`, threshold: [0, 0.3, 0.6] });
+    this._miniIo.observe(r.stage);
+  }
+
+  // A picked zone answers with its own light (a short bloom) and a name pill near it; no outlines.
+  _bloom(zone) {
+    const art = this._r.art;
+    if (!art || !MODELS[this._model].zones) return;
+    window.clearTimeout(this._bloomT);
+    art.dataset.pill = zone;
+    delete art.dataset.bloom;
+    if (!this._reduced) {
+      void art.getBoundingClientRect();
+      art.dataset.bloom = zone;
+    }
+    this._bloomT = window.setTimeout(() => {
+      delete art.dataset.pill;
+      delete art.dataset.bloom;
+    }, 1600);
   }
 
   _paintRing() {
@@ -4940,9 +5118,11 @@ class LibreveeLightCard extends HTMLElement {
         const fromArt = Boolean(t.closest(".ll-art"));
         if (this._tab === "studio" && fromArt) {
           this._layer = key;
+          this._bloom(key);
         } else {
           this._zone = !fromArt && this._zone === key ? "all" : key;
           if (fromArt) this._selectTab(this._tab === "studio" ? "studio" : "light");
+          this._bloom(key);
         }
         this._update();
         break;
@@ -4953,11 +5133,16 @@ class LibreveeLightCard extends HTMLElement {
         break;
       case "zone-toggle":
         this._toggleZone(t.dataset.zone);
+        this._bloom(t.dataset.zone);
         break;
       case "layer":
         this._layer = t.dataset.layer;
+        this._bloom(this._layer);
         this._setRing(this._layer === "side");
         this._update();
+        break;
+      case "mini":
+        this._r.stage.scrollIntoView({ behavior: this._reduced ? "auto" : "smooth", block: "center" });
         break;
       case "ring-exit":
         this._setRing(false);
