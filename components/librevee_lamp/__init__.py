@@ -18,7 +18,7 @@ from esphome.components import socket, time as time_, uart
 from esphome import automation
 import esphome.final_validate as fv
 from esphome.const import CONF_ID, CONF_PORT, CONF_TIME_ID
-from esphome.core import TimePeriod
+from esphome.core import CORE, TimePeriod
 
 CODEOWNERS = ["@nphil"]
 DEPENDENCIES = ["uart", "network"]
@@ -49,9 +49,14 @@ CONF_RAZER_IDLE_TIMEOUT = "razer_idle_timeout"
 CONF_FLASH_BACKUP = "flash_backup"
 CONF_WINDOW = "window"
 CONF_TOKEN = "token"
+CONF_BOOT_GUARD = "boot_guard"
+CONF_MAX_FAILED_BOOTS = "max_failed_boots"
+CONF_CONFIRM_AFTER = "confirm_after"
+CONF_REQUIRE_WIFI = "require_wifi"
 
 librevee_lamp_ns = cg.esphome_ns.namespace("librevee_lamp")
 LibreveeLamp = librevee_lamp_ns.class_("LibreveeLamp", cg.Component, uart.UARTDevice)
+BootGuardComponent = librevee_lamp_ns.class_("BootGuardComponent", cg.Component)
 StreamAction = librevee_lamp_ns.class_("StreamAction", automation.Action, cg.Parented.template(LibreveeLamp))
 StreamStopAction = librevee_lamp_ns.class_("StreamStopAction", automation.Action, cg.Parented.template(LibreveeLamp))
 
@@ -84,6 +89,22 @@ FLASH_BACKUP_SCHEMA = cv.Schema(
     }
 )
 
+BOOT_GUARD_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.declare_id(BootGuardComponent),
+        # Boots in a row that never reached `confirm_after` before this slot's header is invalidated and the
+        # lamp restarts into the stock firmware. ESPHome's own safe mode counts 10 by default and goes first.
+        cv.Optional(CONF_MAX_FAILED_BOOTS, default=12): cv.int_range(min=2, max=20),
+        # A boot is healthy after the main loop has run this long.
+        cv.Optional(CONF_CONFIRM_AFTER, default="2min"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=TimePeriod(seconds=30), max=TimePeriod(minutes=30)),
+        ),
+        # Also wait for Wi-Fi before confirming. Off: a router outage must never roll the lamp back.
+        cv.Optional(CONF_REQUIRE_WIFI, default=False): cv.boolean,
+    }
+)
+
 
 def _poll_interval(value):
     if value.total_milliseconds == 0:
@@ -108,6 +129,8 @@ def _check_options(config):
             f"{CONF_LAN_API} needs {CONF_BOOT_HANDSHAKE}: the controller identity and state "
             "are read through it before any write is accepted"
         )
+    if CONF_BOOT_GUARD in config and not CORE.is_rtl87xx:
+        raise cv.Invalid(f"{CONF_BOOT_GUARD} needs an AmebaZ2 board (rtl87xx: RTL8720CF / RTL8720CM)")
     return config
 
 
@@ -157,6 +180,8 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Optional(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
             cv.Optional(CONF_FLASH_BACKUP): FLASH_BACKUP_SCHEMA,
+            # Default OFF. Roll back to the stock firmware after repeated unhealthy boots (docs/devices/esphome-lamps.md).
+            cv.Optional(CONF_BOOT_GUARD): BOOT_GUARD_SCHEMA,
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
@@ -203,6 +228,16 @@ async def to_code(config):
     if CONF_FLASH_BACKUP in config:
         fb = config[CONF_FLASH_BACKUP]
         cg.add(var.set_flash_backup(fb[CONF_TOKEN], fb[CONF_PORT], fb[CONF_WINDOW]))
+
+    if CONF_BOOT_GUARD in config:
+        bg = config[CONF_BOOT_GUARD]
+        guard = cg.new_Pvariable(bg[CONF_ID])
+        await cg.register_component(guard, bg)
+        cg.add(guard.set_profile(cg.RawExpression(f'esphome::librevee_lamp::core::profile_by_name("{config[CONF_MODEL]}")')))
+        cg.add(guard.set_max_failed(bg[CONF_MAX_FAILED_BOOTS]))
+        cg.add(guard.set_confirm_after_ms(bg[CONF_CONFIRM_AFTER]))
+        cg.add(guard.set_require_wifi(bg[CONF_REQUIRE_WIFI]))
+        cg.add(var.set_boot_guard(guard))
 
 
 STREAM_SCHEMA = cv.Schema(

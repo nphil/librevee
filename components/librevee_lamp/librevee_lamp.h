@@ -20,6 +20,7 @@
 #endif
 
 #include "flash_backup.h"
+#include "boot_guard.h"
 #include "lamp_core.h"
 
 namespace esphome {
@@ -79,6 +80,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_light_state_text_sensor(text_sensor::TextSensor *s) { this->light_ts_ = s; }
   void set_link_stats_text_sensor(text_sensor::TextSensor *s) { this->stats_ts_ = s; }
   void set_flash_backup_text_sensor(text_sensor::TextSensor *s) { this->flash_ts_ = s; }
+  void set_boot_guard(BootGuardComponent *g) { this->guard_ = g; }
+  void set_boot_guard_text_sensor(text_sensor::TextSensor *s) { this->guard_ts_ = s; }
   void set_controller_patch_text_sensor(text_sensor::TextSensor *s) { this->patch_ts_ = s; }
   void set_microphone_level_sensor(sensor::Sensor *s) { this->mic_level_ = s; }
   void set_microphone_peak_sensor(sensor::Sensor *s) { this->mic_peak_ = s; }
@@ -171,6 +174,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   text_sensor::TextSensor *light_ts_{nullptr};
   text_sensor::TextSensor *stats_ts_{nullptr};
   text_sensor::TextSensor *flash_ts_{nullptr};
+  text_sensor::TextSensor *guard_ts_{nullptr};
+  BootGuardComponent *guard_{nullptr};
   text_sensor::TextSensor *patch_ts_{nullptr};
   sensor::Sensor *mic_level_{nullptr};
   sensor::Sensor *mic_peak_{nullptr};

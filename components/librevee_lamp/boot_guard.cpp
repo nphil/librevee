@@ -1,0 +1,129 @@
+#include "boot_guard.h"
+
+#ifdef USE_LIBRETINY
+
+#include <libretiny.h>
+
+#include "esphome/components/network/util.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
+
+// The guard needs the AmebaZ2 boot table and the two slot offsets the build was configured with.
+#if LT_RTL8720C && defined(FLASH_OTA1_OFFSET) && defined(FLASH_OTA2_OFFSET) && defined(FLASH_OTA1_LENGTH) && \
+    defined(FLASH_OTA2_LENGTH)
+#include <sdk_private.h>
+#define LIBREVEE_BOOT_GUARD_SUPPORTED 1
+static_assert(FLASH_OTA1_LENGTH == FLASH_OTA2_LENGTH, "boot guard: the two OTA slots must be the same size");
+#endif
+
+namespace esphome {
+namespace librevee_lamp {
+
+static const char *const TAG = "librevee_lamp.boot_guard";
+
+#ifdef LIBREVEE_BOOT_GUARD_SUPPORTED
+namespace {
+
+/// LibreTiny flash access. lt_flash_write programs without erasing (it can only clear bits), exactly
+/// what the guard's rules need.
+class LtFlash : public core::FlashIo {
+ public:
+  bool read(uint32_t offset, uint8_t *buf, size_t len) override { return lt_flash_read(offset, buf, len) == len; }
+  bool program(uint32_t offset, const uint8_t *data, size_t len) override {
+    return lt_flash_write(offset, data, len) == len;
+  }
+  bool erase_sector(uint32_t offset) override { return lt_flash_erase_block(offset); }
+};
+
+}  // namespace
+#endif
+
+void BootGuardComponent::set_status_(const char *text) {
+  if (this->status_ != text) {
+    this->status_ = text;
+    this->status_dirty_ = true;
+  }
+}
+
+void BootGuardComponent::setup() {
+#ifdef LIBREVEE_BOOT_GUARD_SUPPORTED
+  if (this->profile_ == nullptr) {
+    this->set_status_("inactive: no lamp model");
+    this->disable_loop();
+    return;
+  }
+  const fw_img_export_info_type_t *table = hal_flash_boot_stubs.fw_img_info_tbl_query();
+  if (table == nullptr) {
+    this->set_status_("inactive: no boot table");
+    this->disable_loop();
+    return;
+  }
+  core::BootInfo info;
+  info.start[1] = table->fw1_start_offset;
+  info.start[2] = table->fw2_start_offset;
+  info.valid[1] = table->fw1_valid != 0;
+  info.valid[2] = table->fw2_valid != 0;
+  info.loaded = table->loaded_fw_idx;
+
+  core::GuardConfig cfg;
+  cfg.max_failed = this->max_failed_;
+  cfg.start[1] = FLASH_OTA1_OFFSET;
+  cfg.start[2] = FLASH_OTA2_OFFSET;
+  cfg.slot_len = FLASH_OTA1_LENGTH;
+  cfg.window_end = this->profile_->flash_window_end;
+
+  this->flash_ = std::make_unique<LtFlash>();
+  this->guard_ = std::make_unique<core::BootGuard>(*this->flash_, cfg, info);
+  core::GuardState state = this->guard_->run();
+
+  char text[96];
+  this->guard_->describe(text, sizeof(text));
+  this->set_status_(text);
+  if (state == core::GuardState::ROLLED_BACK) {
+    // The guard has cleared this slot's header bit. Reset now: the boot stage picks the other slot.
+    ESP_LOGE(TAG, "%s; restarting into the other firmware", text);
+    arch_restart();
+  }
+  if (state == core::GuardState::ARMED)
+    this->confirm_at_ms_ = millis() + this->confirm_after_ms_;
+  else
+    this->disable_loop();
+#else
+  this->set_status_("inactive: this build has no AmebaZ2 boot table");
+  this->disable_loop();
+#endif
+}
+
+void BootGuardComponent::loop() {
+#ifdef LIBREVEE_BOOT_GUARD_SUPPORTED
+  if (this->guard_ == nullptr || this->guard_->state() != core::GuardState::ARMED)
+    return;
+  if (static_cast<int32_t>(millis() - this->confirm_at_ms_) < 0)
+    return;
+  if (this->require_wifi_ && !network::is_connected())
+    return;
+  if (this->guard_->confirm())
+    ESP_LOGI(TAG, "Boot confirmed healthy; the unconfirmed-boot count is reset");
+  else
+    ESP_LOGW(TAG, "Could not record the boot confirmation");
+  char text[96];
+  this->guard_->describe(text, sizeof(text));
+  this->set_status_(text);
+  this->disable_loop();
+#endif
+}
+
+void BootGuardComponent::dump_config() {
+  ESP_LOGCONFIG(TAG,
+                "Boot guard:\n"
+                "  Status: %s\n"
+                "  Rollback after: %u unconfirmed boots\n"
+                "  Boot is confirmed after: %u s%s",
+                this->status_.c_str(), static_cast<unsigned>(this->max_failed_),
+                static_cast<unsigned>(this->confirm_after_ms_ / 1000), this->require_wifi_ ? " with Wi-Fi up" : "");
+}
+
+}  // namespace librevee_lamp
+}  // namespace esphome
+
+#endif  // USE_LIBRETINY

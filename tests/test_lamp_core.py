@@ -451,3 +451,194 @@ def test_microphone_is_gated_and_switch_driven(core) -> None:
     out = script(core, "h60b0", *up, "micwant 1", *"\n".join(asks).split("\n"))
     assert out[2:].count("e2 01") == 5
     assert script(core, "h60b0", *up, "micwant 1", "t 100000", "gaveup")[-1].startswith("gaveup")
+
+
+# ---------------------------------------------------------------------------------------------
+# Boot guard (components/librevee_lamp/lamp_core.h, class BootGuard) against a fake flash
+# ---------------------------------------------------------------------------------------------
+
+SECTOR = 0x1000
+TYPE_OFFSET = 0xE8
+LAYOUTS = {
+    # flash size, slot 1, slot 2, slot length, end of the stock updater's write window (user data starts there)
+    "h6072": dict(flash=0x200000, s=(0xC000, 0xEC000), slot=0xE0000, window=0x1CC000),
+    "h60b0": dict(flash=0x400000, s=(0xC000, 0x1DC000), slot=0x1AC000, window=0x3AC000),
+}
+
+
+def guard_script(model: str, running: int = 2, k: int = 3, own_size: int = 0x8D000, other_valid: bool = True, other_key: int = 0x68) -> list[str]:
+    """Flash with sentinel bytes in everything the guard must never touch, ESPHome in `running`, stock in the other slot."""
+    lay = LAYOUTS[model]
+    s1, s2 = lay["s"]
+    own, other = lay["s"][running - 1], lay["s"][2 - running]
+    lines = [f"flash {lay['flash']:#x}", f"fill 0 0x77 {s1:#x}", f"fill {lay['window']:#x} 0x5A {lay['flash'] - lay['window']:#x}"]
+    gap = s2 - (s1 + lay["slot"])
+    if gap > 0:
+        lines.append(f"fill {s1 + lay['slot']:#x} 0x33 {gap:#x}")
+    lines += [
+        f"image {own:#x} {own_size:#x} 2 0x68 0x11 20700",
+        f"image {other:#x} 0xBC000 {2 if other_valid else 0} {other_key:#x} 0x22 20602",
+        f"info {running} {s1:#x} {s2:#x} 1 {1 if other_valid else 0}" if running == 1 else f"info {running} {s1:#x} {s2:#x} {1 if other_valid else 0} 1",
+        f"cfg {k} {s1:#x} {s2:#x} {lay['slot']:#x}",
+        "snap",
+    ]
+    return lines
+
+
+def guard(core, model: str, lines: list[str]) -> list[str]:
+    return core("guard", "\n".join(lines) + "\n", model)
+
+
+def changed_ranges(out: list[str]) -> list[tuple[int, int]]:
+    return [(int(a, 16), int(b, 16)) for tag, a, b in (line.split() for line in out if line.startswith("changed"))]
+
+
+def allowed_ranges(model: str, running: int) -> list[tuple[int, int]]:
+    lay = LAYOUTS[model]
+    own = lay["s"][running - 1]
+    end = own + lay["slot"]
+    return [(end - SECTOR, end), (own + TYPE_OFFSET, own + TYPE_OFFSET + 1)]
+
+
+def only_in(changed: list[tuple[int, int]], allowed: list[tuple[int, int]]) -> bool:
+    return all(any(lo <= a and b <= hi for lo, hi in allowed) for a, b in changed)
+
+
+def boots(out: list[str]) -> list[tuple[str, str, int]]:
+    rows = [line.split() for line in out if line.startswith("boot")]
+    return [(state, why, int(unconfirmed.split("=")[1])) for _, state, why, unconfirmed in rows]
+
+
+@pytest.mark.parametrize("model,running", [("h6072", 2), ("h6072", 1), ("h60b0", 2), ("h60b0", 1)])
+def test_guard_crash_loop_invalidates_only_its_own_header(core, model: str, running: int) -> None:
+    lay = LAYOUTS[model]
+    own = lay["s"][running - 1]
+    other = lay["s"][2 - running]
+    out = guard(core, model, guard_script(model, running, k=3) + ["boot", "text", "boot", "boot", "byte %#x" % (own + TYPE_OFFSET), "byte %#x" % (other + TYPE_OFFSET), "changed"])
+    assert boots(out) == [("ARMED", "NONE", 1), ("ARMED", "NONE", 2), ("ROLLED_BACK", "NONE", 3)]
+    assert "text armed: unconfirmed boot 1 of 3" in out
+    assert [line for line in out if line.startswith("byte")] == ["byte 00", "byte 02"]  # ours cleared, stock untouched
+    changed = changed_ranges(out)
+    assert changed and only_in(changed, allowed_ranges(model, running))  # nothing else in the 2 or 4 MiB moved
+    assert "violations 0" in out  # every write only cleared bits
+
+
+def test_guard_confirm_restarts_the_count(core) -> None:
+    out = guard(core, "h6072", guard_script("h6072", k=3) + ["boot", "boot", "confirm", "boot", "boot", "confirm", "boot", "text"])
+    assert [b[2] for b in boots(out)] == [1, 2, 1, 2, 1]
+    assert all(b[0] == "ARMED" for b in boots(out))
+    assert [line for line in out if line.startswith("confirm")] == ["confirm 1 CONFIRMED"] * 2
+    assert out[-1] == "text armed: unconfirmed boot 1 of 3"
+
+
+def test_guard_new_image_starts_a_fresh_count(core) -> None:
+    # Two unconfirmed boots, then a new image lands in the same slot (new signature, serial): its first boot counts 1.
+    own = LAYOUTS["h6072"]["s"][1]
+    out = guard(core, "h6072", guard_script("h6072", k=3) + ["boot", "boot", f"image {own:#x} 0x8D000 2 0x68 0x99 20701", "boot"])
+    assert [b[2] for b in boots(out)] == [1, 2, 1]
+
+
+def test_guard_ignores_stale_data_in_the_counter_sector(core) -> None:
+    own = LAYOUTS["h6072"]["s"][1]
+    counter = own + LAYOUTS["h6072"]["slot"] - SECTOR
+    out = guard(core, "h6072", guard_script("h6072") + [f"fill {counter:#x} 0x11 {SECTOR:#x}", "boot", "boot"])
+    assert [b[2] for b in boots(out)] == [1, 2]
+
+
+@pytest.mark.parametrize("model", ["h6072", "h60b0"])
+@pytest.mark.parametrize("stale", [False, True])
+def test_guard_survives_power_loss_at_every_write(core, model: str, stale: bool) -> None:
+    """Power fails during operation N of the first boot, for every N: no stray writes, and the loop still ends in a rollback."""
+    k = 3
+    own = LAYOUTS[model]["s"][1]
+    counter = own + LAYOUTS[model]["slot"] - SECTOR
+    for cut in range(1, 7):
+        pre = [f"fill {counter:#x} 0x11 {SECTOR:#x}"] if stale else []
+        out = guard(core, model, guard_script(model, k=k) + pre + [f"cut {cut}"] + ["boot"] * (k + 3) + ["changed"])
+        rows = boots(out)
+        rolled = [i for i, r in enumerate(rows) if r[0] == "ROLLED_BACK"]
+        assert rolled, (cut, rows)
+        assert k <= rolled[0] + 1 <= k + 2, (cut, rows)  # a torn boot may lose a count, never gain a rollback
+        assert only_in(changed_ranges(out), allowed_ranges(model, 2)), cut
+        assert "violations 0" in out, cut
+
+
+def test_guard_header_write_cut_is_retried(core) -> None:
+    # Power dies during the type-byte write itself: the byte is untouched and the next boot finishes the job.
+    own = LAYOUTS["h6072"]["s"][1]
+    out = guard(core, "h6072", guard_script("h6072", k=2) + ["boot", "cut 1", "boot", "byte %#x" % (own + TYPE_OFFSET), "boot", "byte %#x" % (own + TYPE_OFFSET)])
+    rows = boots(out)
+    assert rows[0][0] == "ARMED" and rows[1][0] == "ERROR"
+    assert rows[2][0] == "ROLLED_BACK"
+    assert [line for line in out if line.startswith("byte")] == ["byte 02", "byte 00"]
+
+
+def test_guard_refuses_when_there_is_nothing_to_fall_back_to(core) -> None:
+    # A LibreTiny OTA invalidated the old slot (type 0): another OTA would overwrite stock, so rolling back is impossible.
+    out = guard(core, "h6072", guard_script("h6072", other_valid=False) + ["boot", "boot", "boot", "boot", "changed"])
+    assert boots(out) == [("INERT", "NO_FALLBACK", 0)] * 4
+    assert changed_ranges(out) == []
+    # ROM says valid but the header carries a different key block: not the stock image we pair with.
+    out = guard(core, "h6072", guard_script("h6072", other_key=0x01) + ["boot", "boot", "boot", "changed"])
+    assert boots(out) == [("INERT", "NO_FALLBACK", 0)] * 3
+    assert changed_ranges(out) == []
+
+
+def test_guard_leaves_an_already_invalid_header_alone(core) -> None:
+    own = LAYOUTS["h6072"]["s"][1]
+    # The header byte is already 0 (for example after an earlier rollback) while the ROM table still says valid.
+    out = guard(core, "h6072", guard_script("h6072") + [f"fill {own + TYPE_OFFSET:#x} 0 1", "snap", "boot", "boot", "changed"])
+    assert boots(out) == [("INERT", "OWN_HEADER", 0)] * 2
+    assert changed_ranges(out) == []
+    # The ROM table itself says the running slot is invalid.
+    lines = guard_script("h6072")
+    out = guard(core, "h6072", lines[:-1] + ["info 2 0xC000 0xEC000 1 0", "snap", "boot", "changed"])
+    assert boots(out) == [("INERT", "OWN_HEADER", 0)]
+    assert changed_ranges(out) == []
+
+
+@pytest.mark.parametrize(
+    "model,extra,why",
+    [
+        # The ROM boot table disagrees with the configured offsets: our map of the flash is wrong.
+        ("h60b0", ["info 2 0xC000 0x1E0000 1 1"], "GEOMETRY"),
+        # A slot that runs past the stock updater's window would reach the Matter factory data at 0x3F8000.
+        ("h60b0", ["cfg 3 0xC000 0x1DC000 0x1D4000"], "GEOMETRY"),
+        # A slot that starts below the first application slot would reach the boot area and calibration.
+        ("h60b0", ["info 2 0x8000 0x1DC000 1 1", "cfg 3 0x8000 0x1DC000 0x1AC000"], "GEOMETRY"),
+        # Overlapping slots.
+        ("h6072", ["info 2 0xC000 0x10C000 1 1", "cfg 3 0xC000 0x10C000 0xE0000"], "GEOMETRY"),
+        # The running image fills its slot, so the last sector is image data, not free space.
+        ("h6072", ["image 0xEC000 0xE0000 2 0x68 0x11 20700"], "IMAGE_LAYOUT"),
+        # The running image ends inside the last sector of its slot: the counter would overwrite image data.
+        ("h6072", ["image 0xEC000 0xDF800 2 0x68 0x11 20700"], "IMAGE_LAYOUT"),
+        ("h60b0", ["image 0x1DC000 0x1AB800 2 0x68 0x11 20700"], "IMAGE_LAYOUT"),
+        # A header chain that points outside the slot.
+        ("h6072", ["fill 0xEC0E4 0xEE 4"], "IMAGE_LAYOUT"),
+        # Bad option.
+        ("h6072", ["cfg 1 0xC000 0xEC000 0xE0000"], "BAD_CONFIG"),
+    ],
+)
+def test_guard_refuses_regions_it_does_not_own(core, model: str, extra: list[str], why: str) -> None:
+    lines = guard_script(model, running=2)
+    out = guard(core, model, lines[:-1] + extra + ["snap", "boot", "boot", "boot", "boot", "changed"])
+    assert [b[:2] for b in boots(out)] == [("INERT", why)] * 4
+    assert changed_ranges(out) == []  # not one byte written or erased
+
+
+def test_guard_never_touches_h60b0_protected_flash(core) -> None:
+    # Factory data, user records and low flash hold sentinels; a full crash loop to rollback leaves them intact.
+    out = guard(core, "h60b0", guard_script("h60b0", running=2, k=4) + ["boot"] * 4 + ["changed"])
+    assert boots(out)[-1][0] == "ROLLED_BACK"
+    for a, b in changed_ranges(out):
+        assert 0x1DC000 <= a and b <= 0x1DC000 + 0x1AC000  # inside the running slot, so below 0x3AC000 and clear of Matter data at 0x3F8000
+
+
+def test_guard_log_wraps_without_forgetting_an_open_crash_loop(core) -> None:
+    # 1020 healthy boots fill the log to the brink, then a crash loop straddles the erase: still 5 boots to rollback.
+    healthy = ["boot", "confirm"] * 1020
+    out = guard(core, "h6072", guard_script("h6072", k=5) + healthy + ["boot"] * 5)
+    tail = boots(out)[-5:]
+    assert [t[2] for t in tail] == [1, 2, 3, 4, 5]
+    assert [t[0] for t in tail] == ["ARMED"] * 4 + ["ROLLED_BACK"]
+    assert all(t[0] == "ARMED" for t in boots(out)[:-1])

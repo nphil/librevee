@@ -80,11 +80,14 @@ struct Profile {
   bool zones;                  // ripple / side / bottom zones with the two-of-three rule
   bool identity_first;         // boot order: 81 before 82 (Lyra); false: 82 + B3 query, then 81
   const char *wifi_hard;       // default Wi-Fi hardware version told to the controller
+  uint32_t flash_window_end;   // first flash offset after the stock updater's slot write window (boot guard bound)
 };
 
 // Lyra: docs/devices/h6072-wifi.md. Uplighter: docs/devices/h60b0-wifi.md and h60b0-light-controller.md.
-static constexpr Profile PROFILE_H6072{"h6072", "H6072", 2000, 9000, 16, 3, false, true, "1.02.00"};
-static constexpr Profile PROFILE_H60B0{"h60b0", "H60B0", 2700, 6500, 9, 5, true, false, "1.04.01"};
+// flash_window_end: the stock updater accepts slot writes only below it (H6072 0x1CC000, observed in
+// FUN_9b029c8c; H60B0 0x3AC000, observed at 0x9b0322bc). User data starts there; the boot guard never writes at or above it.
+static constexpr Profile PROFILE_H6072{"h6072", "H6072", 2000, 9000, 16, 3, false, true, "1.02.00", 0x1CC000};
+static constexpr Profile PROFILE_H60B0{"h60b0", "H60B0", 2700, 6500, 9, 5, true, false, "1.04.01", 0x3AC000};
 
 inline const Profile *profile_by_name(const char *name) {
   if (name == nullptr)
@@ -1419,6 +1422,404 @@ class MicControl {
   uint8_t tries_{0};
   uint8_t max_reports_per_s_{0};
   uint32_t last_ms_{0};
+};
+
+// --- boot guard ------------------------------------------------------------------------------
+//
+// Counts boots that were never confirmed as healthy, in one sector of flash that belongs to the
+// running slot. After max_failed such boots in a row it clears one bit of its OWN slot's image
+// header (the type byte at +0xE8, the same byte LibreTiny's lt_ota_image_invalidate() clears), so
+// the boot stage no longer sees a valid image there and picks the other slot (the stock firmware).
+//
+// Rules the code enforces, each covered by tests/test_lamp_core.py:
+//   * It only ever writes (a) inside the counter sector, the last 4 KiB sector of the running slot
+//     and above the image's end, and (b) the one type byte of the running slot's header. Everything
+//     else is refused: the other slot, anything below the first slot or at/above the stock
+//     updater's window end (this keeps the H60B0 factory data and the Wi-Fi/user records out of reach).
+//   * Every write only clears bits (flash program without erase) and is checked against the old
+//     contents first. Erase is used only on the counter sector.
+//   * It does nothing (INERT) unless the ROM boot table agrees with the configured slot offsets and
+//     marks both slots valid, and both headers carry the same key block. A guard that cannot help
+//     never writes.
+// Layout of the counter sector: word 0 magic, word 1 fingerprint of the running image (a new
+// image starts a fresh count), then one word per boot: FREE (unused), STARTED (boot began),
+// CONFIRMED (boot proved healthy; written over the STARTED word). Any other value counts as STARTED.
+
+static constexpr uint32_t GUARD_SECTOR = 0x1000;
+static constexpr uint32_t GUARD_WORDS = GUARD_SECTOR / 4;
+static constexpr uint32_t GUARD_FIRST_ENTRY = 2;
+static constexpr uint32_t GUARD_MAGIC = 0x4456474C;  // bytes "LGVD"
+static constexpr uint32_t GUARD_FREE = 0xFFFFFFFFu;
+static constexpr uint32_t GUARD_STARTED = 0xFFFFFFFEu;
+static constexpr uint32_t GUARD_CONFIRMED = 0xFFFFFFFCu;
+static constexpr uint8_t GUARD_MIN_FAILED = 2;
+static constexpr uint8_t GUARD_MAX_FAILED = 20;
+
+// AmebaZ2 image header geometry (docs/devices/esphome-lamps.md, "How the boot stage chooses a slot").
+static constexpr uint32_t IMG_KEY_OFFSET = 0x20;   // 32-byte key block, identical in stock and ESPHome images
+static constexpr uint32_t IMG_KEY_LEN = 32;
+static constexpr uint32_t IMG_FIRST_HDR = 0xE0;    // first sub-image header
+static constexpr uint32_t IMG_HDR_LEN = 0x60;
+static constexpr uint32_t IMG_TYPE_OFFSET = 0xE8;  // 0x02 = valid image; LibreTiny clears it to invalidate
+static constexpr uint32_t IMG_SERIAL_OFFSET = 0xF4;
+static constexpr uint8_t IMG_TYPE_VALID = 0x02;
+static constexpr uint32_t IMG_HASH_LEN = 32;
+static constexpr uint32_t IMG_TAIL_MARGIN = 0x100;  // stock tail is 36 bytes; keep a wide margin
+static constexpr int IMG_MAX_SUB = 8;
+
+/// Flash access the guard needs. Reads and programs are byte exact; a program may only clear bits.
+class FlashIo {
+ public:
+  virtual ~FlashIo() = default;
+  virtual bool read(uint32_t offset, uint8_t *buf, size_t len) = 0;
+  virtual bool program(uint32_t offset, const uint8_t *data, size_t len) = 0;
+  virtual bool erase_sector(uint32_t offset) = 0;  // one 4 KiB sector, offset sector aligned
+};
+
+/// What the boot stage told the application (LibreTiny fw_img_info_tbl_query()). Index 1 or 2.
+struct BootInfo {
+  uint32_t start[3]{0, 0, 0};
+  bool valid[3]{false, false, false};
+  uint8_t loaded{0};
+};
+
+struct GuardConfig {
+  uint8_t max_failed{12};
+  uint32_t start[3]{0, 0, 0};   // configured slot offsets (yaml board_flash ota1 / ota2)
+  uint32_t slot_len{0};
+  uint32_t window_start{0xC000};
+  uint32_t window_end{0};
+};
+
+enum class GuardState : uint8_t { NOT_RUN, INERT, ARMED, CONFIRMED, ROLLED_BACK, ERROR };
+enum class GuardWhy : uint8_t { NONE, BAD_CONFIG, GEOMETRY, OWN_HEADER, NO_FALLBACK, IMAGE_LAYOUT, FLASH };
+
+inline uint32_t le32(const uint8_t *p) {
+  return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
+         static_cast<uint32_t>(p[3]) << 24;
+}
+
+inline void put_le32(uint8_t *p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v);
+  p[1] = static_cast<uint8_t>(v >> 8);
+  p[2] = static_cast<uint8_t>(v >> 16);
+  p[3] = static_cast<uint8_t>(v >> 24);
+}
+
+class BootGuard {
+ public:
+  BootGuard(FlashIo &io, const GuardConfig &cfg, const BootInfo &info) : io_(io), cfg_(cfg), info_(info) {}
+
+  /// Once per boot, as early as possible. ROLLED_BACK means the caller must reset the chip now.
+  GuardState run() {
+    this->state_ = GuardState::INERT;
+    const GuardConfig &c = this->cfg_;
+    if (c.max_failed < GUARD_MIN_FAILED || c.max_failed > GUARD_MAX_FAILED || c.slot_len < 0x10000 ||
+        c.slot_len % GUARD_SECTOR != 0 || c.start[1] % GUARD_SECTOR != 0 || c.start[2] % GUARD_SECTOR != 0 ||
+        c.window_start % GUARD_SECTOR != 0 || c.window_end <= c.window_start)
+      return this->inert_(GuardWhy::BAD_CONFIG);
+
+    // The boot table must agree with the configured offsets, or our map of the flash is wrong.
+    uint8_t loaded = this->info_.loaded;
+    if ((loaded != 1 && loaded != 2) || this->info_.start[1] != c.start[1] || this->info_.start[2] != c.start[2])
+      return this->inert_(GuardWhy::GEOMETRY);
+    uint8_t other = static_cast<uint8_t>(3 - loaded);
+    this->own_ = c.start[loaded];
+    uint32_t other_start = c.start[other];
+    uint64_t own_end = static_cast<uint64_t>(this->own_) + c.slot_len;
+    uint64_t other_end = static_cast<uint64_t>(other_start) + c.slot_len;
+    bool inside = this->own_ >= c.window_start && own_end <= c.window_end && other_start >= c.window_start &&
+                  other_end <= c.window_end;
+    bool apart = own_end <= other_start || other_end <= this->own_;
+    if (!inside || !apart)
+      return this->inert_(GuardWhy::GEOMETRY);
+    this->own_len_ = c.slot_len;
+
+    if (!this->info_.valid[loaded])
+      return this->inert_(GuardWhy::OWN_HEADER);
+    if (!this->info_.valid[other])
+      return this->inert_(GuardWhy::NO_FALLBACK);
+
+    // Both headers: type byte 0x02 and the same key block (a stock image next to our own).
+    uint8_t own_type = 0, other_type = 0;
+    uint8_t own_key[IMG_KEY_LEN], other_key[IMG_KEY_LEN];
+    if (!this->io_.read(this->own_ + IMG_TYPE_OFFSET, &own_type, 1) ||
+        !this->io_.read(other_start + IMG_TYPE_OFFSET, &other_type, 1) ||
+        !this->io_.read(this->own_ + IMG_KEY_OFFSET, own_key, IMG_KEY_LEN) ||
+        !this->io_.read(other_start + IMG_KEY_OFFSET, other_key, IMG_KEY_LEN))
+      return this->inert_(GuardWhy::FLASH);
+    if (own_type != IMG_TYPE_VALID)
+      return this->inert_(GuardWhy::OWN_HEADER);
+    if (other_type != IMG_TYPE_VALID || memcmp(own_key, other_key, IMG_KEY_LEN) != 0)
+      return this->inert_(GuardWhy::NO_FALLBACK);
+
+    // The counter sector is the last sector of our slot and must lie above the image.
+    uint32_t image_end = 0;
+    if (!this->image_end_(image_end))
+      return this->inert_(GuardWhy::IMAGE_LAYOUT);
+    uint32_t counter = static_cast<uint32_t>(own_end) - GUARD_SECTOR;
+    if (image_end > counter)
+      return this->inert_(GuardWhy::IMAGE_LAYOUT);
+    this->counter_ = counter;
+    this->counter_set_ = true;
+
+    uint8_t head[36];
+    if (!this->io_.read(this->own_, head, 32) || !this->io_.read(this->own_ + IMG_SERIAL_OFFSET, head + 32, 4))
+      return this->inert_(GuardWhy::FLASH);
+    uint32_t fingerprint = 2166136261u;  // FNV-1a over the 32-byte signature and the serial
+    for (uint8_t b : head)
+      fingerprint = (fingerprint ^ b) * 16777619u;
+
+    uint32_t frontier = 0, streak = 0;
+    int scan = this->scan_(fingerprint, frontier, streak);
+    if (scan < 0)
+      return this->fail_(GuardWhy::FLASH);
+    if (scan != SCAN_OK) {
+      // Blank, foreign or damaged: start a new count. The sector is ours and above the image.
+      streak = 0;
+      if (!this->init_sector_(fingerprint, 0, frontier, scan != SCAN_BLANK))
+        return this->fail_(GuardWhy::FLASH);
+    }
+    this->streak_ = streak + 1;
+    if (this->streak_ >= c.max_failed)
+      return this->roll_back_();
+
+    if (frontier >= GUARD_WORDS) {
+      // Full: erase and carry the open streak over so a crash loop is never forgotten.
+      if (!this->init_sector_(fingerprint, streak, frontier, true))
+        return this->fail_(GuardWhy::FLASH);
+    }
+    if (!this->put_word_(frontier, GUARD_STARTED))
+      return this->fail_(GuardWhy::FLASH);
+    this->last_ = frontier;
+    this->state_ = GuardState::ARMED;
+    return this->state_;
+  }
+
+  /// The boot proved healthy: mark it, so the count of unconfirmed boots restarts.
+  bool confirm() {
+    if (this->state_ != GuardState::ARMED)
+      return false;
+    if (!this->put_word_(this->last_, GUARD_CONFIRMED)) {
+      this->fail_(GuardWhy::FLASH);
+      return false;
+    }
+    this->streak_ = 0;
+    this->state_ = GuardState::CONFIRMED;
+    return true;
+  }
+
+  GuardState state() const { return this->state_; }
+  GuardWhy why() const { return this->why_; }
+  uint32_t unconfirmed_boots() const { return this->streak_; }
+  uint8_t max_failed() const { return this->cfg_.max_failed; }
+
+  /// One short line for the log and the status text sensor.
+  void describe(char *out, size_t cap) const {
+    switch (this->state_) {
+      case GuardState::NOT_RUN:
+        snprintf(out, cap, "not run");
+        break;
+      case GuardState::ARMED:
+        snprintf(out, cap, "armed: unconfirmed boot %u of %u", static_cast<unsigned>(this->streak_),
+                 static_cast<unsigned>(this->cfg_.max_failed));
+        break;
+      case GuardState::CONFIRMED:
+        snprintf(out, cap, "armed: boot confirmed");
+        break;
+      case GuardState::ROLLED_BACK:
+        snprintf(out, cap, "rolled back after %u unconfirmed boots", static_cast<unsigned>(this->streak_));
+        break;
+      case GuardState::ERROR:
+        snprintf(out, cap, "error: %s", why_text(this->why_));
+        break;
+      default:
+        snprintf(out, cap, "inactive: %s", why_text(this->why_));
+        break;
+    }
+  }
+
+  static const char *why_text(GuardWhy why) {
+    switch (why) {
+      case GuardWhy::BAD_CONFIG:
+        return "bad configuration";
+      case GuardWhy::GEOMETRY:
+        return "flash map does not match the boot table";
+      case GuardWhy::OWN_HEADER:
+        return "running image header is not valid";
+      case GuardWhy::NO_FALLBACK:
+        return "no valid other image to fall back to";
+      case GuardWhy::IMAGE_LAYOUT:
+        return "image layout not understood or too large";
+      case GuardWhy::FLASH:
+        return "flash access failed";
+      default:
+        return "none";
+    }
+  }
+
+ private:
+  static constexpr int SCAN_OK = 0;
+  static constexpr int SCAN_BLANK = 1;
+  static constexpr int SCAN_STALE = 2;
+
+  GuardState inert_(GuardWhy why) {
+    this->why_ = why;
+    this->state_ = GuardState::INERT;
+    return this->state_;
+  }
+
+  GuardState fail_(GuardWhy why) {
+    this->why_ = why;
+    this->state_ = GuardState::ERROR;
+    return this->state_;
+  }
+
+  /// The only two places the guard may write.
+  bool allowed_(uint32_t offset, size_t len) const {
+    if (!this->counter_set_ || len == 0)
+      return false;
+    uint64_t end = static_cast<uint64_t>(offset) + len;
+    if (offset < this->cfg_.window_start || end > this->cfg_.window_end)
+      return false;
+    bool in_counter = offset >= this->counter_ && end <= static_cast<uint64_t>(this->counter_) + GUARD_SECTOR;
+    bool is_type_byte = offset == this->own_ + IMG_TYPE_OFFSET && len == 1;
+    return in_counter || is_type_byte;
+  }
+
+  bool program_(uint32_t offset, const uint8_t *data, size_t len) {
+    if (!this->allowed_(offset, len))
+      return false;
+    uint8_t old[GUARD_SECTOR / 16];
+    if (len > sizeof(old) || !this->io_.read(offset, old, len))
+      return false;
+    for (size_t i = 0; i < len; i++) {
+      if ((old[i] & data[i]) != data[i])  // would need a 0 -> 1 change: only an erase can do that
+        return false;
+    }
+    if (!this->io_.program(offset, data, len))
+      return false;
+    uint8_t back[GUARD_SECTOR / 16];
+    return this->io_.read(offset, back, len) && memcmp(back, data, len) == 0;
+  }
+
+  bool erase_counter_() {
+    if (!this->counter_set_ || this->counter_ < this->cfg_.window_start ||
+        static_cast<uint64_t>(this->counter_) + GUARD_SECTOR > this->cfg_.window_end)
+      return false;
+    return this->io_.erase_sector(this->counter_);
+  }
+
+  bool put_word_(uint32_t index, uint32_t value) {
+    uint8_t b[4];
+    put_le32(b, value);
+    return this->program_(this->counter_ + index * 4, b, 4);
+  }
+
+  /// Write the header plus `open` STARTED entries, erasing first unless the sector is already blank.
+  /// `next` = first free entry.
+  bool init_sector_(uint32_t fingerprint, uint32_t open, uint32_t &next, bool erase) {
+    if (open > GUARD_MAX_FAILED || (erase && !this->erase_counter_()))
+      return false;
+    uint8_t b[4 * (GUARD_FIRST_ENTRY + GUARD_MAX_FAILED)];
+    put_le32(b, GUARD_MAGIC);
+    put_le32(b + 4, fingerprint);
+    for (uint32_t i = 0; i < open; i++)
+      put_le32(b + 4 * (GUARD_FIRST_ENTRY + i), GUARD_STARTED);
+    if (!this->program_(this->counter_, b, 4 * (GUARD_FIRST_ENTRY + open)))
+      return false;
+    next = GUARD_FIRST_ENTRY + open;
+    return true;
+  }
+
+  /// 0 valid log (frontier and streak set), 1 blank, 2 stale / foreign / damaged, -1 flash error.
+  int scan_(uint32_t fingerprint, uint32_t &frontier, uint32_t &streak) {
+    uint8_t chunk[256];
+    bool all_free = true, magic_ok = false, fp_ok = false, seen_free = false, corrupt = false;
+    frontier = GUARD_WORDS;
+    streak = 0;
+    for (uint32_t base = 0; base < GUARD_WORDS; base += sizeof(chunk) / 4) {
+      if (!this->io_.read(this->counter_ + base * 4, chunk, sizeof(chunk)))
+        return -1;
+      for (uint32_t k = 0; k < sizeof(chunk) / 4; k++) {
+        uint32_t idx = base + k;
+        uint32_t v = le32(chunk + 4 * k);
+        if (v != GUARD_FREE)
+          all_free = false;
+        if (idx == 0) {
+          magic_ok = v == GUARD_MAGIC;
+        } else if (idx == 1) {
+          fp_ok = v == fingerprint;
+        } else if (magic_ok && fp_ok) {
+          if (v == GUARD_FREE) {
+            if (!seen_free) {
+              seen_free = true;
+              frontier = idx;
+            }
+          } else if (seen_free) {
+            corrupt = true;  // a used word after a free one: not a log this code wrote
+          } else if (v == GUARD_CONFIRMED) {
+            streak = 0;
+          } else {
+            streak++;
+          }
+        }
+      }
+    }
+    if (all_free)
+      return SCAN_BLANK;
+    if (!magic_ok || !fp_ok || corrupt)
+      return SCAN_STALE;
+    return SCAN_OK;
+  }
+
+  /// End of the running image as a flash offset: the last sub-image's hash plus the tail, rounded
+  /// up. Walks the header chain the way tools/prepare_esphome_ota.py does; anything unexpected refuses.
+  bool image_end_(uint32_t &end) {
+    uint32_t hdr = IMG_FIRST_HDR;
+    for (int i = 0; i < IMG_MAX_SUB; i++) {
+      uint8_t h[8];
+      if (static_cast<uint64_t>(hdr) + IMG_HDR_LEN > this->own_len_ || !this->io_.read(this->own_ + hdr, h, 8))
+        return false;
+      uint32_t len = le32(h), next = le32(h + 4);
+      uint64_t sub_end = static_cast<uint64_t>(hdr) + IMG_HDR_LEN + len + IMG_HASH_LEN;
+      if (sub_end > this->own_len_)
+        return false;
+      if (next == 0 || next == 0xFFFFFFFFu) {
+        uint64_t total = sub_end + IMG_TAIL_MARGIN;
+        total = (total + GUARD_SECTOR - 1) / GUARD_SECTOR * GUARD_SECTOR;
+        if (total > this->own_len_)
+          return false;
+        end = this->own_ + static_cast<uint32_t>(total);
+        return true;
+      }
+      if (static_cast<uint64_t>(hdr) + next <= hdr || static_cast<uint64_t>(hdr) + next >= 0xFFFFFFFFull)
+        return false;
+      hdr += next;
+    }
+    return false;
+  }
+
+  GuardState roll_back_() {
+    // Last look at the two things that make this safe, then clear the single bit.
+    uint8_t zero = 0x00;
+    if (!this->program_(this->own_ + IMG_TYPE_OFFSET, &zero, 1))
+      return this->fail_(GuardWhy::FLASH);
+    this->state_ = GuardState::ROLLED_BACK;
+    return this->state_;
+  }
+
+  FlashIo &io_;
+  GuardConfig cfg_;
+  BootInfo info_;
+  GuardState state_{GuardState::NOT_RUN};
+  GuardWhy why_{GuardWhy::NONE};
+  uint32_t own_{0};
+  uint32_t own_len_{0};
+  uint32_t counter_{0};
+  bool counter_set_{false};
+  uint32_t last_{0};
+  uint32_t streak_{0};
 };
 
 }  // namespace core
