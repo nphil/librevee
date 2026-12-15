@@ -9,6 +9,7 @@ Static analysis of the stock firmware and the Govee app for two lamps, done 2026
 | [`h60b0-light-controller.md`](h60b0-light-controller.md) | H60B0 light controller (Freqchip FR801xH BLE SoC): LED outputs, ripple motor, buttons, command frames, effects, Bluetooth, its own update |
 | [`govee-ha-integration.md`](govee-ha-integration.md) | The `lasswellt/govee-homeassistant` integration (v2026.12.1) that currently runs the lamps: what it sends, where scenes, DIY and snapshots come from, quirks to copy or avoid |
 | [`govee-app.md`](govee-app.md) | Govee Home 7.8.10: Bluetooth encryption and update sequence (decoded from a capture), state read-back, scene data sources, firmware endpoints, feature inventory |
+| [`unused-hardware.md`](unused-hardware.md) | What each lamp's hardware can do that the integration does not expose (ripple direction, on-lamp wake/sleep/timers, gradient, mic, buttons, Matter, sensors): evidence, how to expose it, value, risk, ranked shortlist |
 
 How the firmware images were obtained: [`../protocol.md`](../protocol.md#6-getting-a-devices-stock-wi-fi-firmware-read-only). The images and the raw capture are local only (`firmware/`, `captures/`), never committed.
 
