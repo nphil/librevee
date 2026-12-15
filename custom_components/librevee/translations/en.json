@@ -43,7 +43,7 @@
       },
       "ai": {
         "title": "AI looks",
-        "description": "Lets the Librevee light card ask a model to design looks. Without this, looks are made by built-in rules and nothing leaves your home. Pick a Home Assistant AI Task entity, or a conversation agent (for example a local llama.cpp model). Choose a conversation agent that has \"Control Home Assistant\" switched OFF: with it on, a model could in theory act on your devices from the text it is sent. Our prompt forbids that and an agent that acts is refused, but only switching the option off guarantees it. Photos become palettes inside Librevee: no image is sent to the model. The OpenAI-compatible server fields at the bottom are for advanced use. Saving sends one small test request.",
+        "description": "Lets the Librevee light card ask a model to design looks. Without this, looks are made by built-in rules and nothing leaves your home. Pick a Home Assistant AI Task entity, or a conversation agent (for example a local llama.cpp model). Choose a conversation agent that has \"Control Home Assistant\" switched OFF: with it on, a model could in theory act on your devices from the text it is sent. Our prompt forbids that, but only switching the option off guarantees it. Photos become palettes inside Librevee: no image is sent to the model. The OpenAI-compatible server fields at the bottom are for advanced use. Saving sends one small test request. {control_warning}",
         "data": {
           "ai_kind": "Provider",
           "ai_base_url": "Advanced: server address (OpenAI-compatible, ending in /v1)",
@@ -75,7 +75,7 @@
     "step": {
       "init": {
         "title": "Librevee options",
-        "description": "Hub: local MQTT broker, HTTP OTA endpoint, card-only mode. Lamp: how often the lamp is asked for its state. AI looks: the model behind the light card's AI looks (an AI Task entity or a conversation agent with \"Control Home Assistant\" switched off; an OpenAI-compatible server is advanced); saving sends one small test request.",
+        "description": "Hub: local MQTT broker, HTTP OTA endpoint, card-only mode. Lamp: how often the lamp is asked for its state. AI looks: the model behind the light card's AI looks (an AI Task entity or a conversation agent with \"Control Home Assistant\" switched off; an OpenAI-compatible server is advanced); saving sends one small test request. {control_warning}",
         "data": {
           "enable_mqtt_hub": "Enable local MQTT hub",
           "mqtt_host": "MQTT bind address",

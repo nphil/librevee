@@ -7,8 +7,9 @@ A conversation agent is built for talking, so three things differ from the other
   examples and a repair request, goes in as one text;
 * the answer is text: the first JSON object in it is used, and `<think>` blocks are dropped;
 * an agent with "Control Home Assistant" switched on can act on devices. Our prompt tells it
-  not to, and an answer that says it did something is refused, but that is not a guarantee.
-  The settings page tells the user to pick an agent without that option.
+  not to, which is not a guarantee, so the settings page and `ai/status` warn when the agent's
+  `supported_features` has CONTROL. The reply's `response_type` says nothing about this: agents
+  without control also answer plain text with `action_done`, so it is not used.
 """
 
 from __future__ import annotations
@@ -28,8 +29,19 @@ from .base import Completion, Provider, ProviderError, parse_model_json
 
 _LOGGER = logging.getLogger(__name__)
 
+CONTROL = 1  # ConversationEntityFeature.CONTROL (a plain number: the enum needs the whole component)
+BUILT_IN_AGENT = "conversation.home_assistant"  # answers commands only, never JSON
+
 _THINK = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
 _LABELS = {"system": "", "user": "REQUEST:\n", "assistant": "YOUR ANSWER:\n"}
+
+
+def has_control(hass: HomeAssistant, entity_id: str) -> bool | None:
+    """True when the agent can control Home Assistant, None when the entity is not known."""
+    state = hass.states.get(entity_id)
+    if state is None:
+        return None
+    return bool(int(state.attributes.get("supported_features") or 0) & CONTROL)
 
 
 def flatten(messages: list[dict[str, Any]]) -> str:
@@ -46,6 +58,11 @@ class HaConversationProvider(Provider):
         self._hass = hass
         self._s = settings
         self.local = settings.local
+        self._warned = False
+
+    @property
+    def control(self) -> bool | None:
+        return has_control(self._hass, self._s.entity_id)
 
     async def async_complete(
         self,
@@ -59,6 +76,13 @@ class HaConversationProvider(Provider):
         if image:
             raise ProviderError("ai_error", "a conversation agent cannot take photos")
         started = time.monotonic()
+        if self.control and not self._warned:
+            self._warned = True
+            _LOGGER.warning(
+                "The conversation agent %s can control Home Assistant. Librevee only asks it for colours, "
+                "but an agent with 'Control Home Assistant' switched off is safer.",
+                self._s.entity_id,
+            )
         try:
             async with asyncio.timeout(self._s.timeout):
                 reply = await self._hass.services.async_call(
@@ -86,16 +110,6 @@ class HaConversationProvider(Provider):
         speech = ((response.get("speech") or {}).get("plain") or {}).get("speech") or ""
         if kind == "error":
             raise ProviderError("ai_error", speech or "the conversation agent reported an error")
-        if kind == "action_done":
-            _LOGGER.warning(
-                "The conversation agent %s acted on Home Assistant instead of answering with a look. "
-                "Use an agent with 'Control Home Assistant' switched off.",
-                self._s.entity_id,
-            )
-            raise ProviderError(
-                "ai_agent_acted",
-                "the conversation agent tried to control a device; use an agent with 'Control Home Assistant' off",
-            )
         return speech
 
     async def async_test(self) -> dict[str, Any]:
