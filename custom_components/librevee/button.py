@@ -20,7 +20,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up the lamp buttons (the heater has none)."""
     lamp = entry.runtime_data
-    if isinstance(lamp, LibreveeLamp):
+    if isinstance(lamp, LibreveeLamp) and not lamp.model.basic:
         async_add_entities([LampRefreshScenes(lamp)])
 
 

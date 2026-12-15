@@ -67,7 +67,7 @@ H7131 (RTL8720CF, ESPHome + LibreTiny)
 
 ---
 
-## Govee LAN Lamps (H6072, H60B0)
+## Govee LAN Lamps (H6072, H60B0, H6095)
 
 Lamps use a third path that needs no firmware change: Govee's LAN API over UDP, one config entry per lamp, handled by the same `librevee` integration.
 

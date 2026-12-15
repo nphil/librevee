@@ -162,6 +162,10 @@ def _lamp_service(method: str) -> Callable[[Entity, ServiceCall], Awaitable[None
             raise ServiceValidationError(
                 f"{entity.entity_id} is not a lamp light; this service only works on Govee lamp lights"
             )
+        if entity.lamp.model.basic:
+            raise ServiceValidationError(
+                f"{entity.lamp.sku} is an untested model: only power, brightness and colour work, so librevee.{method[6:]} is off"
+            )
         if not _first_for_lamp(call, entity.lamp):
             return
         data = {k: v for k, v in call.data.items() if k not in cv.ENTITY_SERVICE_FIELDS}
@@ -240,6 +244,10 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
 
     def __init__(self, lamp: LibreveeLamp) -> None:
         super().__init__(lamp, "light", None)
+        if lamp.model.basic:  # power, brightness and colour only (no scenes or effects)
+            self._attr_supported_features = LightEntityFeature(0)
+        if not lamp.model.colour_temp:
+            self._attr_supported_color_modes = {ColorMode.RGB}
         self._attr_min_color_temp_kelvin = lamp.model.min_kelvin
         self._attr_max_color_temp_kelvin = lamp.model.max_kelvin
         # The H6072 reports power/brightness/colour; the H60B0 does not, so it is "last set".
@@ -255,19 +263,21 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
 
     @property
     def color_mode(self) -> ColorMode:
+        if not self.lamp.model.colour_temp:
+            return ColorMode.RGB
         return ColorMode.COLOR_TEMP if self.lamp.state.kelvin else ColorMode.RGB
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
-        return None if self.lamp.state.kelvin else self.lamp.state.rgb
+        return None if self.color_mode is ColorMode.COLOR_TEMP else self.lamp.state.rgb
 
     @property
     def color_temp_kelvin(self) -> int | None:
-        return self.lamp.state.kelvin
+        return self.lamp.state.kelvin if self.lamp.model.colour_temp else None
 
     @property
-    def effect_list(self) -> list[str]:
-        return self.lamp.catalogue.names
+    def effect_list(self) -> list[str] | None:
+        return None if self.lamp.model.basic else self.lamp.catalogue.names
 
     @property
     def effect(self) -> str | None:
@@ -277,6 +287,8 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         s = self.lamp.state
+        if self.lamp.model.basic:
+            return {"state_source": "devStatus", "experimental": not self.lamp.model.verified}
         attrs: dict[str, Any] = {
             "state_source": "last_set" if self.lamp.model.zones else "devStatus",
             "active_look": s.active and {"kind": s.active["kind"], "name": s.active["name"]},
