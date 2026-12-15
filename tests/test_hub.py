@@ -224,12 +224,14 @@ class TestLibreveeHubEndToEnd(unittest.IsolatedAsyncioTestCase):
                 }
 
                 # DeviceInfo checks
+                # HA 2026.12 hands out a dataclass and flags item access; older HA a dict
                 dinfo = climate.device_info
-                self.assertEqual(dinfo["identifiers"], {(DOMAIN, dev_id)})
-                self.assertEqual(dinfo["manufacturer"], "Govee")
-                self.assertEqual(dinfo["model"], "H7131")
-                self.assertEqual(dinfo["sw_version"], "1.00.30")
-                self.assertEqual(dinfo["name"], "Govee H7131")
+                info = (lambda key: dinfo[key]) if isinstance(dinfo, dict) else (lambda key: getattr(dinfo, key))
+                self.assertEqual(info("identifiers"), {(DOMAIN, dev_id)})
+                self.assertEqual(info("manufacturer"), "Govee")
+                self.assertEqual(info("model"), "H7131")
+                self.assertEqual(info("sw_version"), "1.00.30")
+                self.assertEqual(info("name"), "Govee H7131")
 
                 # Entity state checks
                 self.assertTrue(climate.available)

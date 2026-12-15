@@ -17,7 +17,7 @@ Librevee is an extensible local Govee platform built for Home Assistant. It libe
 | **H60B0** | Govee Uplighter floor lamp | Stock firmware, Govee LAN API (see [`docs/lamps.md`](docs/lamps.md)) | Supported (LAN) |
 | *More coming* | Ambient lights, fans, and additional heaters | Modular layout (`components/librevee_<model>/`, `esphome/`, `custom_components/librevee/`) | Extensible platform |
 
-**Lamps (H6072, H60B0)** need no flashing: switch on *LAN Control* in the Govee app, then **Add integration → Librevee → Govee LAN lamp**. You get the light, scenes (cached, work offline), saved looks, segment control, and for the H60B0 the ripple/side/bottom zones. Details, entity list, services and what is still unverified: [`docs/lamps.md`](docs/lamps.md).
+**Lamps (H6072, H60B0)** need no flashing: switch on *LAN Control* in the Govee app, then **Add integration → Librevee → Govee LAN lamp**. You get the light, scenes (cached, work offline), saved looks, segment control, and for the H60B0 the ripple/side/bottom zones. Optional: **AI looks** (add "AI looks" from the same menu to use your own model; without it, built-in rules design the looks) and a palette gallery for the Librevee light card. Details, entity list, services and what is still unverified: [`docs/lamps.md`](docs/lamps.md).
 
 ---
 

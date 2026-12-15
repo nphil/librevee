@@ -22,7 +22,9 @@ from homeassistant.loader import async_get_integration
 
 from .const import (
     CARD_ASSET_BASE,
+    CARD_LIGHT_URL,
     CARD_URL,
+    CONF_AI,
     CONF_DEVICE_ID,
     CONF_ENABLE_MQTT_HUB,
     CONF_ENABLE_OTA_ENDPOINT,
@@ -39,6 +41,12 @@ from .const import (
     DEFAULT_MQTT_PORT,
     DOMAIN,
 )
+from .ai import DATA_KEY as AI_DATA_KEY, AiManager
+from .ai.providers import AiSettings
+from .ai.ws_api import async_register as async_register_ai_api
+from .effects.ws_api import async_register as async_register_effects_api
+from .palettes import DATA_KEY as PALETTES_DATA_KEY, PaletteManager
+from .palettes.ws_api import async_register as async_register_palettes_api
 from .hub import LibreveeHub
 from .lamp import LibreveeLamp
 from .lan import async_acquire_client, async_release_client
@@ -79,8 +87,13 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up what does not depend on a config entry: room sensors for ESPHome heaters."""
+    """Set up what does not depend on a config entry: room sensors, the AI looks API."""
     await async_setup_room_sensors(hass)
+    hass.data[AI_DATA_KEY] = AiManager(hass)  # the rules engine works without any AI entry
+    async_register_ai_api(hass)
+    hass.data[PALETTES_DATA_KEY] = PaletteManager(hass)
+    async_register_palettes_api(hass)
+    async_register_effects_api(hass)
     return True
 
 
@@ -88,6 +101,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Librevee from a config entry."""
     if CONF_DEVICE_ID in entry.data:
         return await _async_setup_lamp(hass, entry)
+    if entry.data.get(CONF_AI):
+        return _async_setup_ai(hass, entry)
     cfg = {**entry.data, **entry.options}
     hub = LibreveeHub(
         hass,
@@ -123,7 +138,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
 
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        await _async_register_card(hass)
+        await _async_register_card(hass, CARD_URL)
     except Exception:
         await hub.async_stop()
         raise
@@ -132,6 +147,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Librevee config entry."""
+    if entry.data.get(CONF_AI):
+        hass.data[AI_DATA_KEY].configure(None)
+        return True
     if isinstance(entry.runtime_data, LibreveeLamp):
         unload_ok = await hass.config_entries.async_unload_platforms(entry, LAMP_PLATFORMS)
         if unload_ok:
@@ -142,6 +160,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         await entry.runtime_data.async_stop()
     return unload_ok
+
+
+def _async_setup_ai(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """The optional "Librevee AI" entry: gives the AI looks a model to ask."""
+    hass.data[AI_DATA_KEY].configure(AiSettings.from_config({**entry.data, **entry.options}))
+    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    return True
 
 
 async def _async_get_looks(hass: HomeAssistant) -> LooksStore:
@@ -215,6 +240,11 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         entry.runtime_data = lamp
 
+        async def _revert_preview(_event: Event) -> None:
+            await lamp.preview.async_shutdown()  # a running preview is put back before HA stops
+
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _revert_preview))
+
         async def _lamp_options_changed(hass: HomeAssistant, entry: ConfigEntry) -> None:
             if dict(entry.options) != lamp.options:
                 await hass.config_entries.async_reload(entry.entry_id)
@@ -225,6 +255,7 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             apply_entity_snapshot(hass, lamp.device_id, snapshot)
             lamp.state.migrated = True
         lamp.commit()
+        await _async_register_card(hass, CARD_LIGHT_URL)
     except Exception:
         await lamp.async_stop()
         await async_release_client(hass)
@@ -236,8 +267,8 @@ async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-async def _async_register_card(hass: HomeAssistant) -> None:
-    """Serve the bundled Lovelace card and register it as a storage resource."""
+async def _async_register_card(hass: HomeAssistant, url: str) -> None:
+    """Serve the bundled Lovelace cards and register `url` as a storage resource."""
     if not hass.data.get(_STATIC_PATH_KEY):
         hass.data[_STATIC_PATH_KEY] = True
         await hass.http.async_register_static_paths(
@@ -251,17 +282,19 @@ async def _async_register_card(hass: HomeAssistant) -> None:
         )
 
     if hass.state is CoreState.running:
-        await _async_add_resource(hass)
+        await _async_add_resource(hass, url)
     else:
 
         async def _on_started(_event: Event) -> None:
-            await _async_add_resource(hass)
+            await _async_add_resource(hass, url)
 
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
 
 
-async def _async_add_resource(hass: HomeAssistant, retries: int = 12) -> None:
-    """Create or update the Lovelace resource entry for librevee-heater-card."""
+async def _async_add_resource(
+    hass: HomeAssistant, card_url: str = CARD_URL, retries: int = 12
+) -> None:
+    """Create or update the Lovelace resource entry of one bundled card (`?v=<version>`)."""
     lovelace = hass.data.get("lovelace")
     resources = getattr(lovelace, "resources", None)
     mode = getattr(lovelace, "resource_mode", None) or getattr(lovelace, "mode", None)
@@ -269,31 +302,31 @@ async def _async_add_resource(hass: HomeAssistant, retries: int = 12) -> None:
         _LOGGER.info(
             "Lovelace not in storage mode (mode=%s); add %s manually",
             mode,
-            CARD_URL,
+            card_url,
         )
         return
 
     if not resources.loaded:
         if retries <= 0:
             _LOGGER.warning(
-                "Lovelace resources never loaded; add %s manually", CARD_URL
+                "Lovelace resources never loaded; add %s manually", card_url
             )
             return
 
         async def _retry(_now) -> None:
-            await _async_add_resource(hass, retries - 1)
+            await _async_add_resource(hass, card_url, retries - 1)
 
         async_call_later(hass, 5, _retry)
         return
 
     try:
         integration = await async_get_integration(hass, DOMAIN)
-        url = f"{CARD_URL}?v={integration.version}"
+        url = f"{card_url}?v={integration.version}"
         existing = next(
             (
                 item
                 for item in resources.async_items()
-                if item.get("url", "").split("?")[0] == CARD_URL
+                if item.get("url", "").split("?")[0] == card_url
             ),
             None,
         )

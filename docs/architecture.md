@@ -79,6 +79,8 @@ HA (LibreveeLamp) ──UDP 4003 (JSON: turn / brightness / colorwc / ptReal)─
 
 `lan.py` owns the sockets and the per-lamp paced queue; `frames.py` builds the 20-byte `ptReal` frames; `lamp.py` holds the last-set state model and every command; entity platforms are thin readers of that model (`lamp_entity.py` base). `entry.runtime_data` is a `LibreveeLamp` for lamp entries (a `LibreveeHub` for the heater entry), and each platform branches on that. See [`lamps.md`](lamps.md).
 
+The integration has three kinds of config entry: the heater hub, one entry per lamp, and an optional singleton "Librevee AI" (`data: {ai: true}`, settings in options). Two objects exist from `async_setup` whatever entries are present: `AiManager` (`hass.data["librevee_ai"]`) and `PaletteManager` (`hass.data["librevee_palettes"]`); they back the `librevee/ai/*` and `librevee/palettes/*` WebSocket commands and render through the lamp's own commands and `frames.py`. Each `LibreveeLamp` owns a `LampPreview` (`preview.py`): a preview snapshots the lamp's state, plays an item and reverts on a Home Assistant timer, on stop, or at shutdown; every manual lamp command ends it without reverting. `effects/` holds the effect codec, the approximate drawing of effects and the `librevee/effects/frames` and `librevee/preview/*` commands. See [`ai-effects.md`](ai-effects.md) and [`palette-sources.md`](palette-sources.md).
+
 ---
 
 ## Dual-Backend Card Auto-Discovery

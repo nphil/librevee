@@ -6,7 +6,8 @@
         "description": "What do you want to add?",
         "menu_options": {
           "hub": "Heater hub (H7131 local MQTT and OTA)",
-          "lamp": "Govee LAN lamp (H6072, H60B0)"
+          "lamp": "Govee LAN lamp (H6072, H60B0)",
+          "ai": "AI looks (optional: a model that designs lighting looks)"
         }
       },
       "hub": {
@@ -39,11 +40,31 @@
         "data": {
           "name": "Name"
         }
+      },
+      "ai": {
+        "title": "AI looks",
+        "description": "Lets the Librevee light card ask a model to design looks. Without this, looks are made by built-in rules and nothing leaves your home. Pick a Home Assistant AI Task entity, or a conversation agent (for example a local llama.cpp model). Choose a conversation agent that has \"Control Home Assistant\" switched OFF: with it on, a model could in theory act on your devices from the text it is sent. Our prompt forbids that and an agent that acts is refused, but only switching the option off guarantees it. Photos become palettes inside Librevee: no image is sent to the model. The OpenAI-compatible server fields at the bottom are for advanced use. Saving sends one small test request.",
+        "data": {
+          "ai_kind": "Provider",
+          "ai_base_url": "Advanced: server address (OpenAI-compatible, ending in /v1)",
+          "ai_model": "Advanced: model name",
+          "ai_api_key": "Advanced: API key (if the server needs one)",
+          "ai_entity": "AI Task entity or conversation agent",
+          "ai_local": "It runs on my own network (no request limit)",
+          "ai_json_mode": "Advanced: structured output",
+          "ai_vision": "Advanced: the model can read images",
+          "ai_timeout": "Time limit (seconds)"
+        }
       }
     },
     "error": {
       "cannot_connect": "The lamp did not answer. Check the address and that LAN Control is on.",
-      "cannot_listen": "Cannot listen on UDP port 4002, which the Govee LAN API needs. Another program or integration is using it exclusively."
+      "cannot_listen": "Cannot listen on UDP port 4002, which the Govee LAN API needs. Another program or integration is using it exclusively.",
+      "ai_failed": "The model did not answer a test request with a usable reply. Check the entity (or the address, model name and key), and that an agent answers with JSON and does not control devices.",
+      "invalid_url": "Enter an address that starts with http:// or https://.",
+      "model_required": "Enter the model name.",
+      "entity_required": "Choose an AI Task entity or a conversation agent.",
+      "entity_wrong_kind": "That entity does not match the provider: use an ai_task entity for AI Task and a conversation agent for the conversation provider."
     },
     "abort": {
       "already_configured": "Librevee is already configured.",
@@ -54,16 +75,32 @@
     "step": {
       "init": {
         "title": "Librevee options",
-        "description": "Hub: local MQTT broker, HTTP OTA endpoint, card-only mode. Lamp: how often the lamp is asked for its state.",
+        "description": "Hub: local MQTT broker, HTTP OTA endpoint, card-only mode. Lamp: how often the lamp is asked for its state. AI looks: the model behind the light card's AI looks (an AI Task entity or a conversation agent with \"Control Home Assistant\" switched off; an OpenAI-compatible server is advanced); saving sends one small test request.",
         "data": {
           "enable_mqtt_hub": "Enable local MQTT hub",
           "mqtt_host": "MQTT bind address",
           "mqtt_port": "MQTT port",
           "enable_ota_endpoint": "Enable HTTP /ota endpoint",
           "poll_interval": "Status check interval (seconds)",
-          "segment_count": "Segments (H6072, 1 to 8)"
+          "segment_count": "Segments (H6072, 1 to 8)",
+          "ai_kind": "Provider",
+          "ai_base_url": "Advanced: server address (OpenAI-compatible, ending in /v1)",
+          "ai_model": "Advanced: model name",
+          "ai_api_key": "Advanced: API key (if the server needs one)",
+          "ai_entity": "AI Task entity or conversation agent",
+          "ai_local": "It runs on my own network (no request limit)",
+          "ai_json_mode": "Advanced: structured output",
+          "ai_vision": "Advanced: the model can read images",
+          "ai_timeout": "Time limit (seconds)"
         }
       }
+    },
+    "error": {
+      "ai_failed": "The model did not answer a test request with a usable reply. Check the entity (or the address, model name and key), and that an agent answers with JSON and does not control devices.",
+      "invalid_url": "Enter an address that starts with http:// or https://.",
+      "model_required": "Enter the model name.",
+      "entity_required": "Choose an AI Task entity or a conversation agent.",
+      "entity_wrong_kind": "That entity does not match the provider: use an ai_task entity for AI Task and a conversation agent for the conversation provider."
     }
   },
   "services": {
@@ -172,6 +209,23 @@
     "entity_ids_taken": {
       "title": "{name}: old entity ids are still in use",
       "description": "Librevee could not give {name} its previous entity ids because something else still uses them: {ids}. Remove the old entities (for example the old Govee integration's), then reload the Librevee lamp entry; the ids are corrected automatically."
+    }
+  },
+  "selector": {
+    "ai_kind": {
+      "options": {
+        "ai_task": "Home Assistant AI Task (recommended)",
+        "conversation": "Home Assistant conversation agent",
+        "openai": "Advanced: OpenAI-compatible server"
+      }
+    },
+    "ai_json_mode": {
+      "options": {
+        "auto": "Detect",
+        "json_schema": "JSON schema",
+        "json_object": "JSON object",
+        "none": "Off"
+      }
     }
   }
 }

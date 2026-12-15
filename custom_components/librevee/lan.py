@@ -376,6 +376,13 @@ class LanLamp:
                 pass
         self._tasks = []
 
+    async def async_drain(self, timeout: float) -> None:
+        """Wait until every queued command has been sent (or the lamp cannot take them)."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while self.identity_ok and loop.time() < end and any(i.kind in ("msg", "frames") for i in self._queue):
+            await asyncio.sleep(0.05)
+
     async def async_wait_first_reply(self, timeout: float) -> bool:
         try:
             await asyncio.wait_for(self._first_reply.wait(), timeout)

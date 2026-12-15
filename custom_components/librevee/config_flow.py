@@ -13,8 +13,25 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.helpers import selector
 
+from .ai.providers import AiSettings, create_provider
 from .const import (
+    AI_KIND_CONVERSATION,
+    AI_KIND_OPENAI,
+    AI_KIND_TASK,
+    AI_UNIQUE_ID,
+    CONF_AI,
+    CONF_AI_API_KEY,
+    CONF_AI_BASE_URL,
+    CONF_AI_ENTITY,
+    CONF_AI_JSON_MODE,
+    CONF_AI_KIND,
+    CONF_AI_LOCAL,
+    CONF_AI_MODEL,
+    CONF_AI_TIMEOUT,
+    CONF_AI_VISION,
+    DEFAULT_AI_TIMEOUT_S,
     CONF_DEVICE_ID,
     CONF_ENABLE_MQTT_HUB,
     CONF_ENABLE_OTA_ENDPOINT,
@@ -68,6 +85,84 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
     )
 
 
+PREFERRED_AGENT = "conversation.qwen3_vl_4b"
+
+
+def default_ai_choice(hass: Any) -> dict[str, Any]:
+    """What the AI form starts with: the first AI Task entity; else the local llama.cpp
+    agent if it exists; else an AI Task choice left empty. Nothing is enabled by this."""
+    tasks = sorted(hass.states.async_entity_ids("ai_task"))
+    if tasks:
+        return {CONF_AI_KIND: AI_KIND_TASK, CONF_AI_ENTITY: tasks[0]}
+    if hass.states.get(PREFERRED_AGENT) is not None:
+        return {CONF_AI_KIND: AI_KIND_CONVERSATION, CONF_AI_ENTITY: PREFERRED_AGENT, CONF_AI_LOCAL: True}
+    return {CONF_AI_KIND: AI_KIND_TASK}
+
+
+def _ai_schema(defaults: dict[str, Any]) -> vol.Schema:
+    def pick(key: str, fallback: Any) -> Any:
+        return defaults.get(key, fallback)
+
+    return vol.Schema(
+        {
+            vol.Required(CONF_AI_KIND, default=pick(CONF_AI_KIND, AI_KIND_TASK)): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[AI_KIND_TASK, AI_KIND_CONVERSATION, AI_KIND_OPENAI],
+                    translation_key="ai_kind",
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(
+                CONF_AI_ENTITY, description={"suggested_value": pick(CONF_AI_ENTITY, None)}
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain=["ai_task", "conversation"])),
+            vol.Optional(CONF_AI_LOCAL, default=pick(CONF_AI_LOCAL, False)): bool,
+            vol.Optional(CONF_AI_TIMEOUT, default=pick(CONF_AI_TIMEOUT, DEFAULT_AI_TIMEOUT_S)): vol.All(
+                vol.Coerce(int), vol.Range(min=3, max=120)
+            ),
+            # Advanced: an OpenAI-compatible server instead of a Home Assistant entity.
+            vol.Optional(CONF_AI_BASE_URL, default=pick(CONF_AI_BASE_URL, "http://localhost:8080/v1")): str,
+            vol.Optional(CONF_AI_MODEL, default=pick(CONF_AI_MODEL, "")): str,
+            vol.Optional(CONF_AI_API_KEY, default=pick(CONF_AI_API_KEY, "")): selector.TextSelector(
+                selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+            ),
+            vol.Optional(CONF_AI_JSON_MODE, default=pick(CONF_AI_JSON_MODE, "auto")): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=["auto", "json_schema", "json_object", "none"],
+                    translation_key="ai_json_mode",
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(CONF_AI_VISION, default=pick(CONF_AI_VISION, False)): bool,
+        }
+    )
+
+
+async def _async_check_ai(
+    hass: Any, user_input: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Validate the AI form and make one tiny test request. Returns (options, errors)."""
+    errors: dict[str, str] = {}
+    data = dict(user_input)
+    if data[CONF_AI_KIND] == AI_KIND_OPENAI:
+        if not data.get(CONF_AI_BASE_URL, "").startswith(("http://", "https://")):
+            errors[CONF_AI_BASE_URL] = "invalid_url"
+        if not data.get(CONF_AI_MODEL, "").strip():
+            errors[CONF_AI_MODEL] = "model_required"
+    elif not data.get(CONF_AI_ENTITY):
+        errors[CONF_AI_ENTITY] = "entity_required"
+    elif not data[CONF_AI_ENTITY].startswith("ai_task." if data[CONF_AI_KIND] == AI_KIND_TASK else "conversation."):
+        errors[CONF_AI_ENTITY] = "entity_wrong_kind"
+    if errors:
+        return data, errors
+    provider = create_provider(hass, AiSettings.from_config(data))
+    result = await provider.async_test()
+    if not result["ok"]:
+        errors["base"] = "ai_failed"
+    elif data.get(CONF_AI_JSON_MODE) == "auto" and result.get("json_mode"):
+        data[CONF_AI_JSON_MODE] = result["json_mode"]
+    return data, errors
+
+
 class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Librevee."""
 
@@ -82,9 +177,33 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Choose what to add. Without a heater hub yet, offer both."""
-        if any(e.unique_id == DOMAIN for e in self._async_current_entries()):
+        entries = self._async_current_entries()
+        menu = ["lamp"]
+        if not any(e.unique_id == DOMAIN for e in entries):
+            menu.insert(0, "hub")
+        if not any(e.unique_id == AI_UNIQUE_ID for e in entries):
+            menu.append("ai")
+        if menu == ["lamp"]:
             return await self.async_step_lamp()
-        return self.async_show_menu(step_id="user", menu_options=["hub", "lamp"])
+        return self.async_show_menu(step_id="user", menu_options=menu)
+
+    # -- AI looks (optional): a model the light card can ask for looks -----------------------
+
+    async def async_step_ai(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        await self.async_set_unique_id(AI_UNIQUE_ID)
+        self._abort_if_unique_id_configured()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            user_input, errors = await _async_check_ai(self.hass, user_input)
+            if not errors:
+                return self.async_create_entry(
+                    title="Librevee AI", data={CONF_AI: True}, options=user_input
+                )
+        return self.async_show_form(
+            step_id="ai", data_schema=_ai_schema(user_input or default_ai_choice(self.hass)), errors=errors
+        )
 
     # -- heater hub (unchanged behaviour) ------------------------------------------------
 
@@ -205,6 +324,8 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
         """Return the options flow handler."""
         if CONF_DEVICE_ID in config_entry.data:
             return LibreveeLampOptionsFlow()
+        if config_entry.data.get(CONF_AI):
+            return LibreveeAiOptionsFlow()
         return LibreveeOptionsFlow()
 
 
@@ -248,3 +369,20 @@ class LibreveeLampOptionsFlow(OptionsFlow):
                 )
             ] = vol.All(vol.Coerce(int), vol.Range(min=1, max=8))
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))
+
+
+class LibreveeAiOptionsFlow(OptionsFlow):
+    """The model behind the AI looks. Saving makes one small test request."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            user_input, errors = await _async_check_ai(self.hass, user_input)
+            if not errors:
+                return self.async_create_entry(title="", data=user_input)
+        current = user_input or {**self.config_entry.data, **self.config_entry.options}
+        return self.async_show_form(
+            step_id="init", data_schema=_ai_schema(current), errors=errors
+        )

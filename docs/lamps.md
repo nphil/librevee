@@ -2,7 +2,7 @@
 
 Librevee controls these lamps over Govee's own **LAN API** (UDP on the local network). No cloud, no firmware change, no Bluetooth. The lamp must have **LAN Control** switched on in the Govee app once. The only thing that touches the internet is the optional scene-list download (see [Scenes](#scenes)).
 
-Code: `custom_components/librevee/` (`lan.py`, `frames.py`, `lamp.py`, `scenes.py`, `looks.py`, `migration.py`, plus the entity platforms). Protocol background: [`devices/`](devices/README.md).
+Code: `custom_components/librevee/` (`lan.py`, `frames.py`, `lamp.py`, `scenes.py`, `looks.py`, `migration.py`, plus the entity platforms; `ai/` and `palettes/` for generated looks and palette libraries). Protocol background: [`devices/`](devices/README.md).
 
 ## Setup
 
@@ -42,7 +42,7 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 | `light.<lamp>_ripple`, `_side`, `_bottom` | | yes | One zone each. Bottom is white (colour temperature) only. Attributes: `zone` (on, brightness, rgb, kelvin); side also `segment_count`, `segment_colors` |
 | `switch.<lamp>_ripple_light`, `_side_light`, `_bottom_light` | | yes | Same state model as the zone lights: always agree |
 | `number.<lamp>_ripple_flow` | | yes | Ripple speed 0–100 (0 stops it) |
-| `select.<lamp>_scene` | yes | | Built-in scenes; attribute `categories` = `{category: [scene names]}`. "None" re-sends colour and brightness |
+| `select.<lamp>_scene` | yes | | Built-in scenes; attributes `categories` = `{category: [scene names]}` and `icons` = `{scene name: picture URL}` (from the cached catalogue only, nothing is fetched for them; not recorded in history). "None" re-sends colour and brightness |
 | `select.<lamp>_diy_scene`, `select.<lamp>_snapshot` | yes | | Saved looks of that kind |
 | `select.<lamp>_music_mode`, `switch.<lamp>_music_mode`, `number.<lamp>_music_sensitivity` | yes | | Music mode (unverified, see below) |
 | `button.<lamp>_refresh_scenes` | yes | | Re-download the scene list |
@@ -52,6 +52,14 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 **Two-of-three rule (H60B0).** The lamp lights at most two of ripple, side and bottom. Librevee mirrors it in the model: turning ripple or side on switches bottom off in the model, turning bottom on switches ripple off. Which zone the lamp itself drops is the unverified part; the model never shows three zones on.
 
 **Segments.** Index 0 is the top segment everywhere. H60B0 side ring: 8 slots, clockwise. H6072: 8 segments top to bottom (option `segment_count` for fewer).
+
+## Light card and AI looks
+
+- **Card resource.** `librevee-light-card.js` (served from `/librevee/`, like the heater card) is registered as a Lovelace module resource with `?v=<integration version>` the first time a lamp entry loads (storage mode only; otherwise add it by hand). Entries are updated in place on a version change.
+- **Manual edits clear the active look.** Any change made by hand (brightness, colour, zone, segments, ripple speed, raw frames) clears `active_look`, so `librevee.save_look` with `from_current` saves what is on now, not the scene it started from.
+- **Preview.** `librevee/preview/start|keep|stop` plays a scene, look, palette or AI look for 1 to 120 seconds (default 20) and puts the lamp back as it was (including off); any manual change keeps the user's change instead. The light's `preview` attribute is `{name, until}` while one runs. `librevee/effects/frames` returns a loop of colours the card draws for an item (`approximate: true` when it moves); see [`ai-effects.md`](ai-effects.md).
+- **Zone lights.** `light.turn_on` on an off zone light switches that zone on (and the lamp drops the other zone per the two-of-three rule), with or without a colour.
+- **AI looks and palettes.** `librevee/ai/*` and `librevee/palettes/*` WebSocket commands serve the card; see [`ai-effects.md`](ai-effects.md) and [`palette-sources.md`](palette-sources.md). Optional model setup: **Add integration -> Librevee -> AI looks** (a Home Assistant AI Task entity or conversation agent with "Control Home Assistant" off; an OpenAI-compatible server is advanced; a Home Assistant AI Task entity); without it looks come from built-in rules.
 
 ## Scenes
 

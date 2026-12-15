@@ -4,6 +4,17 @@ Research date: **2026-12-14**. Scope: free libraries of colour palettes, gradien
 
 All requests below were real unauthenticated `GET`/`POST`s from the Cody server with a plain `User-Agent: librevee-research/0.1`. No accounts, no keys, no bypassing of bot protection. Licence notes are a reading of public terms, not legal advice.
 
+## Status (what is built)
+
+v1 is in `custom_components/librevee/palettes/`: sources `wled` (downloaded, kept 7 days in `.storage/librevee.palettes`, serves the old list if a refresh fails), `colorhunt` (backend POST feed, cached 1 h per sort/tag/page, one request at a time and at least one second apart, at most 25 pages, marked `experimental`, tags limited to the list in `sources.py`) and `lifx` (24 themes bundled in `lifx.json`, MIT, attribution in each item). A failing source answers `source_unavailable`; the others keep working. Nothing is fetched by the browser.
+
+WebSocket commands:
+
+- `librevee/palettes/search` `{source, sort?, query?, tag?, page?}` returns `{items: [{id, title, colors: [hex], stops?: [{pos, hex}], tags, source, attribution}], has_more, experimental?}`, 40 per page (`page` counts from 0). Sorts: `wled` name, class, author; `colorhunt` popular, popular_month, popular_year, new; `lifx` name, featured. `tag` is a WLED class or a Color Hunt tag; `query` matches title/author (WLED, LIFX; ignored by Color Hunt). Color Hunt items also carry `likes` and `added`.
+- `librevee/palettes/apply` `{entity_id, colors | stops, motion?: "static", layout?: bands|smooth, reverse?, mirror?, rotate?, boost_saturation?}` paints the palette as a still look (section 8): 8 segments (or the H6072's `segment_count`) sampled in OKLab; H60B0 side ring as a closed loop (mirrored out and back when the ends differ), ripple = most colourful swatch, bottom white for greys, never three zones (reported in `report.approximated`). Brightness is left alone. Returns `{entity_id, preview, report, undo_token}`; `librevee/ai/revert` undoes it. Other motions come with the native effect encoder.
+
+Not built: the Hue-style scenes (v2), the bundled cpt-city set and FastLED palettes, Colormind, animated motions.
+
 ## 1. Result in one paragraph
 
 There is **no free online library of portable animated light-effect definitions** (Govee, Hue, Nanoleaf, Twinkly and LIFX keep theirs in the cloud behind an account; xLights and OpenRGB share code, not data). What does exist is large, free and easy to fetch: **gradient and palette libraries**. Combined with our own small set of motions (the `flow`, `chase`, `breathe`, `twinkle`, `fade_cycle`, `flicker` vocabulary already in [`ai-effects.md`](ai-effects.md) section 5), **every gradient becomes an animation** (shift where each segment samples the gradient over time), which is exactly how WLED and Nanoleaf make "animated palettes". So the plan is *palette libraries x our motion set*, with WLED/Hyperion/Nanoleaf used as the **vocabulary** for which motions to build, never as code to copy.

@@ -1,0 +1,1447 @@
+[
+ {
+  "id": "date",
+  "group": "moods",
+  "name": "Date night",
+  "keywords": [
+   "romantic",
+   "candle",
+   "rose",
+   "velvet",
+   "dreamy",
+   "cocktail",
+   "valentine",
+   "golden hour"
+  ],
+  "brief": "intimate, low and warm, deep rose and amber, no bright whites",
+  "palettes": [
+   {
+    "name": "Candlelight",
+    "colors": [
+     "#ff7a3d",
+     "#ff4d6d",
+     "#7a1f5c"
+    ]
+   },
+   {
+    "name": "Velvet",
+    "colors": [
+     "#8a1c4a",
+     "#d6336c",
+     "#ff8fab"
+    ]
+   },
+   {
+    "name": "Rose gold",
+    "colors": [
+     "#ffb199",
+     "#ff6b81",
+     "#c44569"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "romantic",
+   "candlelight",
+   "dreamland",
+   "tenderness",
+   "heartbeat",
+   "warm"
+  ],
+  "brightness": [
+   15,
+   45
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "romance",
+  "group": "moods",
+  "name": "Romance",
+  "keywords": [
+   "romantic",
+   "love",
+   "dreamy",
+   "twilight",
+   "blush"
+  ],
+  "brief": "soft and tasteful, blush pink into dusk purple, low and warm",
+  "palettes": [
+   {
+    "name": "Blush",
+    "colors": [
+     "#ffc2d1",
+     "#ff758f",
+     "#c9184a"
+    ]
+   },
+   {
+    "name": "Sunset kiss",
+    "colors": [
+     "#ff9e7a",
+     "#ff5d8f",
+     "#6a4c93"
+    ]
+   },
+   {
+    "name": "Twilight",
+    "colors": [
+     "#4a2c7a",
+     "#c04c8a",
+     "#ffb4a2"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "romantic",
+   "dreamland",
+   "tenderness",
+   "dusk",
+   "healing"
+  ],
+  "brightness": [
+   15,
+   50
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "party",
+  "group": "moods",
+  "name": "Party",
+  "keywords": [
+   "party",
+   "disco",
+   "club",
+   "neon",
+   "rave",
+   "karaoke",
+   "confetti",
+   "dance",
+   "glitter"
+  ],
+  "brief": "saturated, high contrast neon, fast and bright",
+  "palettes": [
+   {
+    "name": "Neon",
+    "colors": [
+     "#ff2bd6",
+     "#00e5ff",
+     "#ffe600"
+    ]
+   },
+   {
+    "name": "Rave",
+    "colors": [
+     "#7a00ff",
+     "#00ff9d",
+     "#ff0055"
+    ]
+   },
+   {
+    "name": "Confetti",
+    "colors": [
+     "#ff3b3b",
+     "#ffd23b",
+     "#3bff7a",
+     "#3b9bff",
+     "#c13bff"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "party",
+   "dance",
+   "carnival",
+   "electro",
+   "colorful",
+   "energetic",
+   "celebration"
+  ],
+  "brightness": [
+   70,
+   100
+  ],
+  "energy": "lively"
+ },
+ {
+  "id": "focus",
+  "group": "moods",
+  "name": "Focus",
+  "keywords": [
+   "focus",
+   "study",
+   "homework",
+   "reading",
+   "work",
+   "energise",
+   "clear"
+  ],
+  "brief": "cool clear daylight whites with a light blue accent, steady",
+  "palettes": [
+   {
+    "name": "Clear mind",
+    "colors": [
+     "#dfeaff",
+     "#a8c8ff"
+    ]
+   },
+   {
+    "name": "Deep work",
+    "colors": [
+     "#bfe3ff",
+     "#6aa9ff",
+     "#3b5bdb"
+    ]
+   },
+   {
+    "name": "Daylight",
+    "colors": [
+     "#fff4e0",
+     "#ffe2b0"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "study",
+   "work",
+   "white light",
+   "clear sky",
+   "refreshing"
+  ],
+  "brightness": [
+   60,
+   100
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "relax",
+  "group": "moods",
+  "name": "Relax",
+  "keywords": [
+   "calm",
+   "chill",
+   "meditation",
+   "quiet",
+   "tea",
+   "lazy",
+   "cozy",
+   "unwind"
+  ],
+  "brief": "slow warm colours, nothing sharp",
+  "palettes": [
+   {
+    "name": "Unwind",
+    "colors": [
+     "#ffb36b",
+     "#ff8f6b",
+     "#c06c84"
+    ]
+   },
+   {
+    "name": "Lagoon",
+    "colors": [
+     "#7ee0d3",
+     "#4aa3df",
+     "#355c9a"
+    ]
+   },
+   {
+    "name": "Tea time",
+    "colors": [
+     "#ffd9a0",
+     "#e8a76b",
+     "#b56b45"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "leisure",
+   "soothing",
+   "peaceful",
+   "meditation",
+   "healing",
+   "mild",
+   "yoga"
+  ],
+  "brightness": [
+   25,
+   70
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "movie",
+  "group": "moods",
+  "name": "Movie night",
+  "keywords": [
+   "movie",
+   "cinema",
+   "sci-fi",
+   "horror",
+   "noir",
+   "fantasy",
+   "space",
+   "thriller",
+   "cyberpunk"
+  ],
+  "brief": "dark and moody, deep blue and magenta, low so the screen wins",
+  "palettes": [
+   {
+    "name": "Cinema",
+    "colors": [
+     "#1b1f6b",
+     "#5b2a86",
+     "#e04e6a"
+    ]
+   },
+   {
+    "name": "Noir",
+    "colors": [
+     "#0d1b4c",
+     "#2d4a8a",
+     "#9fb4e8"
+    ]
+   },
+   {
+    "name": "Popcorn",
+    "colors": [
+     "#ffb703",
+     "#7a1f1f",
+     "#1b1b3a"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "movie",
+   "mysterious",
+   "nebula",
+   "starry sky",
+   "moonlit"
+  ],
+  "brightness": [
+   10,
+   40
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "bedtime",
+  "group": "moods",
+  "name": "Bedtime",
+  "keywords": [
+   "sleep",
+   "moonlight",
+   "lullaby",
+   "night",
+   "dim",
+   "wind down",
+   "bedtime",
+   "starry"
+  ],
+  "brief": "very dim, warm amber and deep red only, no blue",
+  "palettes": [
+   {
+    "name": "Ember",
+    "colors": [
+     "#ff7a1a",
+     "#c2410c",
+     "#7c2d12"
+    ]
+   },
+   {
+    "name": "Moonlit",
+    "colors": [
+     "#ffd9a0",
+     "#b56b45",
+     "#5a2d2d"
+    ]
+   },
+   {
+    "name": "Dusk",
+    "colors": [
+     "#a0522d",
+     "#6b2d5c",
+     "#2a1a3a"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "sleep",
+   "night light",
+   "moonlight",
+   "moonlit",
+   "dusk",
+   "yoga"
+  ],
+  "brightness": [
+   5,
+   25
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "birthday",
+  "group": "moods",
+  "name": "Birthday",
+  "keywords": [
+   "birthday",
+   "confetti",
+   "happy",
+   "party",
+   "celebrate"
+  ],
+  "brief": "bright and cheerful, candy colours",
+  "palettes": [
+   {
+    "name": "Candy",
+    "colors": [
+     "#ff6fa8",
+     "#ffd23b",
+     "#3bc9ff"
+    ]
+   },
+   {
+    "name": "Balloons",
+    "colors": [
+     "#ff3b3b",
+     "#3b9bff",
+     "#ffe14d",
+     "#5dd35d"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "birthday",
+   "celebration",
+   "party",
+   "candy",
+   "cheerful",
+   "joyful"
+  ],
+  "brightness": [
+   70,
+   100
+  ],
+  "energy": "lively"
+ },
+ {
+  "id": "cozy",
+  "group": "moods",
+  "name": "Cosy evening",
+  "keywords": [
+   "cozy",
+   "fireplace",
+   "evening",
+   "warm",
+   "hygge",
+   "blanket"
+  ],
+  "brief": "fireplace amber and soft red, low and warm",
+  "palettes": [
+   {
+    "name": "Fireside",
+    "colors": [
+     "#ff8a1f",
+     "#e8501c",
+     "#7c2d12"
+    ]
+   },
+   {
+    "name": "Hygge",
+    "colors": [
+     "#ffd9a0",
+     "#ffb36b",
+     "#a0522d"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "bonfire",
+   "fire",
+   "candlelight",
+   "warm",
+   "cozy",
+   "leisure"
+  ],
+  "brightness": [
+   20,
+   55
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "dinner",
+  "group": "moods",
+  "name": "Dinner",
+  "keywords": [
+   "dinner",
+   "meal",
+   "guests",
+   "table",
+   "supper"
+  ],
+  "brief": "warm and flattering whites with a touch of amber",
+  "palettes": [
+   {
+    "name": "Golden",
+    "colors": [
+     "#ffd9a0",
+     "#ffb36b"
+    ]
+   },
+   {
+    "name": "Candle",
+    "colors": [
+     "#ffc27a",
+     "#ff9a52",
+     "#a85a32"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "leisure",
+   "warm",
+   "candlelight",
+   "drinks"
+  ],
+  "brightness": [
+   35,
+   70
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "gaming",
+  "group": "moods",
+  "name": "Gaming",
+  "keywords": [
+   "game",
+   "gaming",
+   "esports",
+   "arcade",
+   "cyber",
+   "synth"
+  ],
+  "brief": "neon cyan and magenta, dark background",
+  "palettes": [
+   {
+    "name": "Arcade",
+    "colors": [
+     "#00e5ff",
+     "#ff2bd6",
+     "#2a0a4a"
+    ]
+   },
+   {
+    "name": "Synthwave",
+    "colors": [
+     "#ff4fd8",
+     "#7a5cff",
+     "#00d1ff"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "electro",
+   "colorful",
+   "energetic",
+   "fight",
+   "tunnel"
+  ],
+  "brightness": [
+   40,
+   90
+  ],
+  "energy": "lively"
+ },
+ {
+  "id": "morning",
+  "group": "moments",
+  "name": "Morning",
+  "keywords": [
+   "morning",
+   "sunrise",
+   "wake",
+   "coffee",
+   "breakfast"
+  ],
+  "brief": "gentle sunrise, peach and soft gold rising to daylight",
+  "palettes": [
+   {
+    "name": "Sunrise",
+    "colors": [
+     "#ff9e7a",
+     "#ffcf8a",
+     "#fff1d0"
+    ]
+   },
+   {
+    "name": "Coffee",
+    "colors": [
+     "#ffd9a0",
+     "#e8a76b",
+     "#fff4e0"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "sunrise",
+   "morning",
+   "sunny",
+   "clear sky",
+   "refreshing"
+  ],
+  "brightness": [
+   30,
+   80
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "sunset",
+  "group": "moments",
+  "name": "Sunset",
+  "keywords": [
+   "sunset",
+   "dusk",
+   "golden hour",
+   "evening sky"
+  ],
+  "brief": "orange to pink to purple",
+  "palettes": [
+   {
+    "name": "Golden hour",
+    "colors": [
+     "#ffb347",
+     "#ff6b6b",
+     "#6a4c93"
+    ]
+   },
+   {
+    "name": "Afterglow",
+    "colors": [
+     "#ff7a3d",
+     "#c04c8a",
+     "#2a1a5e"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "sunset",
+   "sunset glow",
+   "dusk",
+   "golden"
+  ],
+  "brightness": [
+   25,
+   70
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "rainy",
+  "group": "moments",
+  "name": "Rainy day",
+  "keywords": [
+   "rain",
+   "storm",
+   "grey",
+   "cloudy",
+   "drizzle"
+  ],
+  "brief": "cool greys and soft blue, calm",
+  "palettes": [
+   {
+    "name": "Drizzle",
+    "colors": [
+     "#8fa8c8",
+     "#4f6d8f",
+     "#2b3a55"
+    ]
+   },
+   {
+    "name": "Overcast",
+    "colors": [
+     "#cbd5e1",
+     "#7c8da8",
+     "#3b4a63"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "downpour",
+   "stream",
+   "dense fog",
+   "floating mist",
+   "water drop",
+   "waterfall"
+  ],
+  "brightness": [
+   20,
+   60
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "spring",
+  "group": "seasons",
+  "name": "Spring",
+  "keywords": [
+   "spring",
+   "meadow",
+   "bloom",
+   "blossom",
+   "fresh"
+  ],
+  "brief": "fresh greens with blossom pink",
+  "palettes": [
+   {
+    "name": "Blossom",
+    "colors": [
+     "#ffc2d1",
+     "#a7e8a0",
+     "#fff1a8"
+    ]
+   },
+   {
+    "name": "Meadow",
+    "colors": [
+     "#9be564",
+     "#5ed6a2",
+     "#ffe66d"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "spring tour",
+   "cherry blossoms",
+   "journey of flowers",
+   "forest",
+   "firefly"
+  ],
+  "when": {
+   "months": [
+    3,
+    4,
+    5
+   ]
+  },
+  "brightness": [
+   40,
+   90
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "summer",
+  "group": "seasons",
+  "name": "Summer",
+  "keywords": [
+   "summer",
+   "tropical",
+   "ocean",
+   "beach",
+   "waves",
+   "sun"
+  ],
+  "brief": "bright sea and sun, turquoise and coral",
+  "palettes": [
+   {
+    "name": "Lagoon",
+    "colors": [
+     "#00c2c7",
+     "#ffb703",
+     "#ff6b6b"
+    ]
+   },
+   {
+    "name": "Beach",
+    "colors": [
+     "#4cc9f0",
+     "#fff1a8",
+     "#ff9e7a"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "ocean",
+   "sunny",
+   "wave",
+   "sunrise",
+   "sunset",
+   "lake"
+  ],
+  "when": {
+   "months": [
+    6,
+    7,
+    8
+   ]
+  },
+  "brightness": [
+   50,
+   100
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "autumn",
+  "group": "seasons",
+  "name": "Autumn",
+  "keywords": [
+   "autumn",
+   "fall",
+   "leaves",
+   "harvest",
+   "campfire",
+   "pumpkin"
+  ],
+  "brief": "burnt orange, amber and deep red",
+  "palettes": [
+   {
+    "name": "Harvest",
+    "colors": [
+     "#e8501c",
+     "#ffb000",
+     "#7c2d12"
+    ]
+   },
+   {
+    "name": "Leaves",
+    "colors": [
+     "#c2410c",
+     "#d97706",
+     "#7f1d1d"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "rustling leaves",
+   "cornfield",
+   "bonfire",
+   "desert",
+   "forest"
+  ],
+  "when": {
+   "months": [
+    9,
+    10,
+    11
+   ]
+  },
+  "brightness": [
+   30,
+   75
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "winter",
+  "group": "seasons",
+  "name": "Winter",
+  "keywords": [
+   "winter",
+   "snow",
+   "frost",
+   "mist",
+   "aurora",
+   "ice"
+  ],
+  "brief": "icy blue, silver and a little aurora green",
+  "palettes": [
+   {
+    "name": "Frost",
+    "colors": [
+     "#cfe8ff",
+     "#7fb8ff",
+     "#3b5bdb"
+    ]
+   },
+   {
+    "name": "Aurora",
+    "colors": [
+     "#5eead4",
+     "#60a5fa",
+     "#a78bfa"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "snowing",
+   "glacier",
+   "aurora",
+   "dense fog",
+   "moonlight"
+  ],
+  "when": {
+   "months": [
+    12,
+    1,
+    2
+   ]
+  },
+  "brightness": [
+   30,
+   80
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "christmas",
+  "group": "holidays",
+  "name": "Christmas",
+  "keywords": [
+   "christmas",
+   "xmas",
+   "holly",
+   "santa",
+   "festive"
+  ],
+  "brief": "red and green with warm gold, classic",
+  "palettes": [
+   {
+    "name": "Classic",
+    "colors": [
+     "#c1121f",
+     "#2d6a4f",
+     "#ffd166"
+    ]
+   },
+   {
+    "name": "Candy cane",
+    "colors": [
+     "#e63946",
+     "#f1faee",
+     "#2d6a4f"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "christmas",
+   "candy cane",
+   "cozy holiday",
+   "carol",
+   "bell"
+  ],
+  "when": {
+   "fixed": "12-25",
+   "lead": 24,
+   "tail": 1
+  },
+  "brightness": [
+   35,
+   85
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "newyear",
+  "group": "holidays",
+  "name": "New Year",
+  "keywords": [
+   "new year",
+   "countdown",
+   "midnight",
+   "sparkle",
+   "glitter",
+   "champagne"
+  ],
+  "brief": "champagne gold, silver and a pop of colour",
+  "palettes": [
+   {
+    "name": "Champagne",
+    "colors": [
+     "#ffd166",
+     "#f1e3c6",
+     "#9d4edd"
+    ]
+   },
+   {
+    "name": "Midnight",
+    "colors": [
+     "#1b1f6b",
+     "#ffd166",
+     "#e0e0ff"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "new year",
+   "celebration",
+   "party",
+   "fireworks"
+  ],
+  "when": {
+   "fixed": "01-01",
+   "lead": 6,
+   "tail": 2
+  },
+  "brightness": [
+   50,
+   100
+  ],
+  "energy": "lively"
+ },
+ {
+  "id": "valentine",
+  "group": "holidays",
+  "name": "Valentine's Day",
+  "keywords": [
+   "valentine",
+   "love",
+   "rose",
+   "romantic"
+  ],
+  "brief": "tasteful reds and pinks, low and warm",
+  "palettes": [
+   {
+    "name": "Rose",
+    "colors": [
+     "#c9184a",
+     "#ff758f",
+     "#ffc2d1"
+    ]
+   },
+   {
+    "name": "Velvet",
+    "colors": [
+     "#7a1f3d",
+     "#d6336c",
+     "#ff8fab"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "valentine",
+   "romantic",
+   "heartbeat",
+   "tenderness"
+  ],
+  "when": {
+   "fixed": "02-14",
+   "lead": 14,
+   "tail": 0
+  },
+  "brightness": [
+   20,
+   55
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "stpatrick",
+  "group": "holidays",
+  "name": "St Patrick's Day",
+  "keywords": [
+   "clover",
+   "shamrock",
+   "irish",
+   "emerald"
+  ],
+  "brief": "greens with a little gold",
+  "palettes": [
+   {
+    "name": "Emerald",
+    "colors": [
+     "#1b9a4b",
+     "#7bd88f",
+     "#ffd166"
+    ]
+   },
+   {
+    "name": "Shamrock",
+    "colors": [
+     "#2d6a4f",
+     "#52b788",
+     "#f4e285"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "saint patrick",
+   "forest",
+   "green"
+  ],
+  "when": {
+   "fixed": "03-17",
+   "lead": 10,
+   "tail": 0
+  },
+  "brightness": [
+   40,
+   90
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "easter",
+  "group": "holidays",
+  "name": "Easter",
+  "keywords": [
+   "easter",
+   "pastel",
+   "bunny",
+   "spring"
+  ],
+  "brief": "soft pastels, lilac, mint and butter yellow",
+  "palettes": [
+   {
+    "name": "Pastel",
+    "colors": [
+     "#cdb4db",
+     "#b5ead7",
+     "#fff1a8"
+    ]
+   },
+   {
+    "name": "Egg hunt",
+    "colors": [
+     "#ffafcc",
+     "#a2d2ff",
+     "#ffe66d"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "easter",
+   "spring tour",
+   "cherry blossoms"
+  ],
+  "when": {
+   "easter": true,
+   "lead": 10,
+   "tail": 1
+  },
+  "brightness": [
+   40,
+   90
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "halloween",
+  "group": "holidays",
+  "name": "Halloween",
+  "keywords": [
+   "halloween",
+   "spooky",
+   "witch",
+   "ghost",
+   "pumpkin"
+  ],
+  "brief": "orange and purple, dim and eerie",
+  "palettes": [
+   {
+    "name": "Pumpkin",
+    "colors": [
+     "#ff7a00",
+     "#6a0dad",
+     "#1a1a2e"
+    ]
+   },
+   {
+    "name": "Haunt",
+    "colors": [
+     "#7cff4d",
+     "#6a0dad",
+     "#ff7a00"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "halloween",
+   "ghost",
+   "graveyard",
+   "mysterious"
+  ],
+  "when": {
+   "fixed": "10-31",
+   "lead": 16,
+   "tail": 1
+  },
+  "brightness": [
+   25,
+   75
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "diwali",
+  "group": "holidays",
+  "name": "Diwali",
+  "keywords": [
+   "diwali",
+   "deepavali",
+   "diya",
+   "festival of lights"
+  ],
+  "brief": "diya gold, marigold and warm red, sparkling",
+  "palettes": [
+   {
+    "name": "Diyas",
+    "colors": [
+     "#ffb703",
+     "#fb8500",
+     "#e63946"
+    ]
+   },
+   {
+    "name": "Festival",
+    "colors": [
+     "#ffd166",
+     "#ff4d9d",
+     "#7a5cff"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "candlelight",
+   "celebration",
+   "fireworks",
+   "party"
+  ],
+  "when": {
+   "table": "diwali",
+   "lead": 14,
+   "tail": 2
+  },
+  "brightness": [
+   40,
+   95
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "hanukkah",
+  "group": "holidays",
+  "name": "Hanukkah",
+  "keywords": [
+   "hanukkah",
+   "menorah",
+   "chanukah"
+  ],
+  "brief": "deep blue and silver-white with warm candle gold",
+  "palettes": [
+   {
+    "name": "Menorah",
+    "colors": [
+     "#1d4ed8",
+     "#e0e7ff",
+     "#ffd166"
+    ]
+   },
+   {
+    "name": "Candles",
+    "colors": [
+     "#2b3a8f",
+     "#f1f5ff",
+     "#ffb347"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "candlelight",
+   "cozy holiday",
+   "celebration"
+  ],
+  "when": {
+   "table": "hanukkah",
+   "lead": 2,
+   "tail": 8
+  },
+  "brightness": [
+   30,
+   80
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "lunarnewyear",
+  "group": "holidays",
+  "name": "Lunar New Year",
+  "keywords": [
+   "lunar new year",
+   "chinese new year",
+   "spring festival",
+   "lantern"
+  ],
+  "brief": "lucky red and gold",
+  "palettes": [
+   {
+    "name": "Lantern",
+    "colors": [
+     "#d90429",
+     "#ffb703",
+     "#7a0010"
+    ]
+   },
+   {
+    "name": "Fortune",
+    "colors": [
+     "#e63946",
+     "#ffd166",
+     "#ff8a1f"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "celebration",
+   "fireworks",
+   "party",
+   "new year"
+  ],
+  "when": {
+   "table": "lunarnewyear",
+   "lead": 10,
+   "tail": 14
+  },
+  "brightness": [
+   40,
+   95
+  ],
+  "energy": "medium"
+ },
+ {
+  "id": "holi",
+  "group": "holidays",
+  "name": "Holi",
+  "keywords": [
+   "holi",
+   "festival of colours",
+   "colors"
+  ],
+  "brief": "every bright colour at once",
+  "palettes": [
+   {
+    "name": "Gulal",
+    "colors": [
+     "#ff1493",
+     "#ffd23b",
+     "#00c2ff",
+     "#7cff4d"
+    ]
+   },
+   {
+    "name": "Spring colours",
+    "colors": [
+     "#ff6b6b",
+     "#ffe66d",
+     "#4ecdc4",
+     "#a06cd5"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "colorful",
+   "celebration",
+   "party",
+   "joyful"
+  ],
+  "when": {
+   "table": "holi",
+   "lead": 5,
+   "tail": 1
+  },
+  "brightness": [
+   60,
+   100
+  ],
+  "energy": "lively"
+ },
+ {
+  "id": "thanksgiving",
+  "group": "holidays",
+  "name": "Thanksgiving",
+  "keywords": [
+   "thanksgiving",
+   "harvest",
+   "gratitude"
+  ],
+  "brief": "warm harvest orange, gold and brown",
+  "palettes": [
+   {
+    "name": "Harvest table",
+    "colors": [
+     "#e8851c",
+     "#ffb000",
+     "#7c2d12"
+    ]
+   },
+   {
+    "name": "Gratitude",
+    "colors": [
+     "#d97706",
+     "#fcd34d",
+     "#78350f"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "thanksgiving",
+   "cornfield",
+   "family day",
+   "harvest"
+  ],
+  "when": {
+   "nth_weekday": [
+    11,
+    4,
+    3
+   ],
+   "lead": 7,
+   "tail": 0
+  },
+  "brightness": [
+   30,
+   75
+  ],
+  "energy": "calm"
+ },
+ {
+  "id": "july4",
+  "group": "holidays",
+  "name": "Fourth of July",
+  "keywords": [
+   "independence day",
+   "july 4",
+   "fireworks",
+   "patriotic"
+  ],
+  "brief": "red, white and blue",
+  "palettes": [
+   {
+    "name": "Stars and stripes",
+    "colors": [
+     "#d90429",
+     "#f1f5ff",
+     "#1d4ed8"
+    ]
+   },
+   {
+    "name": "Fireworks",
+    "colors": [
+     "#ef233c",
+     "#ffffff",
+     "#2b59c3"
+    ]
+   }
+  ],
+  "scene_keywords": [
+   "fireworks",
+   "celebration",
+   "party"
+  ],
+  "when": {
+   "fixed": "07-04",
+   "lead": 7,
+   "tail": 0
+  },
+  "brightness": [
+   50,
+   100
+  ],
+  "energy": "lively"
+ }
+]

@@ -6,6 +6,7 @@ DOMAIN = "librevee"
 
 CARD_ASSET_BASE = "/librevee"
 CARD_URL = f"{CARD_ASSET_BASE}/librevee-heater-card.js"
+CARD_LIGHT_URL = f"{CARD_ASSET_BASE}/librevee-light-card.js"
 
 CONF_ENABLE_MQTT_HUB = "enable_mqtt_hub"
 CONF_MQTT_HOST = "mqtt_host"
@@ -83,3 +84,20 @@ SIGNAL_LAMP_UPDATE = f"{DOMAIN}_lamp_update"
 SIGNAL_LAMP_CATALOGUE = f"{DOMAIN}_lamp_catalogue"
 
 GOVEE_DOMAIN = "govee"
+
+# AI looks (docs/ai-effects.md): one optional "Librevee AI" config entry
+CONF_AI = "ai"
+CONF_AI_KIND = "ai_kind"  # "ai_task", "conversation" or "openai"
+CONF_AI_BASE_URL = "ai_base_url"
+CONF_AI_MODEL = "ai_model"
+CONF_AI_API_KEY = "ai_api_key"
+CONF_AI_ENTITY = "ai_entity"  # an ai_task.* or conversation.* entity
+CONF_AI_LOCAL = "ai_local"  # the agent runs on the user's own network: no request limit
+CONF_AI_TIMEOUT = "ai_timeout"
+CONF_AI_JSON_MODE = "ai_json_mode"
+CONF_AI_VISION = "ai_vision"
+AI_KIND_OPENAI = "openai"
+AI_KIND_TASK = "ai_task"
+AI_KIND_CONVERSATION = "conversation"
+AI_UNIQUE_ID = "librevee_ai"
+DEFAULT_AI_TIMEOUT_S = 25

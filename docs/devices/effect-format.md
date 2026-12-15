@@ -227,9 +227,9 @@ The catalogue param has the same pieces in a different frame (`51`, `L1` includi
 
 ## 8. Codec and test effects
 
-Private (git-ignored) in `captures/`, not published:
+The codec is published at `custom_components/librevee/effects/codec.py` (decode/encode, a3 framing and `stream_from_frames`, builders, validators; `decode_*` take `exact=False` for stream padding). `effects/sim.py` draws effects from section 5 for the card (approximate for anything that moves). Private (git-ignored) in `captures/`, not published:
 
-* `captures/effect-codec/effectcodec.py`: decode/encode, a3 framing, builders, validators. `roundtrip.py` re-encodes every catalogue scene: **143 of 143 byte-exact** (49 H6072, 94 H60B0), and reproduces the captured Snow DIY frames byte for byte.
+* `captures/effect-codec/`: the original of the codec above. `roundtrip.py` re-encodes every catalogue scene: **143 of 143 byte-exact** (49 H6072, 94 H60B0), and reproduces the captured Snow DIY frames byte for byte.
 * `captures/effect-codec/gen_test_effects.py` → `captures/test-effects.json`: six new effects per lamp as 20-byte frame lists (stream + selector), each with a one-line expected look, plus two H60B0 calibration entries. **Nothing has been sent.**
 * Test effects only change fields understood above (colours, dwell, fade, brightness, colour motion type, window speed). Everything else is copied from corpus-proven values.
 
