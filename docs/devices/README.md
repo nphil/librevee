@@ -22,10 +22,23 @@ How the firmware images were obtained: [`../protocol.md`](../protocol.md#6-getti
 - **State read-back:** the LAN API cannot return zone or segment state. Over Bluetooth the H60B0 answers a batch read and the H6072 answers `aa a5 <group>` segment reads. Over UART the controller pushes status frames (`0xC1`–`0xC3`), which is what a replacement firmware would use.
 - **Bluetooth:** H60B0 app traffic is encrypted (AES-128 on whole blocks, RC4 for the rest, session key from an `E7 01`/`E7 02` handshake); H6072 traffic is plain with an XOR checksum. The H60B0 controller's own update runs over the same encrypted channel and ends with a CRC32 check.
 - **Bluetooth proxy:** both chips can scan, but no stock path forwards advertisements, and ESPHome's Bluetooth proxy only exists for ESP32. It would have to be written for the Realtek Bluetooth stack. Treat it as a separate, uncertain project.
-- **Scenes:** the built-in catalogue for a model is a public HTTP list; each entry carries the parameter block that is cut into `a3` multi-packet frames and sent to the lamp. The DIY format is only partly mapped.
+- **Scenes:** the built-in catalogue for a model is a public HTTP list; each entry carries the parameter block that is cut into `a3` multi-packet frames and sent to the lamp. A DIY effect made in the app is stored the same way (the H6072 "Snow effect" is five `a3` parts plus `33 05 04 92 01`), so it can be replayed without decoding its inner format.
+
+## Verified on the real lamps (2026-12-14, stock firmware, LAN `ptReal` from a server on the same network)
+
+Each item was sent from Home Assistant's side and confirmed by eye at the lamp; nothing went through Govee's cloud or app.
+
+| What | Result |
+| --- | --- |
+| Built-in scene, H6072 ("Sunrise") | Plays. One `ptReal` message of 9 frames: `a3 00 01 <parts> 02` + the catalogue's `scenceParam` in 17-byte parts (index `00`, `01`…, last `ff`), then `33 05 04 <code lo> <code hi>`. |
+| Built-in scene, H60B0 ("Aurora") | Plays with the same recipe (5 frames). |
+| Saved look, H60B0 ("Indigo’s") | The app's snapshot is 12 plain zone frames (decoded from a Bluetooth capture); replaying them in one `ptReal` message reproduces it. |
+| H6072 segment order | Segment colour `33 05 15 01 RR GG BB 00 00 00 00 00 <mask>`; mask bit 7 (`0x80`) is the top segment, counting down to bit 0. |
+| H60B0 side segments and ripple speed | Decoded from the app's own commands (not yet sent by us): side colour `33 05 2c 02 01 RR GG BB KK KK <mask>` with a one-byte mask, bit 0 = top, clockwise; ripple speed `33 05 2c 01 03 <0-100>`. |
+| Two of three H60B0 zones | The lamp itself switches one zone off when a third is turned on. |
 
 ## Known gaps
 
 - No copy of the H6072 light-controller firmware (Govee's check offered no update for it), so its hardware map is missing.
-- The Govee app's code is packed; the app document rests on the capture, the app's stored data and public projects, not on decompiled code. Some settings commands and the DIY format are unverified.
+- The Govee app's code is packed; the app document rests on the capture, the app's stored data and public projects, not on decompiled code. Some settings commands and the inner layout of DIY effect data are unverified.
 - Physical wiring (which pads carry the UART, debug and boot pins) is not known for either lamp.
