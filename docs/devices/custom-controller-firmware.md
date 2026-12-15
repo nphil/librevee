@@ -168,10 +168,10 @@ Keep the stock frame `55 01 <len:u32le> <cmd> <payload> <sum8>` ([`h60b0-light-c
 
 | Cmd | Direction | Payload | Behaviour |
 | --- | --- | --- | --- |
-| `E0` | Wi-Fi → ctrl | `seq:u16, lease_ms:u16, ring 8×RGB, ripple RGB, warm, cold` | Direct frame for the next tick. If no frame arrives within `lease_ms` (max 1000), return to the stock effect. **Patch 1 implements this (§15), with one reading of "ripple RGB" that hardware must confirm.** |
-| `E1` | ctrl → Wi-Fi | `level:u8, beat:u8, peak:u8` | Microphone level, ≤ 10 per second, only while enabled. |
-| `E2` | both | `flags` | Enable/disable boost, zone-rule override, mic reports; reply carries the active limits. |
-| `E3` | ctrl → Wi-Fi | `version, patch id, limits` | Capability report, so the Wi-Fi side knows it talks to a patched controller. **Patch 1:** answers an `E3` request with `proto u8, patch id u8, caps u8, max_lease_ms u16` = `01 01 01 E8 03` (§15); it does not send it unprompted at boot. |
+| `E0` | Wi-Fi → ctrl | `seq:u16, lease_ms:u16, ring 8×RGB (24 bytes), ripple_a:u8, ripple_b:u8, warm:u8, cold:u8` (32 bytes) | Direct frame for the next 20 ms tick. `ripple_a` / `ripple_b` are the levels of the two ripple PWM channels (PB6, PB7; the ripple output has two channels, not RGB), `warm` / `cold` those of the bottom pair. Each pair is cut to a sum of at most 255. If no frame arrives within `lease_ms` (max 1000; 0 ends the lease), the stock logic takes over again. **Patch 2 implements this (§15).** Which colour each ripple channel makes is not confirmed on hardware; the order (a = PB6, b = PB7) follows the board's output order. |
+| `E1` | ctrl → Wi-Fi | `level:u8, beat:u8, peak:u8` | Microphone report, at most 10 per second, only while E2 bit 0 is set **and** the stock audio analysis is running (a music scene). `level` = the stock analysis' level (mean \|sample\| of the last 256 samples, 16 bit) `>> 5`, capped at 255, an uncalibrated linear scale; `beat` = 1 if the stock beat detector fired since the last report; `peak` = highest `level` since the last report. **Patch 2 implements this.** |
+| `E2` | both | request: none (query) or `flags:u8`; reply: `flags:u8, max_reports_per_s:u8` | `flags` bit 0 = mic reports (default off after every reset; other bits are ignored). A request with more than one byte is ignored. Boost and zone-rule override are not implemented. |
+| `E3` | both | request: any payload; reply: `proto:u8, patch_id:u8, caps:u8, max_lease_ms:u16` | Capability report, so the Wi-Fi side knows it talks to a patched controller. **Patch 2** answers with `02 02 07 E8 03` (caps bit 0 = E0, bit 1 = E1/E2 mic reports, bit 2 = effect gate); it does not send it unprompted at boot. |
 
 ## 12. Safety rules for any custom code
 
@@ -197,7 +197,7 @@ Keep the stock frame `55 01 <len:u32le> <cmd> <payload> <sum8>` ([`h60b0-light-c
 - H6072 controller image (via `06`, or a logged-in update check), its LED count and whether its update code matches.
 - Whether stock firmware uses UART commands `E0–E7`: **no.** The stock dispatch table at `0x4d788` has 13 commands (`81 82 83 86 87 88 A4 A5 A6 A8 AA AE AB`), so `E0–E3` are free; `E4–E7` are not used by the stock table either.
 
-## 15. Development environment and patch 1
+## 15. Development environment and patch 2
 
 Everything in this section runs in an emulator. Nothing here has been flashed, sent to a lamp, or sent over UART or Bluetooth.
 
@@ -207,7 +207,8 @@ Everything in this section runs in an emulator. Nothing here has been flashed, s
 python3 -m venv ~/.cache/venvs/controller-sim
 ~/.cache/venvs/controller-sim/bin/pip install unicorn keystone-engine pytest
 # stock image: captures/h60b0-ble-ota-2026-12-14/GoveeHomeHard_H60B0_3.05.01_1.00.15 (git-ignored)
-~/.cache/venvs/controller-sim/bin/python -m pytest tests/controller_sim        # about 5 s, skips if the image is missing
+# optional: firmware/H60B0_controller_flash_full_2026-12-15.bin (git-ignored) enables the flash backup tests
+~/.cache/venvs/controller-sim/bin/python -m pytest tests/controller_sim        # about 8 s, skips what is missing
 ~/.cache/venvs/controller-sim/bin/python tools/controller_patch.py STOCK -o PATCHED
 ~/.cache/venvs/controller-sim/bin/python tools/controller_patch.py PATCHED --check --stock STOCK
 ```
@@ -217,7 +218,7 @@ python3 -m venv ~/.cache/venvs/controller-sim
 | `tools/controller_sim/sim.py` | `ControllerSim`: maps the image, its RAM sections and the SRAM, intercepts ROM calls by SDK symbol name (`rom_symbols.json`, from the SDK's `syscall.txt`), logs every peripheral register write, and runs one firmware function at a time (`call`). Virtual clock for the timer helper. |
 | `tools/controller_sim/stubs.py` | Python stand-ins for the ROM functions the code reaches (memcpy family, allocator, port mux, GPIO, critical sections, NVIC, the BLE timer). |
 | `tools/controller_sim/harness.py` | `LampSim`: board and LED-library start-up, the set call, ring slots and PWM readout, mixer, zone setter, UART frame delivery to the registered callbacks, the firmware's loop-task runner. |
-| `tools/controller_patch.py` | Patch 1: stock image in, patched image out, checksum recomputed; `--check` verifies an image. |
+| `tools/controller_patch.py` | Patch 2 (includes patch 1): stock image in, patched image out, checksum recomputed; `--check` verifies an image. |
 | `tests/controller_sim/` | The tests below. |
 
 ### How the simulator works
@@ -232,28 +233,53 @@ It does not boot the lamp. Booting enters a ROM handshake loop that only a real 
 - **Zone rule** (`0x0100B9F4`): all 12 one-step transitions match §7 (the third zone switched on turns one off), and no start state ever ends with all three on.
 - **Stock UART colour frame** (`0x88`): reaches the device light state for every zone (cct and RGB bytes) and posts the "state changed" message `(5, 0x2C)`.
 - **LED library:** items submitted through its set call (`0x01002C58`) land in the ring frame buffer slot by slot, and the library's own per-slot sum limit of 150 is applied (255,255,255 becomes 50,50,50).
-- **Patch 1 image:** checksum valid, header (including the check word at `0x58`) identical, exactly one stock instruction changed (the `bl` at `0x0102D3CE`).
-- **Stock commands unchanged:** the same 12 frames (`0x86/0x87/0x88`, the reserved numbers `E1/E2`, a wrong-length `E0`, an unknown command) on the stock and on the patched image give identical peripheral writes, ROM calls, GPIO writes, light state, zone byte, LED frame buffers, posts and UART replies.
-- **E3:** replies `01 01 01 E8 03`; the stock image does not reply.
-- **E0:** ring slots, ripple and bottom outputs appear on the next 20 ms tick, not before; PWM high-counts follow the doc formula; ring and ripple sum limits and `warm + cold ≤ 255` hold; a wrong-length E0 is ignored.
+- **Patch image:** checksum valid, header (including the check word at `0x58`) identical, and the only changed stock bytes are six retargeted `bl` instructions: the UART registration (`0x0102D3CE`) and the five stock calls of the LED set function.
+- **Stock commands unchanged (mic reports off):** the same 12 frames (`0x86/0x87/0x88`, `E1`, `E4`, wrong-length `E0` and `E2`, an unknown command), each followed by a renderer-style set call and a tick of the stock audio analysis on synthetic PCM, give identical peripheral writes, ROM calls, GPIO writes, light state, zone byte, LED frame buffers, analysis state, posts and UART replies on the stock and the patched image.
+- **E3:** replies `02 02 07 E8 03`; the stock image does not reply.
+- **E0:** ring slots, ripple and bottom outputs appear on the next 20 ms tick, not before; the two ripple bytes become the two ripple channel levels; PWM high-counts follow the doc formula; ring and ripple sum limits and `warm + cold ≤ 255` hold; a wrong-length E0 (including patch 1's 33-byte form) is ignored.
 - **Lease:** the lease runs out after `lease_ms`, the patch then stops forcing frames and posts the stock "state changed" message once; repeated E0 frames extend it; `lease_ms` above 1000 is capped at 1000; `lease_ms = 0` ends it at once. Without E-commands the patch writes no register and posts nothing.
+- **Effect gate:** with a lease active, calls of the LED set function made the way the stock renderer makes them are dropped (a "running effect" writing between two ticks cannot change the frame); without a lease they pass through unchanged (same arguments, same result as the stock image); after the lease the effect's writes take effect again. The five gated call sites are every call of that function in the stock image.
+- **Microphone (E2 / E1):** the stock audio analysis (`0x01007E50`, in its task `0x01008110`) is run on synthetic PCM: the PCM ring buffer is built in simulated RAM and filled through the firmware's own writer, the analysis and the stock consumer list run unchanged. With E2 off no E1 is sent. With E2 on, E1 frames carry exactly the analysis' level (`mean|sample| >> 5`), a beat flag that is 1 for a loud burst and 0 for a steady tone, and the peak since the last report (a one-tick burst shows as `level 5, beat 1, peak 236`); at most one per 100 ms (15..20 in 2 s of ticks); E2 off removes the consumer again (stock consumer list empty) and it can be re-enabled. E2 query/set replies as documented in §11.
 
-### What patch 1 is
+### What patch 2 is
 
-The patch (about 390 bytes at flash address `0x01052A0C`, appended to the file) works through the firmware's own registration calls, so no stock function body is edited:
+The patch (0x288 bytes at flash address `0x01052A0C`, appended to the file) works through the firmware's own registration calls; no stock function body is edited. Six stock `bl` instructions are retargeted:
 
-1. The call at `0x0102D3CE` that registers the stock UART dispatcher (`0x0100576C(0x0102D7C5, 0)`) is retargeted to the patch's init. Init makes that same call first, allocates a 0x78-byte state block with the firmware's `malloc`, then registers a second UART callback (called for every frame, with the block as its context) and a 20 ms loop task (`0x01008814`).
-2. The callback handles `E3` (reply through the stock send helper `0x0102D570`) and `E0` (copy the frame into the block, set the lease deadline). Every other command returns at once.
+1. The call at `0x0102D3CE` that registers the stock UART dispatcher (`0x0100576C(0x0102D7C5, 0)`) goes to the patch's init. Init makes that same call first, allocates a 0x88-byte state block with the firmware's `malloc`, then registers a second UART callback (called for every frame, with the block as its context) and a 20 ms loop task (`0x01008814`).
+2. The callback handles `E3` (reply through the stock send helper `0x0102D570`), `E0` (copy the frame into the block, set the lease deadline) and `E2` (set or query the mic flag). Every other command returns at once.
 3. The loop task, while a lease is active, submits the frame to the LED library every tick as 3 items (ring id 0, ripple id 2, bottom id 4; immediate copy). When the lease ends it asks the stock logic to re-apply the current state with the same message the `0x88` handler posts (`0x010288E0(5, 0x2C)`).
+4. **Effect gate.** The stock renderer calls the LED set function (`0x01002C58`) from five places (`0x01027324`, `0x010275E2`, `0x01027B72`, `0x01027D80`, `0x01027F7C`); these are the only callers in the image. They now call the patch's gate. The gate finds the state block through the loop task list (the node whose function is the patch's tick) and returns 0 without calling the set function while a lease is active; otherwise it jumps to the set function with registers and stack unchanged. The patch's own tick calls the set function directly. This replaces "pause the effect task": the effect keeps running but its writes are dropped for the length of the lease, then it continues by itself.
+5. **Microphone.** E2 bit 0 registers (and clears unregisters) a consumer with the stock audio analysis (`0x01008284(func, ctx)` / `0x01008300(func)`; the analysis task `0x01008110` calls every consumer with its 0x1C-byte result by value). The consumer keeps the latest level, a beat latch and the peak, and sends `E1 level, beat, peak` at most every 100 ms (the stock clock `0x010013F4`). While E2 is off nothing is registered, so the stock path is untouched. The stock code starts the analysis only for features that use the microphone (a music scene); E1 flows only while it runs.
 
-Rules: lease cap 1000 ms; `warm + cold` is cut to at most 255 on both white pairs (the stock mixer's sum is always 255 at most), and the LED library keeps its ring (150) and ripple (204) sum limits, so patch 1 cannot exceed the stock electrical envelope. It does not touch the zone rule, the mixer, the update service or the header. Cost without E-commands: one 0x78-byte and one 0x20-byte allocation, one 0x10-byte list node, and a loop task that returns after a flag check every 20 ms.
+Rules: lease cap 1000 ms; each pair is cut to at most 255 (the stock mixer's sum is always 255 at most), and the LED library keeps its ring (150) and ripple (204) sum limits, so the patch cannot exceed the stock electrical envelope. It does not touch the zone rule, the mixer, the update service or the header. Cost with mic reports off: one 0x88-byte and one 0x20-byte allocation, one 0x10-byte list node and a loop task that returns after a flag check every 20 ms; each renderer write pays a short list walk.
+
+### Install and rollback (bank layout, from the flash backup)
+
+Checked against `firmware/H60B0_controller_flash_full_2026-12-15.bin` (1 MB):
+
+| Region | Content |
+| --- | --- |
+| `0x000000` bank A | Stock 1.00.15, checksum `0xE49531FE`, `firmware_version` 2, entry `0x010306E5`. Identical to the captured OTA file except byte `0x18` (the lamp raised the version when it installed it). Everything from the image end `0x52A0C` to `0x69000` is erased (0xFF). |
+| `0x069000` bank B | 1.00.12 (337,488 bytes), `firmware_version` 1. Tail erased up to `0xD2000`. |
+| `0x0D2000`..`0xE5000` | Erased. |
+| `0x0E5000`.. | Settings (EasyFlash) and Bluetooth storage; not touched by an update and not examined here. |
+
+The patch applies to bank A's image as found in flash (the checksum covers `0x100` onward, so the version byte does not matter), appends about 0.7 KB inside the erased space, and refuses any other image, including bank B's. The patched image is 339,092 bytes and fits either bank.
+
+1. The lamp runs bank A (version 2), so op `01` returns bank B (`0x69000`) as the update target.
+2. Send the patched file over BLE (through the Home Assistant proxy, no Wi-Fi involvement): `03` erase, `04` start, data chunks, `09` finish. The lamp checks the checksum, then writes the header with `firmware_version = running + 1 = 3`. This overwrites 1.00.12 in bank B; stock 1.00.15 in bank A is not written and stays the fallback.
+3. **Roll back:** send the stock 1.00.15 file the same way. It goes to the then inactive bank (A) with version 4 and runs from there. An update interrupted at any point before `09` leaves the lamp on the old image (the header is written last).
+4. **If the patched image starts but its Bluetooth update service does not work, or it crashes before Bluetooth starts,** the ROM still picks the higher version (bank B), and there is no over-the-air way back: serial boot on PA2/PA3 (§6) is the recovery, which rewrites bank B. **Unverified:** the ROM's bank choice has not been checked against a ROM dump (none exists); the rule "higher version wins" is the update service's logic as read from the stock firmware (§3, §4). The patch never touches the update service, the header or the bank A image, so a lamp that boots the patched image can always be updated again.
+
+`tests/controller_sim/test_flash_backup.py` (skipped when the backup is absent) checks the bank facts above and models steps 1–2: bank A unchanged, settings and everything after `0xD2000` unchanged, bank B header version 3 > 2, checksum valid.
 
 ### Needs the real lamp (not shown by the simulator)
 
-- **Ripple payload.** The board has two ripple PWM channels (PB6, PB7), not three colour channels, and the simulator shows the ring is the only RGB output. Patch 1 therefore uses the first two bytes of "ripple RGB" as the two channel levels (third byte kept in the ripple data buffer, which the library limits to a sum of 204). Which colours those channels make, and whether the Wi-Fi side should send something else, needs a look at the lamp.
+- **Ripple channel meaning.** The board has two ripple PWM channels (PB6, PB7), not three colour channels. E0 sets them directly (a → PB6, b → PB7); which colour each makes, and whether a is the cold-side channel as for the bottom pair, needs a look at the lamp.
 - **The ring's SPI waveform.** The simulator checks the ring frame buffer the SPI encoder reads, not the 6 MHz pulses: the board record's mode byte is 0, the pulse stage runs through RAM-resident timer code, and neither was followed. The first hardware check is a ring frame on the lamp.
-- **Stock UART colour to ring.** After the `0x88` handler stores the state, the stock firmware passes it through a message queue to a renderer (`0x010272A4` calls the LED set call). The simulator does not run that layer, so "UART colour frame gives these ring values" is proven for patch 1's `E0` path end to end and for stock `0x88` up to the light state, not stock `0x88` to the ring.
-- **Whether a running stock effect fights `E0`.** The patch resubmits the frame every 20 ms while the lease is active; a stock effect task that writes the LED library between ticks could flicker against it. Not testable without the real scheduler.
-- **Lease end on a running scene.** The "state changed" post re-applies the stored static state; a scene effect keeps running on its own task and simply takes over again.
+- **Stock `0x88` to the ring (not closable in the simulator).** After the `0x88` handler stores the state and posts `(5, 0x2C)`, the message goes into the firmware's actor framework (an actor named "base mode", lookup `0x01011980`, send `0x01011370`, a transition table at `[0x20004B68]`, timers and message-pump loop tasks such as `0x01011290`), which then calls the renderer (`0x010272A4` / `0x01027560`, product geometry tables at `0x0104DB0C`). Running that needs the product setup, the actor tables and the timer service, none of which the board-init-only harness builds. So "UART colour frame gives these ring values" is proven for `E0` end to end and for stock `0x88` up to the light state, not stock `0x88` to the ring.
+- **Effects versus `E0`.** Whether a running effect writes the LED library between ticks could not be shown without the scheduler. The gate makes it moot: every stock write is dropped during the lease and the patch's own writes are the only ones. This is proven for calls made like the renderer's, not for a real effect on a real lamp. The LED set call also stores a duration byte (read by the engine tick `0x010026F4`); the patch's immediate submits write 0 to it every 20 ms. **Inferred** (the callback and context stored next to it have no readers in the image) that this has no other effect.
+- **Mic scale and source.** E1's level scale is linear and uncalibrated; the analysis only runs in music modes (the simulator feeds it synthetic PCM instead of the I2S/DMA path). Real room sound, the beat detector's behaviour on music, and the sampling rate need the lamp.
+- **Lease end on a running scene.** The "state changed" post re-applies the stored static state; a scene effect keeps running on its own task and takes over again as soon as the gate opens.
 - **Lamp off / LED engine asleep:** behaviour of `E0` while the lamp is off.
-- **Timing and load:** real UART frame timing, 50 fps `E0` load next to the BLE stack and the watchdog, heap headroom, flashing and rolling back the patched file (§4, §9), power and temperature (§12, §13 steps 3–5).
+- **Timing and load:** real UART frame timing, 50 fps `E0` load next to the BLE stack and the watchdog, heap headroom, flashing and rolling back the patched file (above, §4, §9), power and temperature (§12, §13 steps 3–5).

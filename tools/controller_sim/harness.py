@@ -37,6 +37,12 @@ CALLBACK_HEAD = 0x20004338
 CUR_FRAME = 0x20003D0C        # current frame, 0x18 bytes per output
 ITEM_STRIDE = 0x18
 PWM_BASE = 0x500E0000
+AUDIO_ENABLED = 0x20004538    # stock flag: the analysis function does work
+AUDIO_RUNNING = 0x2000454A    # stock flag: consumers are called with the analysis result
+AUDIO_CONFIG = 0x200031F8     # analysis configuration (3 words, copied by value into the analysis call)
+AUDIO_FIFO = 0x20004558       # pointer to the PCM ring buffer the analysis reads
+AUDIO_FIFO_WRITE = 0x20000DAD  # RAM-resident ring buffer write: (buf, src, len)
+AUDIO_FIFO_SIZE = 8192
 
 # LED library output ids (item byte 0xC): ring, ripple pair, bottom pair
 OUT_RING, OUT_RIPPLE, OUT_BOTTOM = 0, 2, 4
@@ -139,14 +145,21 @@ class LampSim(ControllerSim):
         struct.pack_into("<I", it, 0x10, len(data))
         return bytes(it), bytes(data)
 
-    def submit(self, items: list[tuple[bytes, bytes]], duration: int = 0) -> int:
+    def submit(self, items: list[tuple[bytes, bytes]], duration: int = 0, entry: int = LED_SET) -> int:
+        """Call the set API; `entry` is the function to call (default the set function itself;
+        pass render_entry() to go the way the stock renderer does)."""
         blob = bytearray()
         for it, data in items:
             ptr = self.scratch(data)
             b = bytearray(it)
             struct.pack_into("<I", b, 0x14, ptr)
             blob += b
-        return self.call(LED_SET, self.scratch(bytes(blob)), len(items), duration, 0, 0)
+        return self.call(entry, self.scratch(bytes(blob)), len(items), duration, 0, 0)
+
+    def render_entry(self) -> int:
+        """What the stock renderer's first set call (0x01027324) calls in this image: the LED set
+        function itself in the stock image, the patch's gate in a patched one."""
+        return self.bl_target(0x01027324)
 
     def frame_item(self, out_id: int) -> tuple[int, int, bytes]:
         """(gain0, gain1, data) of the current frame of output slot `out_id` (record index id//2)."""
@@ -190,3 +203,22 @@ class LampSim(ControllerSim):
 
     def set_zone_state(self, bits: int) -> None:
         self.set_u8(ZONE_BYTE, (self.u8(ZONE_BYTE) & ~7) | bits)
+
+    # ------------------------------------------------------------------ microphone analysis
+    def mic_setup(self) -> None:
+        """Give the stock audio analysis a PCM ring buffer and switch it on, as the stock code does
+        when a music mode starts (the I2S/DMA side that normally fills the buffer is not emulated)."""
+        data = self.scratch(bytes(AUDIO_FIFO_SIZE))
+        fifo = self.scratch(bytes(0x20))
+        self.write(fifo, struct.pack("<5I", AUDIO_FIFO_SIZE, 0, 0, 0, data))
+        self.write(AUDIO_FIFO, struct.pack("<I", fifo))
+        self.set_u8(AUDIO_ENABLED, 1)
+        self.set_u8(AUDIO_RUNNING, 1)
+        # word 0: mode 0; word 1: spectrum + beat analysis on, thresholds 100 / 100
+        self.write(AUDIO_CONFIG, bytes([0, 0, 0x20, 0, 3, 100, 100, 0, 0, 0, 0, 0]))
+        self.mic_fifo = fifo
+
+    def mic_feed(self, samples: list[int]) -> None:
+        """Append signed 16-bit PCM samples to the ring buffer (through the firmware's own writer)."""
+        pcm = struct.pack(f"<{len(samples)}h", *samples)
+        self.call(AUDIO_FIFO_WRITE, self.mic_fifo, self.scratch(pcm), len(pcm))
