@@ -1,0 +1,660 @@
+"""One Govee LAN lamp: the "last set" state model and every command that changes it.
+
+The lamp only reports power, brightness and colour (and the H60B0 does so unreliably), so
+everything else (zones, ripple speed, scene, music, segments) is what Librevee last set.
+That model is saved in `.storage` and restored at start-up. Restoring never sends anything
+to the lamp.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import logging
+from typing import Any
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.storage import Store
+from homeassistant.util.color import color_temperature_to_rgb
+
+from . import frames as fr
+from .const import (
+    CONF_POLL_INTERVAL,
+    CONF_SEGMENT_COUNT,
+    DEFAULT_H6072_SEGMENTS,
+    DEFAULT_LAMP_POLL_INTERVAL_S,
+    SIGNAL_LAMP_UPDATE,
+)
+from .lan import (
+    LanClient,
+    LanDevice,
+    LanLamp,
+    msg_brightness,
+    msg_color,
+    msg_turn,
+)
+from .looks import KIND_SNAPSHOT, KINDS, LooksStore
+from .models import MODELS, ZONE_IDS, ZONE_ON_TURNS_OFF, ZONES, LampModel
+from .scenes import SceneCatalogue
+
+_LOGGER = logging.getLogger(__name__)
+
+STORE_VERSION = 1
+SAVE_DELAY_S = 1.0
+STATUS_GRACE_S = 0.5
+REDISCOVER_INTERVAL_S = 60.0
+SIDE_SEGMENTS = 8
+Rgb = tuple[int, int, int]
+
+
+def approx_rgb(kelvin: int) -> Rgb:
+    """RGB look of a white temperature (the app sends it next to the Kelvin value)."""
+    r, g, b = color_temperature_to_rgb(kelvin)
+    return (round(r), round(g), round(b))
+
+
+@dataclass
+class ZoneState:
+    on: bool | None = None  # None: never set by us
+    brightness: int = 100
+    rgb: Rgb = (255, 255, 255)
+    kelvin: int | None = None  # None: RGB colour
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"on": self.on, "brightness": self.brightness, "rgb": list(self.rgb), "kelvin": self.kelvin}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ZoneState:
+        rgb = data.get("rgb") or (255, 255, 255)
+        return cls(
+            on=data.get("on"),
+            brightness=int(data.get("brightness", 100)),
+            rgb=(int(rgb[0]), int(rgb[1]), int(rgb[2])),
+            kelvin=data.get("kelvin"),
+        )
+
+
+@dataclass
+class LampState:
+    power: bool | None = None
+    brightness: int = 100
+    rgb: Rgb = (255, 255, 255)
+    kelvin: int | None = None
+    active: dict[str, str] | None = None  # {"kind": scene|diy|snapshot, "name": ...}
+    zones: dict[str, ZoneState] = field(default_factory=dict)
+    ripple_speed: int = 50
+    music_on: bool = False
+    music_mode: str | None = None
+    music_sensitivity: int = 50
+    segments: list[list[int] | None] = field(default_factory=list)
+    migrated: bool = False  # the old `govee` names/areas were already copied
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "power": self.power,
+            "brightness": self.brightness,
+            "rgb": list(self.rgb),
+            "kelvin": self.kelvin,
+            "active": self.active,
+            "zones": {k: z.as_dict() for k, z in self.zones.items()},
+            "ripple_speed": self.ripple_speed,
+            "music_on": self.music_on,
+            "music_mode": self.music_mode,
+            "music_sensitivity": self.music_sensitivity,
+            "segments": self.segments,
+            "migrated": self.migrated,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LampState:
+        state = cls()
+        rgb = data.get("rgb") or state.rgb
+        state.power = data.get("power")
+        state.brightness = int(data.get("brightness", state.brightness))
+        state.rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+        state.kelvin = data.get("kelvin")
+        state.active = data.get("active")
+        state.zones = {k: ZoneState.from_dict(v) for k, v in (data.get("zones") or {}).items()}
+        state.ripple_speed = int(data.get("ripple_speed", state.ripple_speed))
+        state.music_on = bool(data.get("music_on", False))
+        state.music_mode = data.get("music_mode")
+        state.music_sensitivity = int(data.get("music_sensitivity", state.music_sensitivity))
+        state.segments = list(data.get("segments") or [])
+        state.migrated = bool(data.get("migrated", False))
+        return state
+
+
+class LibreveeLamp:
+    """Controller for one lamp; entities read `state` and call the methods below."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        *,
+        device_id: str,
+        sku: str,
+        name: str,
+        host: str,
+        client: LanClient,
+        looks: LooksStore,
+        options: dict[str, Any] | None = None,
+        versions: dict[str, str] | None = None,
+        on_host_changed: Any = None,
+        auto_fetch_scenes: bool = True,
+        rediscover_interval: float = REDISCOVER_INTERVAL_S,
+        lan_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self.hass = hass
+        self.device_id = device_id
+        self.model: LampModel = MODELS[sku]
+        self.sku = sku
+        self.name = name
+        self.host = host
+        self.versions = dict(versions or {})
+        self.looks = looks
+        self.options = dict(options or {})
+        self.catalogue = SceneCatalogue(hass, sku)
+        self.state = LampState()
+        self._client = client
+        self._on_host_changed = on_host_changed
+        self._auto_fetch = auto_fetch_scenes
+        self._rediscover_interval = rediscover_interval
+        self._rediscover_task: asyncio.Task[None] | None = None
+        self._bg: set[asyncio.Task[None]] = set()
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORE_VERSION, f"librevee.lamp_{device_id.replace(':', '').lower()}"
+        )
+        self.reported: dict[str, Any] = {}
+        self.signal = f"{SIGNAL_LAMP_UPDATE}_{device_id}"
+        self._lan = LanLamp(
+            client,
+            host,
+            poll_interval=float(
+                self.options.get(CONF_POLL_INTERVAL, DEFAULT_LAMP_POLL_INTERVAL_S)
+            ),
+            on_status=self._handle_status,
+            on_connected=self._handle_connected,
+            on_seen=self._handle_seen,
+            **(lan_kwargs or {}),
+        )
+
+    # -- lifecycle ---------------------------------------------------------------------
+
+    async def async_start(self, first_reply_timeout: float = 3.0) -> None:
+        """Load saved state and the scene cache, then start polling. Sends no command."""
+        saved = await self._store.async_load()
+        if saved:
+            self.state = LampState.from_dict(saved)
+        self._normalise_state()
+        await self.catalogue.async_load()
+        self._lan.start()
+        await self._lan.async_wait_first_reply(first_reply_timeout)
+        if not self.connected:
+            self._ensure_rediscovery()  # it may have a new address since the last run
+        if self._auto_fetch and not self.catalogue.scenes:
+            self._spawn(self._async_fetch_quietly())
+
+    async def async_stop(self) -> None:
+        for task in list(self._bg):
+            task.cancel()
+        if self._rediscover_task is not None:
+            self._rediscover_task.cancel()
+        await self._lan.async_stop()
+        await self._store.async_save(self.state.as_dict())
+
+    def _spawn(self, coro: Any) -> None:
+        task = self.hass.async_create_background_task(coro, f"librevee-lamp-{self.device_id}")
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    def _normalise_state(self) -> None:
+        s = self.state
+        if self.model.zones:
+            for zone in ZONES:
+                s.zones.setdefault(zone, ZoneState())
+            if s.zones["bottom"].kelvin is None:
+                s.zones["bottom"].kelvin = self.model.min_kelvin
+        count = self.segment_count
+        s.segments = (list(s.segments) + [None] * count)[:count]
+        if s.music_mode not in self.model.music_modes:
+            s.music_mode = self.model.music_modes[0]
+
+    @callback
+    def commit(self) -> None:
+        """Tell entities the model changed and save it (debounced)."""
+        async_dispatcher_send(self.hass, self.signal)
+        self._store.async_delay_save(self.state.as_dict, SAVE_DELAY_S)
+
+    # -- properties --------------------------------------------------------------------
+
+    @property
+    def connected(self) -> bool:
+        return self._lan.connected
+
+    @property
+    def segment_count(self) -> int:
+        if self.model.zones:
+            return SIDE_SEGMENTS
+        return max(1, min(8, int(self.options.get(CONF_SEGMENT_COUNT, DEFAULT_H6072_SEGMENTS))))
+
+    @property
+    def segmented_zone(self) -> str | None:
+        """Zone that takes segment commands: the H60B0 side ring (None on the H6072)."""
+        return "side" if self.model.zones else None
+
+    def segment_mask(self, indices: list[int]) -> int:
+        if self.model.zones:
+            return fr.side_segment_mask(indices)
+        return fr.lyra_segment_mask(indices)
+
+    @property
+    def all_segments_mask(self) -> int:
+        return self.segment_mask(list(range(self.segment_count)))
+
+    def zone_is_on(self, zone: str) -> bool | None:
+        """One answer per zone, shared by its switch and its light."""
+        on = self.state.zones[zone].on
+        if on is None:
+            return None
+        return on and self.state.power is not False
+
+    # -- LAN callbacks -----------------------------------------------------------------
+
+    @callback
+    def _handle_status(self, data: dict[str, Any]) -> None:
+        self.reported = data
+        s = self.state
+        loop = asyncio.get_running_loop()
+        recent = self._lan.last_command_at
+        if recent is not None and loop.time() - recent < STATUS_GRACE_S:
+            self.commit()
+            return
+        if self.model.zones:
+            # devStatus disagrees with writes on the H60B0: use it only to learn the first power state.
+            if s.power is None and "onOff" in data:
+                s.power = bool(data["onOff"])
+        else:
+            if "onOff" in data:
+                s.power = bool(data["onOff"])
+            if data.get("brightness"):
+                s.brightness = max(1, min(100, int(data["brightness"])))
+            kelvin = int(data.get("colorTemInKelvin") or 0)
+            color = data.get("color") or {}
+            if kelvin:
+                s.kelvin = max(self.model.min_kelvin, min(self.model.max_kelvin, kelvin))
+            elif any(color.get(c) for c in "rgb"):
+                s.rgb = (int(color.get("r", 0)), int(color.get("g", 0)), int(color.get("b", 0)))
+                s.kelvin = None
+        self.commit()
+
+    @callback
+    def _handle_connected(self, connected: bool) -> None:
+        async_dispatcher_send(self.hass, self.signal)
+        if not connected:
+            self._ensure_rediscovery()
+
+    def _ensure_rediscovery(self) -> None:
+        if self._rediscover_task is None or self._rediscover_task.done():
+            self._rediscover_task = self.hass.async_create_background_task(
+                self._async_rediscover(), f"librevee-rediscover-{self.device_id}"
+            )
+
+    @callback
+    def _handle_seen(self, device: LanDevice) -> None:
+        if device.device_id == self.device_id and device.versions != self.versions:
+            self.versions = dict(device.versions)
+            async_dispatcher_send(self.hass, self.signal)
+
+    async def _async_rediscover(self) -> None:
+        """While the lamp is silent, look for it: it may have a new IP address."""
+        while not self.connected:
+            await asyncio.sleep(self._rediscover_interval)
+            if self.connected:
+                return
+            found = await self._client.async_scan(3.0, [self.host])
+            device = found.get(self.device_id)
+            if device is not None and device.ip != self.host:
+                _LOGGER.info("%s moved from %s to %s", self.name, self.host, device.ip)
+                self.host = device.ip
+                self._lan.set_ip(device.ip)
+                self._lan.request_status()
+                if self._on_host_changed is not None:
+                    self._on_host_changed(device.ip)
+
+    async def _async_fetch_quietly(self) -> None:
+        try:
+            await self.async_refresh_scenes()
+        except Exception as err:  # noqa: BLE001 - offline start must work from the cache
+            _LOGGER.warning("Could not download the %s scene list: %s", self.sku, err)
+
+    # -- whole-lamp commands -----------------------------------------------------------
+
+    def _clamp_kelvin(self, kelvin: int) -> int:
+        return max(self.model.min_kelvin, min(self.model.max_kelvin, int(kelvin)))
+
+    def _ensure_power(self) -> None:
+        if self.state.power is not True:
+            self._lan.send_message(msg_turn(True), key="turn")
+            self.state.power = True
+
+    def _leave_music(self) -> None:
+        self.state.music_on = False
+
+    async def async_turn_on(
+        self,
+        brightness_pct: int | None = None,
+        rgb: Rgb | None = None,
+        kelvin: int | None = None,
+    ) -> None:
+        s = self.state
+        if kelvin is not None:
+            kelvin = self._clamp_kelvin(kelvin)
+            rgb = None
+        if brightness_pct is None and rgb is None and kelvin is None:
+            self._lan.send_message(msg_turn(True), key="turn")
+            s.power = True
+        else:
+            self._ensure_power()
+            if brightness_pct is not None:
+                s.brightness = max(1, min(100, int(brightness_pct)))
+                self._lan.send_message(msg_brightness(s.brightness), key="brightness")
+                self._leave_music()
+            if rgb is not None or kelvin is not None:
+                s.rgb, s.kelvin = (rgb, None) if rgb is not None else (s.rgb, kelvin)
+                self._lan.send_message(msg_color(s.rgb, s.kelvin), key="color")
+                s.active = None
+                self._leave_music()
+        self.commit()
+
+    async def async_turn_off(self) -> None:
+        self._lan.send_message(msg_turn(False), key="turn")
+        self.state.power = False
+        self.commit()
+
+    def _resend_base_look(self) -> None:
+        """Send the current colour and brightness; this ends a scene or music mode."""
+        s = self.state
+        self._lan.send_message(msg_brightness(s.brightness), key="brightness")
+        self._lan.send_message(msg_color(s.rgb, s.kelvin), key="color")
+
+    # -- scenes, looks -----------------------------------------------------------------
+
+    async def async_refresh_scenes(self) -> int:
+        count = await self.catalogue.async_refresh()
+        async_dispatcher_send(self.hass, self.signal)
+        return count
+
+    def _play(self, kind: str, name: str, frames: list[bytes]) -> None:
+        self._ensure_power()
+        self._lan.send_frames(frames, key="look")
+        self.state.active = {"kind": kind, "name": name}
+        self._leave_music()
+        self.commit()
+
+    async def async_apply_scene(self, name: str) -> None:
+        scene = self.catalogue.get(name)
+        if scene is None:
+            raise ServiceValidationError(f"Unknown scene {name!r}")
+        self._play("scene", name, scene.frames())
+
+    async def async_apply_look(self, kind: str, name: str) -> None:
+        frames = self.looks.frames(self.device_id, kind, name)
+        if frames is None:
+            raise ServiceValidationError(f"Unknown {kind} look {name!r}")
+        self._play(kind, name, frames)
+
+    async def async_clear_effect(self) -> None:
+        """"None" in a scene select: forget the effect and re-send colour and brightness."""
+        s = self.state
+        had_effect = s.active is not None
+        s.active = None
+        if had_effect and s.power is True:
+            self._resend_base_look()
+        self.commit()
+
+    def snapshot_frames(self) -> list[bytes]:
+        """Frames that would bring the lamp back to its current (last set) look."""
+        s = self.state
+        if s.active is not None:
+            kind, name = s.active["kind"], s.active["name"]
+            if kind == "scene":
+                scene = self.catalogue.get(name)
+                if scene is not None:
+                    return scene.frames()
+            else:
+                frames = self.looks.frames(self.device_id, kind, name)
+                if frames is not None:
+                    return frames
+        out: list[bytes] = [fr.master_brightness(s.brightness)]
+        if self.model.zones:
+            for zone in ZONES:
+                if s.zones[zone].on is False:
+                    out.append(fr.zone_power(ZONE_IDS[zone], False))
+            for zone in ZONES:
+                z = s.zones[zone]
+                if z.on is not True:
+                    continue
+                out.append(fr.zone_power(ZONE_IDS[zone], True))
+                out.extend(self._zone_color_frames(zone, z.rgb, z.kelvin, z.brightness))
+            if s.zones["ripple"].on is not None:
+                out.append(fr.ripple_speed(s.ripple_speed))
+        else:
+            out.extend(self._segment_snapshot())
+        if len(out) < 2:
+            raise ServiceValidationError("Nothing to save yet: this lamp has no last-set look")
+        return out
+
+    def _segment_snapshot(self) -> list[bytes]:
+        s = self.state
+        mask_all = self.all_segments_mask
+        base = (s.rgb, s.kelvin)
+        groups: dict[Rgb, list[int]] = {}
+        for index, colour in enumerate(s.segments):
+            if colour is not None:
+                groups.setdefault((colour[0], colour[1], colour[2]), []).append(index)
+        out: list[bytes] = []
+        if not groups:
+            out.append(self._h6072_color_frame(base[0], base[1], mask_all))
+        for rgb, indices in groups.items():
+            out.append(self._h6072_color_frame(rgb, None, self.segment_mask(indices)))
+        return out
+
+    def _h6072_color_frame(self, rgb: Rgb, kelvin: int | None, mask: int) -> bytes:
+        white = approx_rgb(kelvin) if kelvin else (0, 0, 0)
+        return fr.segments_color(None if kelvin else rgb, kelvin, white, mask)
+
+    async def async_save_look(
+        self, name: str, frames: list[bytes] | None = None, kind: str = KIND_SNAPSHOT
+    ) -> list[bytes]:
+        if kind not in KINDS:
+            raise ServiceValidationError(f"Look kind must be one of {', '.join(KINDS)}")
+        if frames is None:
+            frames = self.snapshot_frames()
+        try:
+            await self.looks.async_save(self.device_id, kind, name, frames)
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+        async_dispatcher_send(self.hass, self.signal)
+        return frames
+
+    async def async_delete_look(self, name: str, kind: str = KIND_SNAPSHOT) -> None:
+        if not await self.looks.async_delete(self.device_id, kind, name):
+            raise ServiceValidationError(f"No {kind} look named {name!r}")
+        if self.state.active == {"kind": kind, "name": name}:
+            self.state.active = None
+        self.commit()
+
+    async def async_rename_look(self, name: str, new_name: str, kind: str = KIND_SNAPSHOT) -> None:
+        try:
+            renamed = await self.looks.async_rename(self.device_id, kind, name, new_name)
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+        if not renamed:
+            raise ServiceValidationError(f"No {kind} look named {name!r}")
+        if self.state.active == {"kind": kind, "name": name}:
+            self.state.active = {"kind": kind, "name": new_name.strip()}
+        self.commit()
+
+    def looks_by_kind(self) -> dict[str, list[str]]:
+        return {kind: self.looks.names(self.device_id, kind) for kind in KINDS}
+
+    def zone_attributes(self) -> dict[str, dict[str, Any]]:
+        """Last-set state of every zone, for the lights' attributes (H60B0)."""
+        return {
+            zone: {**z.as_dict(), "on": self.zone_is_on(zone)} for zone, z in self.state.zones.items()
+        }
+
+    async def async_send_frames(self, frames: list[bytes]) -> None:
+        self._lan.send_frames(frames)
+
+    # -- zones (H60B0) -----------------------------------------------------------------
+
+    def _zone_color_frames(
+        self, zone: str, rgb: Rgb, kelvin: int | None, brightness: int | None
+    ) -> list[bytes]:
+        out: list[bytes] = []
+        shade = approx_rgb(kelvin) if kelvin else rgb
+        if zone == "ripple":
+            out.append(fr.ripple_color(shade, kelvin))
+            if brightness is not None:
+                out.append(fr.ripple_brightness(brightness))
+        elif zone == "side":
+            mask = fr.side_segment_mask(list(range(SIDE_SEGMENTS)))
+            out.append(fr.side_color(shade, kelvin, mask))
+            if brightness is not None:
+                out.append(fr.side_brightness(brightness, mask))
+        else:
+            out.append(fr.bottom_color_temp(kelvin or self.model.min_kelvin))
+            if brightness is not None:
+                out.append(fr.bottom_brightness(brightness))
+        return out
+
+    async def async_zone_set(
+        self,
+        zone: str,
+        *,
+        on: bool | None = None,
+        brightness_pct: int | None = None,
+        rgb: Rgb | None = None,
+        kelvin: int | None = None,
+    ) -> None:
+        """Change one zone. Anything but `on=False` lights it, then applies colour/brightness."""
+        if not self.model.zones:
+            raise ServiceValidationError(f"{self.sku} has no zones")
+        s = self.state
+        z = s.zones[zone]
+        if zone == "bottom" and rgb is not None:
+            raise ServiceValidationError("The bottom light is white only")
+        if kelvin is not None:
+            kelvin = max(2700, min(6500, int(kelvin)))
+            rgb = None
+        frames: list[bytes] = []
+        if on is False:
+            frames.append(fr.zone_power(ZONE_IDS[zone], False))
+            z.on = False
+        else:
+            if s.power is False:
+                self._ensure_power()
+            if on is True or not self.zone_is_on(zone):
+                frames.append(fr.zone_power(ZONE_IDS[zone], True))
+                z.on = True
+                s.zones[ZONE_ON_TURNS_OFF[zone]].on = False  # the lamp does this itself
+            if rgb is not None:
+                z.rgb, z.kelvin = rgb, None
+            elif kelvin is not None:
+                z.kelvin = kelvin
+            if brightness_pct is not None:
+                z.brightness = max(1, min(100, int(brightness_pct)))
+            if rgb is not None or kelvin is not None:
+                frames.extend(
+                    self._zone_color_frames(
+                        zone, z.rgb, z.kelvin, z.brightness if brightness_pct is not None else None
+                    )
+                )
+            elif brightness_pct is not None:
+                frames.extend(self._zone_color_frames(zone, z.rgb, z.kelvin, z.brightness)[-1:])
+        # Only colour/brightness-only updates may replace each other (slider drags); anything
+        # that carries the zone's on/off frame must always arrive.
+        has_power = any(f[:2] == b"\x33\x30" for f in frames)
+        part = "color" if rgb is not None or kelvin is not None else "brightness"
+        self._lan.send_frames(frames, key=None if has_power else f"zone-{zone}-{part}")
+        self.commit()
+
+    async def async_set_ripple_speed(self, speed: int) -> None:
+        if not self.model.zones:
+            raise ServiceValidationError(f"{self.sku} has no ripple")
+        self.state.ripple_speed = max(0, min(100, int(speed)))
+        self._lan.send_frames([fr.ripple_speed(self.state.ripple_speed)], key="ripple-speed")
+        self.commit()
+
+    # -- segments ----------------------------------------------------------------------
+
+    async def async_set_segments(
+        self,
+        segments: list[int],
+        *,
+        rgb: Rgb | None = None,
+        kelvin: int | None = None,
+        brightness_pct: int | None = None,
+    ) -> None:
+        count = self.segment_count
+        if not segments or any(i < 0 or i >= count for i in segments):
+            raise ServiceValidationError(f"Segments are numbered 0 to {count - 1}")
+        if rgb is None and kelvin is None and brightness_pct is None:
+            raise ServiceValidationError("Give a colour, a colour temperature or a brightness")
+        if rgb is not None and kelvin is not None:
+            raise ServiceValidationError("Give either a colour or a colour temperature, not both")
+        mask = self.segment_mask(segments)
+        out: list[bytes] = []
+        if kelvin is not None:
+            kelvin = self._clamp_kelvin(kelvin)
+        shade = rgb if rgb is not None else (approx_rgb(kelvin) if kelvin else None)
+        if self.model.zones:
+            if rgb is not None or kelvin is not None:
+                out.append(fr.side_color(shade or (0, 0, 0), kelvin, mask))
+            if brightness_pct is not None:
+                out.append(fr.side_brightness(brightness_pct, mask))
+        else:
+            if rgb is not None or kelvin is not None:
+                out.append(self._h6072_color_frame(rgb or (0, 0, 0), kelvin, mask))
+            if brightness_pct is not None:
+                out.append(fr.segments_brightness(brightness_pct, mask))
+        self._ensure_power()
+        self._lan.send_frames(out)
+        if shade is not None:
+            for i in segments:
+                self.state.segments[i] = list(shade)
+            self.state.active = None
+        self._leave_music()
+        self.commit()
+
+    # -- music (frame UNVERIFIED) --------------------------------------------------------
+
+    async def async_set_music(
+        self,
+        *,
+        on: bool | None = None,
+        mode: str | None = None,
+        sensitivity: int | None = None,
+    ) -> None:
+        s = self.state
+        if mode is not None:
+            if mode not in self.model.music_modes:
+                raise ServiceValidationError(f"Unknown music mode {mode!r}")
+            s.music_mode = mode
+        if sensitivity is not None:
+            s.music_sensitivity = max(0, min(100, int(sensitivity)))
+        want_on = s.music_on if on is None else on
+        if on is None and mode is not None:
+            want_on = True  # picking a mode starts it
+        if want_on:
+            self._ensure_power()
+            code = self.model.music_code(s.music_mode or self.model.music_modes[0])
+            self._lan.send_frames([fr.music(code, s.music_sensitivity)], key="music")
+            s.active = None
+        elif s.music_on:
+            self._lan.send_message(msg_brightness(s.brightness), key="brightness")
+        s.music_on = want_on
+        self.commit()

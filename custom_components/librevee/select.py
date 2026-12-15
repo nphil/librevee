@@ -1,0 +1,125 @@
+"""Select platform for Govee LAN lamps (scenes, saved looks, music mode)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.components.select import SelectEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .lamp import LibreveeLamp
+from .lamp_entity import LampEntity
+from .looks import KIND_DIY, KIND_SNAPSHOT
+
+NONE_OPTION = "None"
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up the lamp selects (the heater has none)."""
+    lamp = entry.runtime_data
+    if not isinstance(lamp, LibreveeLamp):
+        return
+    async_add_entities(
+        [
+            LampSceneSelect(lamp),
+            LampLookSelect(lamp, KIND_DIY, "diy_scene", "DIY Scene"),
+            LampLookSelect(lamp, KIND_SNAPSHOT, "snapshot", "Snapshot"),
+            LampMusicSelect(lamp),
+        ]
+    )
+
+
+class _EffectSelect(LampEntity, SelectEntity):
+    """Select of one kind of look. "None" forgets the look and re-sends colour and brightness."""
+
+    _attr_assumed_state = True
+    kind: str
+
+    @property
+    def _names(self) -> list[str]:
+        raise NotImplementedError
+
+    @property
+    def options(self) -> list[str]:
+        return [NONE_OPTION, *self._names]
+
+    @property
+    def current_option(self) -> str:
+        active = self.lamp.state.active
+        if active and active["kind"] == self.kind and active["name"] in self._names:
+            return active["name"]
+        return NONE_OPTION
+
+    async def _apply(self, name: str) -> None:
+        raise NotImplementedError
+
+    async def async_select_option(self, option: str) -> None:
+        if option == NONE_OPTION:
+            active = self.lamp.state.active
+            if active and active["kind"] == self.kind:
+                await self.lamp.async_clear_effect()
+            return
+        await self._apply(option)
+
+
+class LampSceneSelect(_EffectSelect):
+    """Govee's built-in scenes, from the cached catalogue."""
+
+    kind = "scene"
+    _attr_icon = "mdi:palette"
+    _unrecorded_attributes = frozenset({"categories"})
+
+    def __init__(self, lamp: LibreveeLamp) -> None:
+        super().__init__(lamp, "scene", "Scene")
+
+    @property
+    def _names(self) -> list[str]:
+        return self.lamp.catalogue.names
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"categories": self.lamp.catalogue.categories}
+
+    async def _apply(self, name: str) -> None:
+        await self.lamp.async_apply_scene(name)
+
+
+class LampLookSelect(_EffectSelect):
+    """Looks saved with `librevee.save_look` (the "DIY Scene" and "Snapshot" selects)."""
+
+    _attr_icon = "mdi:image-filter-vintage"
+
+    def __init__(self, lamp: LibreveeLamp, kind: str, key: str, name: str) -> None:
+        super().__init__(lamp, key, name)
+        self.kind = kind
+
+    @property
+    def _names(self) -> list[str]:
+        return self.lamp.looks.names(self.lamp.device_id, self.kind)
+
+    async def _apply(self, name: str) -> None:
+        await self.lamp.async_apply_look(self.kind, name)
+
+
+class LampMusicSelect(LampEntity, SelectEntity):
+    """Music effect. Picking one starts music mode (frame not yet verified on hardware)."""
+
+    _attr_assumed_state = True
+    _attr_icon = "mdi:music"
+
+    def __init__(self, lamp: LibreveeLamp) -> None:
+        super().__init__(lamp, "music_mode", "Music Mode")
+        self._attr_options = list(lamp.model.music_modes)
+
+    @property
+    def current_option(self) -> str | None:
+        return self.lamp.state.music_mode
+
+    async def async_select_option(self, option: str) -> None:
+        await self.lamp.async_set_music(mode=option)

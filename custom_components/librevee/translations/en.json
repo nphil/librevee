@@ -2,6 +2,14 @@
   "config": {
     "step": {
       "user": {
+        "title": "Add to Librevee",
+        "description": "What do you want to add?",
+        "menu_options": {
+          "hub": "Heater hub (H7131 local MQTT and OTA)",
+          "lamp": "Govee LAN lamp (H6072, H60B0)"
+        }
+      },
+      "hub": {
         "title": "Set up Librevee",
         "description": "Starts the local MQTT hub and HTTP OTA endpoint for patched Govee heaters, and registers the Librevee Lovelace heater card. Disable the MQTT hub for card-only / ESPHome mode.",
         "data": {
@@ -10,7 +18,31 @@
           "mqtt_port": "MQTT port",
           "enable_ota_endpoint": "Enable HTTP /ota endpoint"
         }
+      },
+      "lamp": {
+        "title": "Add a Govee lamp",
+        "description": "Lamps found on your network are listed. Enable LAN Control in the Govee app first. Choose \"Enter an IP address\" if yours is not listed.",
+        "data": {
+          "device": "Lamp"
+        }
+      },
+      "ip": {
+        "title": "Lamp address",
+        "description": "IP address of the lamp.",
+        "data": {
+          "host": "IP address"
+        }
+      },
+      "name": {
+        "title": "Name the lamp",
+        "description": "{sku} at {host}. This is the device name; entity ids are made from it. If the old Govee integration has this lamp, its name is offered.",
+        "data": {
+          "name": "Name"
+        }
       }
+    },
+    "error": {
+      "cannot_connect": "The lamp did not answer. Check the address and that LAN Control is on."
     },
     "abort": {
       "already_configured": "Librevee is already configured."
@@ -20,12 +52,116 @@
     "step": {
       "init": {
         "title": "Librevee options",
-        "description": "Adjust the local MQTT broker settings, HTTP OTA endpoint, or switch to card-only / ESPHome mode.",
+        "description": "Hub: local MQTT broker, HTTP OTA endpoint, card-only mode. Lamp: how often the lamp is asked for its state.",
         "data": {
           "enable_mqtt_hub": "Enable local MQTT hub",
           "mqtt_host": "MQTT bind address",
           "mqtt_port": "MQTT port",
-          "enable_ota_endpoint": "Enable HTTP /ota endpoint"
+          "enable_ota_endpoint": "Enable HTTP /ota endpoint",
+          "poll_interval": "Status check interval (seconds)",
+          "segment_count": "Segments (H6072, 1 to 8)"
+        }
+      }
+    }
+  },
+  "services": {
+    "set_segments": {
+      "name": "Set segments",
+      "description": "Colour or dim individual segments of a lamp. Segment 0 is the top. H6072: the lamp light. H60B0: the Side light.",
+      "fields": {
+        "segments": {
+          "name": "Segments",
+          "description": "Segment numbers, 0 is the top."
+        },
+        "rgb_color": {
+          "name": "Colour",
+          "description": "RGB colour."
+        },
+        "color_temp_kelvin": {
+          "name": "Colour temperature",
+          "description": "White temperature in Kelvin."
+        },
+        "brightness_pct": {
+          "name": "Brightness",
+          "description": "Brightness of the segments in percent."
+        }
+      }
+    },
+    "send_frames": {
+      "name": "Send frames",
+      "description": "Advanced: send raw 20-byte Govee frames (hex) to the lamp, paced and batched.",
+      "fields": {
+        "frames": {
+          "name": "Frames",
+          "description": "List of hex frames, 20 bytes each (19 bytes get the checksum added)."
+        }
+      }
+    },
+    "save_look": {
+      "name": "Save look",
+      "description": "Save a named look from a frame list, or (default) from what the lamp was last set to.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Name shown in the Snapshot or DIY Scene select."
+        },
+        "frames": {
+          "name": "Frames",
+          "description": "List of hex frames that recreate the look. Not together with from_current."
+        },
+        "kind": {
+          "name": "Kind",
+          "description": "Which select the look appears in."
+        },
+        "from_current": {
+          "name": "From current",
+          "description": "Build the look from the lamp's last-set zones, segments, colour and brightness (the default when no frames are given)."
+        }
+      }
+    },
+    "delete_look": {
+      "name": "Delete look",
+      "description": "Remove a saved look.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Look to remove."
+        },
+        "kind": {
+          "name": "Kind",
+          "description": "Which list the look is in."
+        }
+      }
+    },
+    "apply_look": {
+      "name": "Apply look",
+      "description": "Play a saved look on the lamp.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Look to play."
+        },
+        "kind": {
+          "name": "Kind",
+          "description": "Which list the look is in."
+        }
+      }
+    },
+    "rename_look": {
+      "name": "Rename look",
+      "description": "Rename a saved look.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Current name."
+        },
+        "new_name": {
+          "name": "New name",
+          "description": "New name."
+        },
+        "kind": {
+          "name": "Kind",
+          "description": "Which list the look is in."
         }
       }
     }

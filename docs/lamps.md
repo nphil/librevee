@@ -1,0 +1,82 @@
+# Govee LAN lamps (H6072 Lyra, H60B0 Uplighter)
+
+Librevee controls these lamps over Govee's own **LAN API** (UDP on the local network). No cloud, no firmware change, no Bluetooth. The lamp must have **LAN Control** switched on in the Govee app once. The only thing that touches the internet is the optional scene-list download (see [Scenes](#scenes)).
+
+Code: `custom_components/librevee/` (`lan.py`, `frames.py`, `lamp.py`, `scenes.py`, `looks.py`, `migration.py`, plus the entity platforms). Protocol background: [`devices/`](devices/README.md).
+
+## Setup
+
+**Settings → Devices & services → Add integration → Librevee → Govee LAN lamp.** Pick a lamp the scan found, or choose "Enter an IP address". One config entry per lamp; the heater hub entry is separate and untouched. The device identifier is the Govee device id from the scan reply.
+
+- **Name:** the device name is what entity ids are made from (`light.<name>`, `select.<name>_scene`, ...). If the old `govee` integration still has a device with the same identifier, its name (user-set name wins), area and any user-set entity names and icons are offered/copied on first setup. This happens once and sends nothing to the lamp.
+- **Options:** status check interval (default 30 s) and, for the H6072, the number of segments (1 to 8, default 8).
+- **IP changes:** while a lamp is silent, Librevee scans again every 60 s and follows it to a new address.
+
+## How state works
+
+The lamp only reports power, brightness and colour (`devStatus`), and the H60B0 does so unreliably. So:
+
+- **H6072:** power, brightness and colour follow `devStatus`.
+- **H60B0:** everything is "last set" (an optimistic model). `devStatus` is only used to learn the first power state.
+- Zones, ripple speed, scene, look, music and segment colours are always "last set". Entities that are last-set report `assumed_state: true` and `state_source: "last_set"`.
+- The model is saved in `.storage` and restored after a restart. **Restoring never sends a command to the lamp.**
+- Entities are unavailable while the lamp does not answer (3 missed polls); `binary_sensor.<lamp>_connected` always shows the link.
+
+## LAN layer
+
+- Discovery: multicast `239.255.255.250:4001` plus unicast scans to known IPs; replies on `4002`.
+- Commands go to `<ip>:4003`. One queue per lamp: at least **150 ms** between messages, at most **12 frames** per `ptReal` message (longer lists are split), a newer queued item with the same key replaces the older one (and queues last), so slider drags do not pile up.
+- `devStatus` every 30 s and about 1 s after each command.
+
+## Entities
+
+Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` style.
+
+| Entity | Both | H60B0 only | Notes |
+| --- | --- | --- | --- |
+| `light.<lamp>` | yes | | Power, brightness, RGB, colour temperature (H6072 2000–9000 K, H60B0 2700–6500 K), `effect` = scene. Attributes: `looks`, `active_look`, `state_source`, `music_on`; H6072 also `segment_count`, `segment_colors`; H60B0 also `zones` |
+| `light.<lamp>_ripple`, `_side`, `_bottom` | | yes | One zone each. Bottom is white (colour temperature) only. Attributes: `zone` (on, brightness, rgb, kelvin); side also `segment_count`, `segment_colors` |
+| `switch.<lamp>_ripple_light`, `_side_light`, `_bottom_light` | | yes | Same state model as the zone lights: always agree |
+| `number.<lamp>_ripple_flow` | | yes | Ripple speed 0–100 (0 stops it) |
+| `select.<lamp>_scene` | yes | | Built-in scenes; attribute `categories` = `{category: [scene names]}`. "None" re-sends colour and brightness |
+| `select.<lamp>_diy_scene`, `select.<lamp>_snapshot` | yes | | Saved looks of that kind |
+| `select.<lamp>_music_mode`, `switch.<lamp>_music_mode`, `number.<lamp>_music_sensitivity` | yes | | Music mode (unverified, see below) |
+| `button.<lamp>_refresh_scenes` | yes | | Re-download the scene list |
+| `binary_sensor.<lamp>_connected` | yes | | Link state; `host` attribute |
+| `sensor.<lamp>_wi_fi_firmware`, `_controller_firmware` | yes | | Diagnostic; hardware versions as attributes |
+
+**Two-of-three rule (H60B0).** The lamp lights at most two of ripple, side and bottom. Librevee mirrors it in the model: turning ripple or side on switches bottom off in the model, turning bottom on switches ripple off. Which zone the lamp itself drops is the unverified part; the model never shows three zones on.
+
+**Segments.** Index 0 is the top segment everywhere. H60B0 side ring: 8 slots, clockwise. H6072: 8 segments top to bottom (option `segment_count` for fewer).
+
+## Scenes
+
+The scene list comes from Govee's public light-effect library (the one the app uses), fetched once per SKU and cached in `.storage/librevee.scenes_<sku>`. Scenes then work **offline from the cache**. When the cache is empty Librevee tries one download in the background; `button.<lamp>_refresh_scenes` re-fetches (on failure the cache is kept). A scene is played by an `a3` data stream followed by `33 05 04 <code>`, sent as one `ptReal` message when it fits.
+
+## Looks (saved states and DIY effects)
+
+A look is a named list of raw frames, stored in `.storage/librevee.looks` per lamp and kind (`snapshot` or `diy`) and shown in `select.<lamp>_snapshot` / `select.<lamp>_diy_scene` and in the light's `looks` attribute. This is the same idea as the app's snapshot, which is simply a list of ordinary commands.
+
+## Services (domain `librevee`, target: a lamp light entity)
+
+| Service | Fields | Does |
+| --- | --- | --- |
+| `save_look` | `name`; `frames` (hex list) **or** `from_current: true` (the default when no frames are given); `kind` (`snapshot`/`diy`, default snapshot) | Saves a look. `from_current` builds the frames from the last-set zones, segments, colour and brightness |
+| `apply_look` | `name`, `kind` | Plays a saved look |
+| `rename_look` | `name`, `new_name`, `kind` | Renames |
+| `delete_look` | `name`, `kind` | Deletes |
+| `set_segments` | `segments` (0-based list), one of `rgb_color` / `color_temp_kelvin`, optional `brightness_pct` | H6072: target the lamp light. H60B0: target the **side** light |
+| `send_frames` | `frames` (hex list) | Advanced: send raw frames, paced and batched. A frame is 20 bytes; up to 19 bytes are padded and get the XOR checksum added |
+
+## Verified and unverified
+
+Verified on real lamps (2026-12-14, LAN `ptReal`): scene stream on both lamps, including the longest H60B0 scene ("Carnival", 18 frames) sent as two messages 200 ms apart; replaying the app's 12-frame H60B0 snapshot as one message; H6072 segment colour and mask bit order (bit 7 = top); zone power frames; ripple speed and side-segment frames are copied from the app's own traffic.
+
+**Not verified on hardware (check before relying on them):**
+
+- **Music mode.** The frame `33 05 13 <mode> <sensitivity>` is a guess and is built in one function (`frames.music`). The mode codes are the Developer API's option positions, not proven protocol values.
+- **Which zone the H60B0 drops** when a third is switched on (the model follows `models.ZONE_ON_TURNS_OFF`).
+- **H6072 segment count** (8 vs 10), the H6072 segment brightness frame (`33 05 15 02`), and the whole-lamp colour frame `33 05 15 01` used with all-segments mask for colour temperature.
+- **Snapshot content.** `from_current` frames are built from the model; the exact set a given lamp accepts and reproduces has only been proven for the app's own list.
+- **H60B0 `devStatus`** reliability (the reason its state is last-set).
+- **Entity naming after migration** on a real system (the copy logic is tested against registries, not against an old Govee install).

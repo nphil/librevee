@@ -65,3 +65,21 @@ TEMP_STEP_F = 1
 STATUS_POLL_INTERVAL_S = 60.0
 POST_COMMAND_REFRESH_DELAY_S = 0.5
 DEFAULT_CLIENT_TIMEOUT_S = 150.0
+
+# --- Govee LAN lamps (H6072, H60B0) -------------------------------------------------
+CONF_HOST = "host"
+CONF_DEVICE_ID = "device_id"
+CONF_SKU = "sku"
+CONF_LAMP_NAME = "name"
+CONF_VERSIONS = "versions"
+CONF_MIGRATION = "migration"
+CONF_POLL_INTERVAL = "poll_interval"
+CONF_SEGMENT_COUNT = "segment_count"
+
+DEFAULT_LAMP_POLL_INTERVAL_S = 30
+DEFAULT_H6072_SEGMENTS = 8
+
+SIGNAL_LAMP_UPDATE = f"{DOMAIN}_lamp_update"
+SIGNAL_LAMP_CATALOGUE = f"{DOMAIN}_lamp_catalogue"
+
+GOVEE_DOMAIN = "govee"

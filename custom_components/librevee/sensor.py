@@ -20,6 +20,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import VALID_MODES
 from .entity import LibreveeEntity, register_platform_devices
 from .hub import LibreveeDevice, LibreveeHub
+from .lamp import LibreveeLamp
+from .lamp_entity import LampEntity
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,17 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Librevee sensor entities."""
+    if isinstance(entry.runtime_data, LibreveeLamp):
+        lamp = entry.runtime_data
+        async_add_entities(
+            [
+                LampFirmwareSensor(lamp, "wifi_firmware", "Wi-Fi Firmware", "wifi_sw", "wifi_hw"),
+                LampFirmwareSensor(
+                    lamp, "controller_firmware", "Controller Firmware", "ble_sw", "ble_hw"
+                ),
+            ]
+        )
+        return
     register_platform_devices(
         hass,
         entry,
@@ -98,3 +111,25 @@ class LibreveeSensor(LibreveeEntity, SensorEntity):
     @property
     def native_value(self) -> Any:
         return self._spec.value_fn(self.device)
+
+
+class LampFirmwareSensor(LampEntity, SensorEntity):
+    """Firmware version a lamp reported in its LAN scan reply."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:chip"
+
+    def __init__(
+        self, lamp: LibreveeLamp, key: str, name: str, soft: str, hard: str
+    ) -> None:
+        super().__init__(lamp, key, name)
+        self._soft = soft
+        self._hard = hard
+
+    @property
+    def native_value(self) -> str | None:
+        return self.lamp.versions.get(self._soft) or None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        return {"hardware_version": self.lamp.versions.get(self._hard) or None}

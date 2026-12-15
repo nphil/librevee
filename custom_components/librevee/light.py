@@ -6,16 +6,27 @@ from typing import Any
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
     ATTR_RGB_COLOR,
     ColorMode,
     LightEntity,
+    LightEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+import voluptuous as vol
 
 from .entity import LibreveeEntity, register_platform_devices
+from .frames import parse_frame
 from .hub import LibreveeHub
+from .lamp import LibreveeLamp
+from .lamp_entity import LampEntity
+from .looks import KIND_SNAPSHOT, KINDS
+from .models import ZONE_NAMES, ZONES
 
 
 async def async_setup_entry(
@@ -24,6 +35,9 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Librevee light entities."""
+    if isinstance(entry.runtime_data, LibreveeLamp):
+        _async_setup_lamp(entry.runtime_data, async_add_entities)
+        return
     register_platform_devices(
         hass,
         entry,
@@ -79,3 +93,275 @@ class LibreveeNightLight(LibreveeEntity, LightEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.hub.async_set_night_light(self.device_id, on=False)
+
+
+# --- Govee LAN lamps ---------------------------------------------------------------------
+
+_FRAMES = vol.All(cv.ensure_list, [cv.string], vol.Length(min=1))
+_RGB = vol.All(vol.ExactSequence((cv.byte, cv.byte, cv.byte)), vol.Coerce(tuple))
+
+
+def _async_setup_lamp(lamp: LibreveeLamp, async_add_entities: AddEntitiesCallback) -> None:
+    entities: list[LightEntity] = [LibreveeLampLight(lamp)]
+    if lamp.model.zones:
+        entities.extend(LibreveeZoneLight(lamp, zone) for zone in ZONES)
+    async_add_entities(entities)
+
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        "set_segments",
+        {
+            vol.Required("segments"): vol.All(cv.ensure_list, [vol.All(vol.Coerce(int), vol.Range(min=0))]),
+            vol.Exclusive("rgb_color", "colour"): _RGB,
+            vol.Exclusive("color_temp_kelvin", "colour"): vol.All(vol.Coerce(int), vol.Range(min=1000, max=10000)),
+            vol.Optional("brightness_pct"): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
+        },
+        "async_set_segments",
+    )
+    platform.async_register_entity_service(
+        "send_frames", {vol.Required("frames"): _FRAMES}, "async_send_frames"
+    )
+    platform.async_register_entity_service(
+        "save_look",
+        {
+            vol.Required("name"): cv.string,
+            vol.Exclusive("frames", "source"): _FRAMES,
+            vol.Exclusive("from_current", "source"): cv.boolean,
+            vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS),
+        },
+        "async_save_look",
+    )
+    platform.async_register_entity_service(
+        "apply_look",
+        {vol.Required("name"): cv.string, vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS)},
+        "async_apply_look",
+    )
+    platform.async_register_entity_service(
+        "rename_look",
+        {
+            vol.Required("name"): cv.string,
+            vol.Required("new_name"): cv.string,
+            vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS),
+        },
+        "async_rename_look",
+    )
+    platform.async_register_entity_service(
+        "delete_look",
+        {vol.Required("name"): cv.string, vol.Optional("kind", default=KIND_SNAPSHOT): vol.In(KINDS)},
+        "async_delete_look",
+    )
+
+
+def _brightness_pct(kwargs: dict[str, Any]) -> int | None:
+    if ATTR_BRIGHTNESS not in kwargs:
+        return None
+    return max(1, min(100, round(int(kwargs[ATTR_BRIGHTNESS]) * 100 / 255)))
+
+
+def _brightness_255(pct: int) -> int:
+    return max(1, min(255, round(pct * 255 / 100)))
+
+
+class _LampServices:
+    """Entity services shared by the lamp's lights (they act on the whole lamp)."""
+
+    lamp: LibreveeLamp
+    _segment_zone: str | None = None
+
+    def _segment_target_ok(self) -> bool:
+        return self.lamp.segmented_zone == self._segment_zone
+
+    async def async_set_segments(
+        self,
+        segments: list[int],
+        rgb_color: tuple[int, int, int] | None = None,
+        color_temp_kelvin: int | None = None,
+        brightness_pct: int | None = None,
+    ) -> None:
+        if not self._segment_target_ok():
+            target = self.lamp.segmented_zone
+            raise ServiceValidationError(
+                "Segments live on the "
+                + (f"{ZONE_NAMES[target]} light of this lamp" if target else "main light of this lamp")
+            )
+        await self.lamp.async_set_segments(
+            segments, rgb=rgb_color, kelvin=color_temp_kelvin, brightness_pct=brightness_pct
+        )
+
+    async def async_send_frames(self, frames: list[str]) -> None:
+        try:
+            parsed = [parse_frame(f) for f in frames]
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+        await self.lamp.async_send_frames(parsed)
+
+    async def async_save_look(
+        self,
+        name: str,
+        frames: list[str] | None = None,
+        from_current: bool = False,
+        kind: str = KIND_SNAPSHOT,
+    ) -> None:
+        """Save `frames`, or (the default) the lamp's current last-set state."""
+        if frames is not None and from_current:
+            raise ServiceValidationError("Give frames or from_current, not both")
+        try:
+            parsed = None if frames is None else [parse_frame(f) for f in frames]
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+        await self.lamp.async_save_look(name, parsed, kind)
+
+    async def async_apply_look(self, name: str, kind: str = KIND_SNAPSHOT) -> None:
+        await self.lamp.async_apply_look(kind, name)
+
+    async def async_rename_look(
+        self, name: str, new_name: str, kind: str = KIND_SNAPSHOT
+    ) -> None:
+        await self.lamp.async_rename_look(name, new_name, kind)
+
+    async def async_delete_look(self, name: str, kind: str = KIND_SNAPSHOT) -> None:
+        await self.lamp.async_delete_look(name, kind)
+
+
+class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
+    """The whole lamp: power, brightness, colour, colour temperature and scene effects."""
+
+    _attr_supported_features = LightEntityFeature.EFFECT
+    _unrecorded_attributes = frozenset({"looks", "zones", "segment_colors"})
+    _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
+
+    def __init__(self, lamp: LibreveeLamp) -> None:
+        super().__init__(lamp, "light", None)
+        self._attr_min_color_temp_kelvin = lamp.model.min_kelvin
+        self._attr_max_color_temp_kelvin = lamp.model.max_kelvin
+        # The H6072 reports power/brightness/colour; the H60B0 does not, so it is "last set".
+        self._attr_assumed_state = lamp.model.zones
+        self._segment_zone = None
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.lamp.state.power
+
+    @property
+    def brightness(self) -> int:
+        return _brightness_255(self.lamp.state.brightness)
+
+    @property
+    def color_mode(self) -> ColorMode:
+        return ColorMode.COLOR_TEMP if self.lamp.state.kelvin else ColorMode.RGB
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int] | None:
+        return None if self.lamp.state.kelvin else self.lamp.state.rgb
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        return self.lamp.state.kelvin
+
+    @property
+    def effect_list(self) -> list[str]:
+        return self.lamp.catalogue.names
+
+    @property
+    def effect(self) -> str | None:
+        active = self.lamp.state.active
+        return active["name"] if active and active["kind"] == "scene" else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        s = self.lamp.state
+        attrs: dict[str, Any] = {
+            "state_source": "last_set" if self.lamp.model.zones else "devStatus",
+            "active_look": s.active,
+            "looks": self.lamp.looks_by_kind(),
+            "music_on": s.music_on,
+        }
+        if self.lamp.model.zones:
+            attrs["zones"] = self.lamp.zone_attributes()
+        else:
+            attrs["segment_count"] = self.lamp.segment_count
+            attrs["segment_colors"] = s.segments
+        return attrs
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+        await self.lamp.async_turn_on(
+            brightness_pct=_brightness_pct(kwargs),
+            rgb=tuple(kwargs[ATTR_RGB_COLOR]) if ATTR_RGB_COLOR in kwargs else None,
+            kelvin=kelvin,
+        )
+        if ATTR_EFFECT in kwargs:
+            effect = kwargs[ATTR_EFFECT]
+            if effect in (None, "off", "None"):
+                await self.lamp.async_clear_effect()
+            else:
+                await self.lamp.async_apply_scene(effect)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.lamp.async_turn_off()
+
+
+class LibreveeZoneLight(_LampServices, LampEntity, LightEntity):
+    """One H60B0 zone (ripple, side ring, bottom). State is what was last set."""
+
+    _attr_assumed_state = True
+    _unrecorded_attributes = frozenset({"segment_colors"})
+
+    def __init__(self, lamp: LibreveeLamp, zone: str) -> None:
+        super().__init__(lamp, zone, ZONE_NAMES[zone])
+        self.zone = zone
+        self._segment_zone = zone
+        self._attr_min_color_temp_kelvin = 2700
+        self._attr_max_color_temp_kelvin = 6500
+        self._attr_supported_color_modes = (
+            {ColorMode.COLOR_TEMP} if zone == "bottom" else {ColorMode.RGB, ColorMode.COLOR_TEMP}
+        )
+
+    @property
+    def _zone(self):
+        return self.lamp.state.zones[self.zone]
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.lamp.zone_is_on(self.zone)
+
+    @property
+    def brightness(self) -> int:
+        return _brightness_255(self._zone.brightness)
+
+    @property
+    def color_mode(self) -> ColorMode:
+        if self.zone == "bottom" or self._zone.kelvin:
+            return ColorMode.COLOR_TEMP
+        return ColorMode.RGB
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int] | None:
+        return None if self.color_mode is ColorMode.COLOR_TEMP else self._zone.rgb
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        return self._zone.kelvin if self.color_mode is ColorMode.COLOR_TEMP else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attrs: dict[str, Any] = {"state_source": "last_set", "zone": self.lamp.zone_attributes()[self.zone]}
+        if self.zone == self.lamp.segmented_zone:
+            attrs["segment_count"] = self.lamp.segment_count
+            attrs["segment_colors"] = self.lamp.state.segments
+        return attrs
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        rgb = tuple(kwargs[ATTR_RGB_COLOR]) if ATTR_RGB_COLOR in kwargs else None
+        brightness = _brightness_pct(kwargs)
+        kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+        await self.lamp.async_zone_set(
+            self.zone,
+            on=True if rgb is None and brightness is None and kelvin is None else None,
+            brightness_pct=brightness,
+            rgb=rgb,
+            kelvin=kelvin,
+        )
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.lamp.async_zone_set(self.zone, on=False)

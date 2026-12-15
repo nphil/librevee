@@ -67,6 +67,20 @@ H7131 (RTL8720CF, ESPHome + LibreTiny)
 
 ---
 
+## Govee LAN Lamps (H6072, H60B0)
+
+Lamps use a third path that needs no firmware change: Govee's LAN API over UDP, one config entry per lamp, handled by the same `librevee` integration.
+
+```
+HA (LibreveeLamp) ──UDP 4003 (JSON: turn / brightness / colorwc / ptReal)──► lamp
+        ▲   ◄── UDP 4002 (scan and devStatus replies) ── lamp
+        └── multicast 239.255.255.250:4001 scan (+ unicast to known IPs)
+```
+
+`lan.py` owns the sockets and the per-lamp paced queue; `frames.py` builds the 20-byte `ptReal` frames; `lamp.py` holds the last-set state model and every command; entity platforms are thin readers of that model (`lamp_entity.py` base). `entry.runtime_data` is a `LibreveeLamp` for lamp entries (a `LibreveeHub` for the heater entry), and each platform branches on that. See [`lamps.md`](lamps.md).
+
+---
+
 ## Dual-Backend Card Auto-Discovery
 
 The Librevee integration registers `/librevee/librevee-heater-card.js` automatically in Home Assistant's Lovelace storage resources (version-busted with `?v=<manifest version>`).
@@ -99,7 +113,7 @@ To add a new Govee appliance (for example, a floor lamp `H6076` or fan `H7102`):
 
 1. **ESPHome component:** Add `components/librevee_<model>/` and `esphome/librevee-<model>.yaml` following `components/librevee_h7131/`.
 2. **Firmware tooling:** Add any model-specific patch script under `tools/` reusing the shared AmebaZ2 HMAC/checksum helpers in `tools/prepare_esphome_ota.py` (or the chip family's equivalent).
-3. **Home Assistant integration:** Add the SKU's `0x33`/`0x3A`/`0xAA` frame definitions to `custom_components/librevee/protocol.py` and dispatch by `device.sku` in `custom_components/librevee/` platforms — the shared local MQTT broker (`:18883`) and `/ota` server already support multiple simultaneous devices.
+3. **Home Assistant integration:** For a LAN-API device like the lamps, add a `LampModel` in `models.py`, any new frame builders in `frames.py`, and tests against `tests/fake_lamp.py`. Otherwise add the SKU's `0x33`/`0x3A`/`0xAA` frame definitions to `custom_components/librevee/protocol.py` and dispatch by `device.sku` in `custom_components/librevee/` platforms — the shared local MQTT broker (`:18883`) and `/ota` server already support multiple simultaneous devices.
 4. **Lucent card:** Drop additional cards alongside `librevee-heater-card.js` in `custom_components/librevee/www/` and register them in `custom_components/librevee/__init__.py`.
 
 ---

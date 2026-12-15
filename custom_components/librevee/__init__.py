@@ -1,4 +1,4 @@
-"""The Librevee local Govee heater integration."""
+"""The Librevee local Govee integration: H7131 heaters (MQTT hub) and LAN lamps (H6072, H60B0)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
     Platform,
 )
-from homeassistant.core import CoreState, Event, HomeAssistant
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.typing import ConfigType
@@ -22,10 +22,16 @@ from homeassistant.loader import async_get_integration
 from .const import (
     CARD_ASSET_BASE,
     CARD_URL,
+    CONF_DEVICE_ID,
     CONF_ENABLE_MQTT_HUB,
     CONF_ENABLE_OTA_ENDPOINT,
+    CONF_HOST,
+    CONF_LAMP_NAME,
+    CONF_MIGRATION,
     CONF_MQTT_HOST,
     CONF_MQTT_PORT,
+    CONF_SKU,
+    CONF_VERSIONS,
     DEFAULT_ENABLE_MQTT_HUB,
     DEFAULT_ENABLE_OTA_ENDPOINT,
     DEFAULT_MQTT_HOST,
@@ -33,6 +39,14 @@ from .const import (
     DOMAIN,
 )
 from .hub import LibreveeHub
+from .lamp import LibreveeLamp
+from .lan import async_acquire_client, async_release_client
+from .looks import LooksStore
+from .migration import (
+    apply_device_snapshot,
+    apply_entity_snapshot,
+    collect_govee_snapshot,
+)
 from .room_sensor import async_setup_room_sensors
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,6 +60,17 @@ PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
 ]
 
+LAMP_PLATFORMS: list[Platform] = [
+    Platform.LIGHT,
+    Platform.SWITCH,
+    Platform.SELECT,
+    Platform.NUMBER,
+    Platform.BUTTON,
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+]
+_LOOKS_KEY = f"{DOMAIN}_looks"
+
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -57,6 +82,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Librevee from a config entry."""
+    if CONF_DEVICE_ID in entry.data:
+        return await _async_setup_lamp(hass, entry)
     cfg = {**entry.data, **entry.options}
     hub = LibreveeHub(
         hass,
@@ -101,10 +128,82 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Librevee config entry."""
+    if isinstance(entry.runtime_data, LibreveeLamp):
+        unload_ok = await hass.config_entries.async_unload_platforms(entry, LAMP_PLATFORMS)
+        if unload_ok:
+            await entry.runtime_data.async_stop()
+            await async_release_client(hass)
+        return unload_ok
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         await entry.runtime_data.async_stop()
     return unload_ok
+
+
+async def _async_get_looks(hass: HomeAssistant) -> LooksStore:
+    looks = hass.data.get(_LOOKS_KEY)
+    if looks is None:
+        looks = LooksStore(hass)
+        await looks.async_load()
+        hass.data[_LOOKS_KEY] = looks
+    return looks
+
+
+async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up one Govee LAN lamp (H6072 or H60B0)."""
+    data = entry.data
+    client = await async_acquire_client(hass)
+
+    @callback
+    def _host_changed(host: str) -> None:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_HOST: host})
+
+    lamp = LibreveeLamp(
+        hass,
+        device_id=data[CONF_DEVICE_ID],
+        sku=data[CONF_SKU],
+        name=data[CONF_LAMP_NAME],
+        host=data[CONF_HOST],
+        client=client,
+        looks=await _async_get_looks(hass),
+        options=dict(entry.options),
+        versions=data.get(CONF_VERSIONS),
+        on_host_changed=_host_changed,
+    )
+    try:
+        await lamp.async_start()
+        first_setup = not lamp.state.migrated
+        snapshot = data.get(CONF_MIGRATION)
+        if first_setup and snapshot is None:
+            snapshot = collect_govee_snapshot(hass, lamp.device_id)
+            if snapshot and snapshot.get("name"):
+                lamp.name = snapshot["name"]
+        dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, lamp.device_id)},
+            manufacturer="Govee",
+            model=lamp.sku,
+            name=lamp.name,
+        )
+        if first_setup:
+            apply_device_snapshot(hass, lamp.device_id, snapshot)
+        entry.runtime_data = lamp
+
+        async def _lamp_options_changed(hass: HomeAssistant, entry: ConfigEntry) -> None:
+            if dict(entry.options) != lamp.options:
+                await hass.config_entries.async_reload(entry.entry_id)
+
+        entry.async_on_unload(entry.add_update_listener(_lamp_options_changed))
+        await hass.config_entries.async_forward_entry_setups(entry, LAMP_PLATFORMS)
+        if first_setup:
+            apply_entity_snapshot(hass, lamp.device_id, snapshot)
+            lamp.state.migrated = True
+            lamp.commit()
+    except Exception:
+        await lamp.async_stop()
+        await async_release_client(hass)
+        raise
+    return True
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
