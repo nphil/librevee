@@ -48,6 +48,7 @@ COMMON = {
     "select.test_lamp_snapshot",
     "select.test_lamp_music_mode",
     "switch.test_lamp_music_mode",
+    "switch.test_lamp_gradient",
     "number.test_lamp_music_sensitivity",
     "button.test_lamp_refresh_scenes",
     "binary_sensor.test_lamp_connected",

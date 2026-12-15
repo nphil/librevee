@@ -48,12 +48,13 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 | `number.<lamp>_ripple_flow` | | yes | Ripple speed 0–100 (0 stops it) |
 | `select.<lamp>_scene` | yes | | Built-in scenes; attributes `categories` = `{category: [scene names]}` and `icons` = `{scene name: picture URL}` (from the cached catalogue only, nothing is fetched for them; not recorded in history). "None" re-sends colour and brightness |
 | `select.<lamp>_diy_scene`, `select.<lamp>_snapshot` | yes | | Saved looks of that kind; attribute `previews` = `{look name: up to 8 [r, g, b]}` (the look's first picture, for the card's tiles) |
-| `select.<lamp>_music_mode`, `switch.<lamp>_music_mode`, `number.<lamp>_music_sensitivity` | yes | | Music mode (unverified, see below) |
+| `switch.<lamp>_gradient` | yes | | Smooth colour blend between segments (`33 A3 <0\|1>`); last-set (`assumed_state`). Also toggled inside the card under Studio → Build it by hand |
+| `select.<lamp>_music_mode`, `switch.<lamp>_music_mode`, `number.<lamp>_music_sensitivity` | yes | | Music mode (H6072: `33 05 0F` single-frame modes; H60B0: `33 05 13`; untested on hardware, see below) |
 | `button.<lamp>_refresh_scenes` | yes | | Re-download the scene list |
 | `binary_sensor.<lamp>_connected` | yes | | Link state; `host` attribute |
 | `sensor.<lamp>_wi_fi_firmware`, `_controller_firmware` | yes | | Diagnostic; hardware versions as attributes |
 
-**Two-of-three rule (H60B0).** The lamp lights at most two of ripple, side and bottom. Librevee mirrors it in the model only when a third zone is switched on: then turning ripple or side on switches bottom off in the model, and turning bottom on switches ripple off. Two zones (for example side + bottom, the grow-light pair) stay on together. Which zone the lamp itself drops is the unverified part; the model never shows three zones on.
+**Two-of-three rule (H60B0).** The lamp lights at most two of ripple, side and bottom. Librevee mirrors the exact rule decoded from controller firmware `1.00.15` (`0x0100B9F4`): when two zones are on and a third is switched on, turning ripple or side on switches bottom off, and turning bottom on switches ripple off. Two zones (for example side + bottom, the grow-light pair) stay on together; the model never shows three zones on.
 
 **Segments.** Index 0 is the top segment everywhere. H60B0 side ring: 8 slots, clockwise. H6072: 8 segments top to bottom (option `segment_count` for fewer).
 
@@ -76,8 +77,8 @@ The scene list comes from Govee's public light-effect library (the one the app u
 
 A look is a named list of raw frames, stored in `.storage/librevee.looks` per lamp and kind (`snapshot` or `diy`) and shown in `select.<lamp>_snapshot` / `select.<lamp>_diy_scene` and in the light's `looks` attribute. This is the same idea as the app's snapshot, which is simply a list of ordinary commands.
 
-- **Applying a look updates the model.** The frames are read back into the state (master brightness, zone power with the lamp's two-of-three rule, ripple speed, ring/segment colours, kelvin and brightness; H6072 segment colour/brightness), so the entities show what the look did. Fields a look does not mention keep their value. A frame Librevee cannot read makes the affected state unknown (H60B0 zone power becomes unknown, H6072 segments are cleared) rather than guessed. Scene data and music frames are ignored.
-- **Segments are saved faithfully.** Each segment keeps its own colour *or* colour temperature and its own brightness (both models). `from_current` rebuilds them: the whole-lamp/zone colour first, then grouped per-segment colour and brightness frames. A later whole-lamp or whole-zone colour clears the per-segment colours; a zone brightness change clears the per-segment brightness.
+- **Applying a look updates the model.** The frames are read back into the state (master brightness, zone power with the lamp's two-of-three rule, ripple speed, ring/segment colours, kelvin and brightness, gradient `33 A3`, and music mode; H6072 segment colour/brightness including `33 05 15 03`, H60B0 `33 05 2C 03 03` and `33 05 2C 04`), so the entities show what the look did. Fields a look does not mention keep their value. A frame Librevee cannot read makes the affected state unknown (H60B0 zone power becomes unknown, H6072 segments are cleared) rather than guessed. Scene data frames are ignored.
+- **Segments are saved faithfully.** On H60B0, each side-ring segment keeps its own colour *or* colour temperature and its own brightness. On H6072, each of the 8 segments keeps its own RGB colour and brightness, while any Kelvin write clears all RGB segments and drives whole-bar white PWM (matching controller firmware `0x010040EA`). `from_current` rebuilds them: the whole-lamp/zone colour first, then grouped per-segment colour and brightness frames (plus `33 A3` when gradient has been set). A later whole-lamp or whole-zone colour clears the per-segment colours; a zone brightness change clears the per-segment brightness.
 
 ## Services (domain `librevee`, target: a lamp light entity)
 
@@ -102,9 +103,10 @@ The first two-lamp migration retained the existing master light IDs. The Lightin
 **Not verified on hardware (check before relying on them):**
 
 - **Native motions.** `flow` (H6072) and `breathe` (H60B0) are verified on the lamps. The bytes `effects/encoder.py` builds for `twinkle`, `chase`, `step` and the other lamp/motion pairs follow the firmware reading but are not yet checked (speed, depth, chase direction).
-- **Music mode.** Currently `frames.music` sends `33 05 13 <mode> <sensitivity>` for both lamps. **Firmware + app analysis (2026-12-15) proved a split:** `33 05 13 <mode> <sensitivity>` (2 bytes) is the real command on **H60B0** (`h60b0-light-controller.md` §3), whereas **H6072 rejects `33 05 13`** and uses **`33 05 0F <submode> <sensitivity> ...`** (single-frame submodes `0, 2, 4, 6, 7, 8`; multi-packet `A3 41` + `33 05 0F` for `50, 77–81`, `h6072-light-controller.md` §5). Neither has been hardware-tested yet; fix H6072 in the next HA batch.
-- **Which zone the H60B0 drops** when a third is switched on (the model follows `models.ZONE_ON_TURNS_OFF`).
-- **H6072 segment count** (8 vs 10), the H6072 segment brightness frame (`33 05 15 02`), and the whole-lamp colour frame `33 05 15 01` used with all-segments mask for colour temperature.
+- **Music mode.** Firmware + app analysis (2026-12-15) proved the split and Librevee now sends the firmware-matched command per model: **H6072** uses `33 05 0F <submode> <sensitivity> [extra]` (the 7 single-frame modes: Energic, Dynamic, Calm, Bounce, Hopping, Strike, Vibrate; `h6072-light-controller.md` §5), and **H60B0** uses `33 05 13 <mode> <sensitivity>` (`h60b0-light-controller.md` §3). Neither has been live-tested on hardware yet.
+- **Gradient (`33 A3 <0|1>`).** Confirmed in both controller firmwares (`0x010035B3` on H6072, `0x0102BCA8` on H60B0) and exposed as `switch.<lamp>_gradient` (plus a toggle under Studio → Build it by hand); untested on hardware (especially whether H60B0 applies it visibly to the side ring).
+- **H60B0 two-of-three drop rule.** Confirmed in controller firmware `1.00.15` (`0x0100B9F4`) to match `models.ZONE_ON_TURNS_OFF`; live observation on hardware is still useful as a sanity check.
+- **H6072 segment brightness (`33 05 15 02` / `03`) and whole-bar white (`33 05 15 01` with Kelvin).** Segment count is firmware-capped at 8 (`h6072-light-controller.md`); the per-segment brightness and whole-bar white behaviour match disassembly, untested live.
 - **Snapshot content.** `from_current` frames are built from the model; the exact set a given lamp accepts and reproduces has only been proven for the app's own list.
 - **H60B0 `devStatus`** reliability (the reason its state is last-set).
 - **Other migrations:** verify name and area overrides, missing or conflicting IDs, Repairs, dashboard references and downstream accessory assignments on each installation.

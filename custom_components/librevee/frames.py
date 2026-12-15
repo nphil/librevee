@@ -163,12 +163,22 @@ def segments_brightness(pct: int, mask: int) -> bytes:
     return xor_frame(bytes([0x33, 0x05, 0x15, 0x02, _pct(pct, 1)]) + _mask(mask, 1))
 
 
-# --- music (UNVERIFIED on hardware) ----------------------------------------------------
+def gradient(on: bool) -> bytes:
+    """Colour-gradient (segment blend) toggle `33 A3 <0|1>` (H6072 0x010035B3, H60B0 0x0102BCA8)."""
+    return xor_frame(bytes([0x33, 0xA3, 1 if on else 0]))
+
+
+# --- music (opcodes confirmed in controller firmware; untested on live hardware) -------
 
 
 def music(mode: int, sensitivity: int) -> bytes:
-    """Music mode frame `33 05 13 <mode> <sensitivity>`. The only place music bytes are built."""
+    """H60B0 music mode frame `33 05 13 <mode> <sensitivity>` (H60B0 0x0102C324)."""
     return xor_frame(bytes([0x33, 0x05, 0x13, int(mode) & 0xFF, _pct(sensitivity)]))
+
+
+def music_h6072(mode: int, sensitivity: int, extra: bytes = b"") -> bytes:
+    """H6072 classic music mode frame `33 05 0F <mode> <sensitivity> [extra]` (H6072 0x010041C2)."""
+    return xor_frame(bytes([0x33, 0x05, 0x0F, int(mode) & 0xFF, _pct(sensitivity)]) + bytes(extra))
 
 
 # --- scenes (stream verified on hardware on both lamps) -------------------------------------
