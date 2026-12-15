@@ -230,20 +230,39 @@ Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame
 
 ## 6. Getting a Device's Stock Wi-Fi Firmware (read-only)
 
-Govee Wi-Fi modules ask one plain-HTTP endpoint whether an update exists. It needs no login or signature, and it does not check that the `device` id is real, so a made-up id leaves the real device's cloud record alone:
+The stock image catalogue can be queried independently of an installed lamp. The following historical read-only request obtained the H6072 offer. This is **not** the network route used by every module or an installation procedure:
 
 ```
 POST http://app.govee.com/device/rest/devices/v1/wifiCheckVersion
 {"sku":"H6072","wifiVersionHard":"1.02.00","wifiVersionSoft":"2.06.00","device":"<any id>","timezoneID":"America/New_York","yearDST":"2026","supportDST":1}
 ```
 
-The reply's `checkVersion` holds `needUpdate`, `versionSoft`, `downloadUrl` (public S3, plain HTTP), `size` and `md5` (characters 8–24 of the file's MD5). Only the latest version is offered, and only to a lower `wifiVersionSoft` that the service recognises (`1.00.00` got no offer for the H6072; `2.06.00` did). The `sku` and versions of a device on the LAN come from the Govee LAN `scan` reply (UDP 4001 → 4002). Check the download with `python3 tools/prepare_esphome_ota.py <file>`.
+The reply's `checkVersion` holds `needUpdate`, `versionSoft`, `downloadUrl`, `size` and `md5` (hex digest slice `[8:24]`, 16 characters, **not** a signature). In the observed catalogue, `1.00.00` got no H6072 offer and `2.06.00` did. A LAN `scan` reply (UDP 4001 → 4002) reports the SKU and hardware/software versions. `tools/prepare_esphome_ota.py` has the **heater** slot ceiling, not a universal fit test.
 
 Images fetched this way on 2026-12-14 (kept in `firmware/`, not committed):
 
 | Device | File name on Govee's server | Findings |
 | --- | --- | --- |
 | H6072 Lyra floor lamp | `H6072_RTL8720CF_WIFI_BLE_HW1.02.00_SW2.06.02_OTA.bin` (770,500 bytes) | **RTL8720CF**, the heater's chip. Same AmebaZ2 OTA layout: 3 sub-images, all hashes valid with the public default HMAC key, 4-byte trailing `sum32`, fits the `0xE0000` slot. Talks to a separate light-controller MCU over UART; cloud link is AWS IoT MQTT (the heater uses Tencent qcloud). |
-| H60B0 Uplighter floor lamp | `H60B0_RTL8720CM_WIFI_BLE_HW1.04.01_SW1.06.24_matter1.3_OTA.bin` (1,543,940 bytes) | **RTL8720CM** (AmebaZ2 family, larger flash), Matter 1.3 build. Same sub-image layout, hashes valid with the default key, but a 36-byte tail and an image larger than the H7131 slot: its flash map is not known yet. Also UART to a separate light controller (Freqchip BLE SoC, firmware `GoveeHomeHard_H60B0_3.05.01_1.00.15`, updated by the app over encrypted Bluetooth). |
+| H60B0 Uplighter floor lamp | `H60B0_RTL8720CM_WIFI_BLE_HW1.04.01_SW1.06.24_matter1.3_OTA.bin` (1,543,940 bytes) | **RTL8720CM**, Matter 1.3. Default-key hashes, 32 bytes of `87` padding plus sum32. Above the heater limit but below the stock application's `0x1D0000` limit. Separate Freqchip controller updated by the phone over Bluetooth. |
 
-Neither lamp has been flashed or patched; nothing above is tested on hardware.
+### What the two stock updaters actually check
+
+**Observed in the Wi-Fi applications, not on a booted replacement:** the lamp, not the phone, runs the version poll. Both include the controller and Wi-Fi versions and identity/time metadata. The [H6072](devices/h6072-wifi.md#6-update-path-and-install-feasibility) normally uses an HTTP app host and also has a separate MQTT update agent. The [H60B0](devices/h60b0-wifi.md#73-govee-updater-download-validation-and-boot) normally uses HTTPS with a stored URL or device host; its factory branch is not evidence that the heater's DNS method works.
+
+| Stage | H6072 (2.06.02) | H60B0 (1.06.24) |
+|---|---|---|
+| `status` 200, `checkVersion` fields, size fits, `needUpdate` true | `0x9b0325ae`, `0x9b033504` | `0x9b03aa60`, `0x9b03bccc` |
+| Write window (end excluded), max file | `[0xC000,0x1CC000)`, `0xE0000` (`0x9b029c8c`) | `[0xC000,0x3AC000)`, `0x1D0000` (`0x9b0322bc`) |
+| Downloaded MD5 slice, little-endian sum of bytes excluding final u32 | `0x9b032b08`, `0x9b032c8c` | `0x9b03b1e2`, `0x9b03b2f0` |
+| Commit held-back first 32 bytes in two halves, low half last | `0x9b006484` | `0x9b0084dc` |
+
+**Not established:** the partition table, bootloader validation, fuse settings, higher-serial precedence and fallback of either physical lamp. The three sub-images match the public Realtek HMAC-SHA256 format offline. A file that passes those checks is not a full backup, proof of boot, or a rollback mechanism. Neither lamp has been flashed or patched. See [ESPHome lamps](devices/esphome-lamps.md) before considering installation.
+
+### Android side of pairing and updates
+
+**Observed in the unpacked Android app**, not a network trace. DEX numbers 006, 007, 025, 027 identify the 12,721,576 / 11,579,792 / 1,469,488 / 726,364-byte files respectively in the December 15 capture. Offsets are file offsets of first Dalvik instructions unless marked annotation. Follow the package and method, not adjacent SKUs in the same file.
+
+- **Phone → controller:** both model Wi-Fi chooser classes inherit `base2light.ac.AbsBleWifiChooseActivity`. In DEX 007, `j0` (`0x471af0`) considers `MatterInfo.hasMatterWifi`, constructs `MultipleWifiController` (`0x601ca8` or `0x601dec`), then uses shared multipart communication. Write protocol A1 versus read A2 (`0x5fc214`), command 11 (`0x601fd0`), 16-byte pieces (`MultipleControllerComm.a`, `0x5f7c14`). Not the 17-byte A3 lighting format. The body includes length-prefixed network name/password, mode, offset hour, IoT environment and offset minute, with optional domain/type data. [H60B0 §1.7](devices/h60b0-wifi.md#17-matter-data-over-the-same-uart) shows the controller's C4/A4 bridge. H6072's controller firmware is missing. This is sensitive setup data, not an OTA carrier or an interface to preserve by accepting credentials in ESPHome.
+- **Phone → service:** DEX 007 `IUpdateNet.checkWifiUpgrade` is `GET /bff-app/v1/devices/upgrade/wifi/check` (annotation `0xa5a8c7`); `checkWifiUpgradeDes` is `GET /bff-app/v1/device/wifi-upgrade-des` (`0xa5a8f7`). `VersionCheckManager.onVersionCheckEvent` (`0x43dde8`) uses `DeviceWifiUpdateRequest` with SKU, device, BLE and Wi-Fi hardware/software versions. `haveOta` (`0x440944`) tests `canOta == 1`. `VersionCheckManager.b` (`0x43d884`) compares offered and requested new Wi-Fi software strings for **equality**; a mismatch can post `NoticeDeviceDownloadNewVerEvent`, while the matching path builds a `CheckVersion` presentation object. An app event is not evidence the phone transfers a Realtek image or decides which slot boots.
+- **Lamp → service:** the Realtek POST templates (H6072 file `0xa607e`, H60B0 `0x143e6b`) include `chip`, `sku`, `wifiVersionHard`, `wifiVersionSoft`, `bleVersionHard`, `bleVersionSoft`, `device`, `timezoneID`, `yearDST`, `supportDST`, `gid`; H60B0 also includes `matterid`. These are distinct from the phone's GET and the [captured phone-to-controller Bluetooth update](devices/govee-app.md). The exact per-SKU event-to-poll trigger is not established.

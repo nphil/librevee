@@ -40,40 +40,40 @@ offset  0     1     2..5            6     7..7+len-1   7+len
 | Field | Meaning |
 |---|---|
 | byte 0 | always 0x55 (`'U'`). The parser rejects a chunk whose first byte is not 0x55 ("invalid uart msg!!!") |
-| byte 1 | "pack_info". Wi-Fi → controller: always 0x01. Controller → Wi-Fi: only logged (`"pack_info %d"`), never used |
-| bytes 2..5 | payload length as 32-bit little endian; receiver rejects len > 0x400 |
+| byte 1 | `pack_info` = 0x01. Checked in the byte receiver `0x9b0225ac`, even though the later dispatcher only logs it |
+| bytes 2..5 | payload length as u32 LE; the byte receiver rejects `len >= 0x3F8` (`0x9b0225ec`); maximum 1015 payload bytes |
 | byte 6 | command byte |
 | payload | `len` bytes |
 | last byte | **additive checksum, sum8** of all preceding bytes (0x55 included). The heater uses `55 10 cmd 00 len payload sum8`; this lamp has the same 0x55 start and sum8 tail but a 7-byte header with a 32-bit length |
 
-Total frame length = len + 8. Several frames can arrive back-to-back in one read chunk: the parser handles one frame and re-parses the left-over bytes if more than 7 remain (`"annother data need to parse"`). There is no byte-wise resync: the first byte of every received chunk must be 0x55 (inferred from `FUN_9b0226c0`; a frame split across two chunks would be dropped).
+Total frame length = len + 8. **Observed:** `0x9b022540` reads one byte at a time, hunts for `55 01`, and resets partial state after more than 500 ms from the start marker (not a fresh deadline per byte). On the checksum byte it hands the complete frame to the 1024-byte ring (`0x9b022614`, allocated at `0x9b0227aa`). `0x9b022474` drains it; `0x9b0226c0` dispatches and resubmits leftovers of at least eight bytes. A split UART read is therefore normal; an invalid second byte or timeout can lose that frame.
 
-Command direction convention (observed from the dispatcher): controller → Wi-Fi request `0xCx` is answered by Wi-Fi → controller `0xAx` (cmd − 0x20). Wi-Fi → controller commands `0x81..0x88` are answered by controller `0xC0..0xC3` / `0x63` / `0x64`.
+`Cx → Ax` is a common request/reply pair, **not** a rule for generating replies. Reports can be unsolicited; there is no transaction ID. All offsets in the tables are zero-based within the payload, excluding the seven-byte header.
 
 ### 1.2 Wi-Fi chip → controller (TX)
 
 | Cmd | Payload | When sent | Expected reply / ack | Evidence |
 |---|---|---|---|---|
 | 0x81 | none | Repeated about every 2 s from boot until the controller answers 0xC0 (flag `0x100079f4`, set to 1 at start of the main loop). Looks like "tell me who you are" | 0xC0 (identity) | `FUN_9b023e7c`, main loop `FUN_9b02089c` |
-| 0x82 | none | "Report your state": after the MQTT connection is up (`FUN_9b01e7cc`), when the main loop flag `0x10000638` is set (end of Razer streaming) and for the cloud `status` command | 0xC1 (state) | `FUN_9b023f98` (queued with ack) |
+| 0x82 | none | "Report your state": at startup (flag `0x10000638` initially 1), after MQTT connects (`FUN_9b01e7cc`) and on cloud `status` | 0xC1 (state) | `FUN_9b023f98` (queued with ack), `0x9b020a06` |
 | 0x83 | N × 20 B app frames, concatenated (N ≤ 50, so ≤ 1000 B) | Every cloud `ptReal`/`ptRedirect`/`ptIotOp` command carries up to 50 base64 strings; each is decoded (must be ≤ 20 B) and appended. LAN `ptReal` uses the same builder without the ack queue | 0x63 or 0x64 (pass-through reply) clears the ack flag | `FUN_9b024058` (queued) / `FUN_9b024164` (direct) |
 | 0x84 | 1 B: 1 = upload ok, 0 = failed | After a 0x64 reply was published to the cloud (or the cloud busy lock refused it) | none | `FUN_9b0244a0`, `FUN_9b022acc` |
 | 0x86 | 1 B on/off | Cloud/LAN `turn` command (cloud needs `type` 1 or 2) | 0xC1 (shares the ack flag with 0x82) | `FUN_9b023e88` (queued), `FUN_9b023eb0` (direct, LAN) |
 | 0x87 | 1 B brightness | Cloud/LAN `brightness` | 0xC2 | `FUN_9b023ecc`, `FUN_9b023ef4` |
-| 0x88 | 5 B: R, G, B, then colour temperature in Kelvin as two bytes | Cloud/LAN `colorwc` | 0xC3 | `FUN_9b023f0c`, `FUN_9b023f58` (byte order of T inferred from the decompiled packing) |
-| 0x23 | 6 B: u32 UTC epoch seconds, then 2 B timezone offset (hours, minutes) | After a successful NTP sync, once (flag `0x100079fc`) | none | `FUN_9b02089c` |
-| 0xA4 | 1–2 B status | Answer to 0xC4 (Wi-Fi credentials from controller), also pushed on Wi-Fi events (connect/disconnect/config timeout) | none | `FUN_9b0224d4`, `FUN_9b022ecc` |
+| 0x88 | 5 B: R, G, B, Kelvin high, low | Cloud/LAN `colorwc` | 0xC3 | `FUN_9b023f0c`, `0x9b023f7e` |
+| 0x23 | UTC seconds u32 LE, signed hours, signed minutes | 0x13 request, or NTP success with 0xCF[6] = 1 | none | `0x9b020910`, `0x9b0209b4..9b0209f8` |
+| 0xA4 | 2 B: status, 00 | Bad 0xC4 length: 01. With config timeout clear, Wi-Fi event 3: 00; events 2/4: 04 | none | `0x9b0224d4`, `0x9b023330`, `0x9b023cf0` |
 | 0xA5 | 1 B | Completion of 0xC5 | none | `FUN_9b022888` |
-| 0xA6 | 1 B (0) | Answer to 0xC6 (reset), sent just before the Wi-Fi chip reboots | none | `FUN_9b022ecc` |
-| 0xA8 | 36 B: hardware version string[8], software version string[8], Wi-Fi MAC[6], 14 zero bytes (inferred layout) | Once after boot when the MAC is valid (main loop retries each second while the MAC reads all zero) and as answer to 0xC8 | none | `FUN_9b022e4c`, `FUN_9b022954` |
-| 0xAA | 8 B local time: sec, min, hour, day, month, year (u16 LE), weekday 1..7 (field order inferred) | Answer to 0xCA and after time sync completes | none | `FUN_9b023fe8`, `FUN_9b022ecc` |
-| 0xAB | 1 B (1 = error) | Answer to 0xCB (base URL) | none | `FUN_9b022ecc` |
-| 0xAC | 1 B network state: 0 = Wi-Fi down, 1 = Wi-Fi up but MQTT not connected, 2 = MQTT (cloud) connected | Answer to 0xCC (which reports 2 only when Wi-Fi and MQTT are both up, otherwise 0), and on every network state change; when the "iot status update" switch (0xCF) is on, state changes are sent 3 times 500 ms apart | none | `FUN_9b023fb8`, `FUN_9b024ce8`, `FUN_9b024b30` |
+| 0xA6 | **empty** | After 0xC6 reset, before reboot | none | `0x9b023276` |
+| 0xA8 | 36 B: HW[7], NUL, SW[7], NUL, binary Wi-Fi MAC[6], 14 zeros | Boot send waits for nonzero MAC; 0xC8 reply builds it directly | none | `0x9b022954`, `0x9b022e4c`, `0x9b023756` |
+| 0xAA | local second, minute, hour, day, month, full year u16 LE, weekday (Mon 1..Sun 7) | 0xCA and clock/offset refresh when time valid; no timezone bytes here | none | `0x9b023fe8`, `0x9b023286`, `0x9b02bccc` |
+| 0xAB | 2 B: status, 00 | 0xCB bad length: 01; config events 6/7: 00/01 if timeout clear | none | `0x9b02343e`, `0x9b02252c`, `0x9b023cf0` |
+| 0xAC | 1 B: 0 offline, 1 Wi-Fi only, 2 MQTT connected | 0xCC reply is binary (2 if both up, else 0). Change pushes require 0xCF[1]; **wake enable** selects three sends spaced 500 ms, otherwise one | none | `0x9b02379c`, `0x9b024d16`, `0x9b024b30`, `0x9b023fce` |
 | 0xAE | 1 B (1) | Answer to 0xCE (looks like a ping/keep-alive) | none | `FUN_9b022ecc` |
 | 0xAF | 1 B (1) | Answer to 0xCF | none | `FUN_9b022ecc` |
-| 0x30 | N B raw "Razer" streaming bytes (base64-decoded from LAN `razer` data `pt`). The Wi-Fi chip sends the 6 B `BB 00 01 B1 00 0B` (base64 `uwABsQAL`, "exit Razer mode") when the stream stops for one receive timeout (10 s) and when the LAN switch is turned off. A second fixed packet `BB 00 01 B3 00 09` is sent once by the main loop when its Razer flag is set (purpose not resolved) | LAN `razer` data; see 3.4 | none | `FUN_9b02425c`, `FUN_9b0242d0`, `FUN_9b024d7c`, `FUN_9b024f9c`; constants at file 0x9fe20 and string at 0xa07c8 |
-| 0x40 | 2 B: type, result (1 = ok, 2 = fail) | After a 0xD0 multi-packet transfer (see 1.5) | none | `FUN_9b022c88` |
-| 0x41 | Matter commissioning data in 17-byte chunks with a 1-byte index | Answer to 0xD1 (Matter request) | none | `FUN_9b024420` |
+| 0x30 | raw LAN `razer.pt` decoded from base64 | `BB 00 01 B1 00 0B` exits on LAN disable/idle (§3.1); startup sends `BB 00 01 B3 00 09` after 0x82 (state query inferred from [H60B0](h60b0-wifi.md#35-razer-streaming-mode)) | no queued ack | `0x9b02425c`, `0x9b0242d0`, `0x9b020a0a`, `0x9b024f9c` |
+| 0x40 | 2 B: type, result (initially 0; 2 on failed type 4 check, 1 on failed type 5 save) | 0xD0 completion | none | `0x9b022c88..9b022dc4` |
+| 0x41 | fragmented record, see §1.5 | 0xD1 request `[?,01,04,…,xor]` | none | `0x9b024420`, `0x9b023aec` |
 
 ### 1.3 Controller → Wi-Fi chip (RX)
 
@@ -86,8 +86,8 @@ Command direction convention (observed from the dispatcher): controller → Wi-F
 | 0x03 | base64 source: raw bytes of one pass-through blob | Cached and attached to the next status report under key `pt` | none | `FUN_9b0228a0` |
 | 0x63 | N × 20 B app frames | Splits in 20-byte frames, base64 each, publishes as `ptReal` to the cloud (direct) | clears ack of 0x83 | `FUN_9b022a00`, `FUN_9b01f990` |
 | 0x64 | N × 20 B app frames | Same but guarded by a busy flag ("upload is busy,please wait"); the publish result is returned as 0x84 | clears ack of 0x83; 0x84 | same |
-| 0x13 | none | Sets one internal flag (`FUN_9b020cc8(1)`) | none | `FUN_9b022ecc` |
-| 0xC4 | ssid_len(≤32), ssid, pwd_len(≤64), password, 4 B (run mode, time offset hour, time offset minute, cloud environment; stored order differs), optional base URL (len ≤ 128 + string) | Writes Wi-Fi credentials and starts a connection | 0xA4 | `FUN_9b022ecc`, `FUN_9b0339bc` |
+| 0x13 | payload unused | Sets `0x100079fc` to 1 (`0x9b023686` → `0x9b020cc8`), consumed and cleared at `0x9b0209b4` | deferred 0x23 |
+| 0xC4 | ssid_len(≤32), ssid, pwd_len(≤64), password, run mode, **environment, signed hour, signed minute**, optional URL (length ≤128 + string) | UART bytes are reordered 0,2,1,3 in the Wi-Fi job, where fields +0x63 and +0x65 are signed time components. Starts Wi-Fi configuration | 0xA4 | `0x9b02335c..9b023398`, `0x9b0336e4..9b033710` |
 | 0xC5 | none | Runs a Wi-Fi configuration job with a completion callback | 0xA5 | `FUN_9b021fa0`, `FUN_9b022888` |
 | 0xC6 | none | Clears user config (`FUN_9b030c44`, `FUN_9b03192c`, `FUN_9b020d00`), replies, then **reboots** the Wi-Fi chip (`FUN_9b027528`) | 0xA6 | `FUN_9b022ecc` |
 | 0xC7 | 2 B: signed hours, minutes | Sets the timezone offset (hours×60+minutes) | none | `FUN_9b030d20` |
@@ -96,7 +96,7 @@ Command direction convention (observed from the dispatcher): controller → Wi-F
 | 0xCB | url_len (1..128), URL | Stores the base server URL | 0xAB | `FUN_9b033a3c` |
 | 0xCC | none | Returns network state (0 unless Wi-Fi and MQTT are both up, then 2) | 0xAC | `FUN_9b023fb8` |
 | 0xCE | none | No action | 0xAE (1) | `FUN_9b022ecc` |
-| 0xCF | payload[0] = version 1, 2 or 3, then: [1] "iot status update" enable (push 0xAC on network change), [2] wake-pin enable, [3] wake-pin index 0..7 (see 2.2); version 2 adds [4] "state filter" enable, [5] wake delay in ms (1..254, bad value → 10); version 3 adds [6] one more flag stored in user config (read by the main loop at `FUN_9b020f20`, effect not resolved). Saved to user config | Stores the settings, saves config to flash 0x1F7000 | 0xAF (1) | `FUN_9b022ecc`, setters `FUN_9b024c4c`, `FUN_9b024b44`, `FUN_9b024cac`, `FUN_9b024ab8`, `FUN_9b020e4c..9b020f2c` |
+| 0xCF | [0] version; v1 [1] push link changes, [2] wake enable, [3] pin index; v2 adds [4] state filter, [5] delay ms; v3 adds [6] epoch sync on NTP | Known layouts use 4/6/7 B respectively; saves user config. An unknown version can still get 0xAF | 0xAF (1) | `0x9b0234fc..9b0235e2`, `0x9b020910` |
 | 0xD0 | 20-byte chunks starting `?` (0x3F), see 1.5 | Reassembles GID/UUID blobs, then acts | 0x40 | `FUN_9b022c88`, `FUN_9b022b2c` |
 | 0xD1 | Matter request, XOR-checked (not sum8) | Builds Matter info and answers in 0x41 chunks | 0x41 | `FUN_9b024420` |
 | 0xD3 | any | Ignored | none | `FUN_9b022ecc` |
@@ -108,13 +108,14 @@ Command direction convention (observed from the dispatcher): controller → Wi-F
 - `_uart_send_handle_task` (`FUN_9b023c40`) pops a message, counts `retry_times`, and re-sends it while the ack bit is still set; it sleeps 500 ms between rounds and drops the message when `retry_times` passes 3. Net result: **3 transmissions about 0.5 s apart, then give-up** (inferred from the loop; log text "cmd_type:0x%x, send timeout!!!").
 - The thread that issued the command (cloud handler) polls the ack flag every 500 ms and gives up after about 3 s (`FUN_9b0238fc`), returning an error to the cloud (error code 0xfffffc15).
 - Direct sends (LAN path, 0x84, all 0xAx replies, 0x23, 0x30) have no ack and no retry.
-- There is **no periodic heartbeat** in either direction other than: 0x81 every ~2 s until 0xC0 arrives, the once-per-second main loop retrying 0xA8, and 0xAE as a plain ping answer (observed in `FUN_9b02089c`). No UART silence watchdog was found.
+- **Observed boot order, not a required handshake:** `0x9b02089c` starts identity acquisition. On the normal path `0x9b020946` sleeps 1 s then attempts 0xA8, `0x9b02095a` sleeps another 1 s then sends direct 0x81 if still needed. `0x9b0209fc` consumes a separate initial flag for queued 0x82 then direct 0x30/B3. The loop itself sleeps; blocking work, retries and unsolicited 0xC0 can change this trace. Valid-format identity also requests an OTA version check (`0x9b023012`). No periodic UART ping, silence reset, or Wi-Fi-side unlock before 0x83 was found. **Unknown:** the controller's startup requirements without its image or a passive recording.
+- **Observed:** C7 uses two signed bytes (`0x9b023422`). The inverse in 0x23 divides total offset minutes by 60 toward zero and sends the signed remainder, e.g. −210 → `FD E2`. Keep this separate from 0xAA; schedule execution and light restore are not implemented by this clock sender.
 
 ### 1.5 App frames and multi-packet data
 
 - A 20-byte app frame (`0x33 ...` / `0xAA ...` Govee BLE frame, 19 bytes plus xor) from MQTT `ptReal`, from BLE, or from LAN `ptReal` arrives as a **base64 string** in `command[]` (max 50 entries). Each entry is decoded and must be ≤ 20 bytes; the decoded entries are concatenated into a single 0x83 UART frame (`FUN_9b024058`, `FUN_9b024164`). The Wi-Fi chip does **not** look inside them, does not check the Govee xor byte and does not reassemble scene/DIY/segment multi-packet transfers (those are sequences of ordinary 20-byte frames that the controller itself reassembles). Inferred from the absence of any parser on those bytes.
 - Replies come back the same way: 0x63/0x64 carry N × 20 B frames; the Wi-Fi chip base64-encodes each 20-byte slice and publishes them as `command[]` in a `ptReal` message (`FUN_9b022a00`, `FUN_9b01f990`). Replies also ride along inside 0xC1 state reports.
-- The only multi-packet format the Wi-Fi chip reassembles itself is for GID/UUID provisioning (cmd 0xD0, and the BLE Wi-Fi provisioning data). Frame: 20 bytes = `3F`, index (0 = first packet, 0xFF = last), 17 data bytes, sum8 of bytes 0..18. First packet also carries total count and a type: 3 = UUID list, 4 = GID check (MD5-verified against the app MD5, `Govee_Uart_CheckGID` at `FUN_9b0242f4`), 5 = GID info. The reply is 0x40. Lost or out-of-order packets log "lost some mult package" / "Wrong mult package index" and abort (`FUN_9b022b2c`).
+- **Observed:** 0xD0 provisioning uses `3F index data[17] XOR` (XOR of bytes 0..18, **not** the outer sum8; `0x9b022c6c`, `0x9b022d00`). First index 0: byte 3 count, 4 type, 5..6 record length LE, then data; continuation indices ascend, final FF. Type 3 UUID, 4 GID check (`0x9b0242f4`), 5 GID info. Out-of-order or corrupt frames abort (`0x9b022b2c`). 0x41 uses a different format: `00 countLE16 last_size kind` then up to 13 bytes; continuations `index data[≤17]` ending FF for multi-frame records (`0x9b023b46..9b023c3e`, kind 1, data begins 04). These provisioning paths are not light-control or proof of a Matter stack.
 
 ### 1.6 What the Wi-Fi chip interprets itself (observed)
 
@@ -122,6 +123,8 @@ Command direction convention (observed from the dispatcher): controller → Wi-F
 - Identity (device id text, SKU, BLE hardware/software version) from 0xC0 is stored in flash and used in HTTP/MQTT payloads.
 - GID/UUID (cloud group id) and Matter blobs (0xD0, 0xD1) are handled and stored by the Wi-Fi chip.
 - Wi-Fi credentials, timezone, base URL, factory reset and reboot are controller-triggered (0xC4, 0xC7, 0xCB, 0xC6).
+- **Android cross-check** (DEX 025, offsets to first instruction; [shared flow](../protocol.md#android-side-of-pairing-and-updates)): `H6072ApplicationImp.create` at `0xa6eb8` registers common pairing, `NormalWifi`, and the `straightfloorlamp` module. `WifiChooseAc` at `0xad350` extends the shared BLE Wi-Fi chooser. This supports a controller-assisted path, not proof that every H6072 uses that instead of §5.4.
+- **Observed in that module:** `CmdBrightness`, `CmdColorWc`, `CmdPtReal`, `CmdTurn` return `brightness`, `colorwc`, `ptReal`, `turn` at `0xb6d10`, `0xb6d40`, `0xb6fe4`, `0xb7b0c`. `AbsEffectOp4BleIot.applyPtControllers` (`0xbaef0`) builds `CmdPtReal.command`; music and new scenes have builders at `0xb71b8`, `0xb7230`. These are app IoT operations; matching names do not imply Android sent UDP or that the LAN has MQTT read-back.
 - Time (NTP result) is pushed to the controller (0x23, 0xAA).
 - Everything else (colour modes, scenes, DIY, segments, music) is opaque to the Wi-Fi chip.
 
@@ -144,8 +147,8 @@ Pin numbers follow the Realtek convention PA_x = x. The Wi-Fi chip application u
 ### 2.2 The wake line (observed behaviour, purpose inferred)
 
 - Set up by the controller with 0xCF (1.3): `FUN_9b024b44(enable, index)` configures the chosen pin with the SDK GPIO HAL (`gpio_init` wrapper `FUN_9b01d8b8`, direction = output, pull-up, then driven **high**). Disabling it calls `gpio_deinit` (`FUN_9b01d984`). Index above 7 logs "invalid pin id".
-- Every frame sent to the controller (`FUN_9b0239e8`, the common TX builder) is wrapped: `FUN_9b024c04(0)` drives the pin **low** and waits the configured wake delay (0xCF payload[5], 1..254 ms, default 10; the code also has a fixed 50 ms branch whose selector argument is not set on the low edge, so the exact delay of the low edge is not resolved), the frame is written to the UART, then `FUN_9b024c04(1,0)` drives the pin high again and waits 50 ms. Log text: "set wake io:%d,wake_delay:%d ms,need_delay:%d".
-- Inferred purpose: it wakes a sleeping controller (it is a low-active pulse around each frame). **Disabled until the controller sends 0xCF with the enable byte set**, so an ESPHome replacement that never sends 0xCF never toggles any pin. Which pin (if any) the H6072 controller really wires to this is not known from the Wi-Fi image alone; see section 7.
+- **Observed:** `0x9b023a30..9b023a42` passes `(low,1)` to `0x9b024c04`, selecting the configured delay (1..254 ms, else 10). After TX, `0x9b023aba` uses `(high,0)` for a fixed 50 ms wait. Neither delay applies if wake is disabled.
+- **Inferred:** this wakes a sleeping controller. The controller, not the Realtek, can send 0xCF; settings also persist (§6.5). No observed board wiring or proof that this model enables wake. Never try pin candidates in turn.
 
 ### 2.3 What else the chip does (observed) and the split with the controller
 
@@ -166,7 +169,7 @@ Pin numbers follow the Realtek convention PA_x = x. The Wi-Fi chip application u
 | **4002** | The *client* (app/controller) | Where the lamp sends **all replies**: the destination is the sender's IP, port forced to 4002 whatever the sender's source port was | `*(u16*)(msg+0x18) = 0xfa2` in both threads, send helper `FUN_9b024dd4` (log "send udp data ... to ip, port") |
 | **4003** | Lamp, UDP, bound to 0.0.0.0:4003 | Unicast control and status (all commands except `scan`) | `FUN_9b0251c0` ("ucast bind success"), 0x400-byte buffer |
 
-- Both threads (`FUN_9b025394` creates them) block in `recvfrom` with a **10 s timeout** (`0x2710` ms). A timeout only runs the Razer-stream watchdog `FUN_9b024f9c` (sends the exit-Razer packet if streaming was active, log "connection timeout and send msg to ble to exit razer mode!"). The sockets are opened only while: Wi-Fi is associated, the **LAN switch is on**, and two guard flags are clear (`FUN_9b033ab8`, `FUN_9b021f94`; both are internal RAM flags, probably "factory test" and "OTA in progress", not resolved). If the LAN switch is turned off the sockets are closed and any Razer stream is ended with `uwABsQAL` (`FUN_9b0251c0`).
+- Both threads (`0x9b025394`) use a **10 s socket timeout**, not a 10 s stream timeout. Dispatch arms a **60 s** deadline (`0x9b024e50` → `0x9b035a5e`) before selecting the command, so unrelated LAN traffic can postpone it. The timeout path `0x9b024f9c` checks expiry; disabling LAN also sends exit (`0x9b0251c0`). Socket guards: Wi-Fi associated, LAN switch on and two internal flags clear (`0x9b033ab8`, `0x9b021f94`; purposes unresolved).
 - The **LAN switch** is one byte at offset 0x3C of the 0x5C-byte user config (RAM 0x10007a00, flash 0x1F7000, see 6.5). It is **off after a factory reset** (the config is zero-filled by `FUN_9b020d00`). It is changed **only by the cloud**: the MQTT command `lan_switch`, or a `ptIotOp` message carrying the app frame `E3 01 <0|1> … xor` (`FUN_9b01f3d0`, `FUN_9b01f328`; both save the config with `FUN_9b020cd4`). Nothing on the UART or the LAN socket itself can turn it on. Consequence: **a lamp that has never been told "LAN control on" through the Govee cloud/app will not answer on 4001/4003; once it is set the value persists in flash.** The LAN API does not need MQTT to be connected.
 
 ### 3.2 Request format and commands (observed, `FUN_9b025468`, dispatcher `FUN_9b024e4c`)
@@ -197,7 +200,7 @@ Replies are single JSON datagrams `{"msg":{"cmd":"<same name>","data":{...}}}` s
 |---|---|
 | `scan` | `ip` (lamp IPv4), `device` (device id), `sku`, `bleVersionHard`, `bleVersionSoft`, `wifiVersionHard`, `wifiVersionSoft` |
 | `devStatus` | `onOff` (0/1), `brightness`, `color` = {`r`,`g`,`b`}, `colorTemInKelvin` |
-| `status` | `onOff`, `brightness`, `pt` (base64 string of the last pass-through blob received with 0x03, or empty) |
+| `status` | `onOff`, `brightness`, `pt` (last 0x03 in base64, else `BB 01 00 B2 00 08` from `0x9b0259ba` → `0x9b022dfc`, literal `0x9b80b875`) |
 | `online` | `{}` |
 
 `devStatus` and `status` are served from the Wi-Fi chip's **cache** (turn, brightness, R, G, B, colour temperature) that is refreshed only by controller reports 0xC1/0xC2/0xC3 (1.3). The chip does not ask the controller (no 0x82 is sent for a LAN request), so the answer is as fresh as the last report. Whether the H6072 controller always pushes a 0xC1 after a button or BLE change is not visible here (section 7).
@@ -207,7 +210,8 @@ Replies are single JSON datagrams `{"msg":{"cmd":"<same name>","data":{...}}}` s
 - **No authentication, no key, no per-client state** (observed; nothing besides `cmd` and `data` is parsed). Anyone on the LAN can control a lamp whose LAN switch is on.
 - **No rate limit** in code. Requests are handled one at a time in each thread; `ptReal` and `razer` sleep 20 ms after each datagram, so about 50 datagrams/s is the effective ceiling for them. Replies are built on the fly with a fresh UDP socket per reply.
 - **Segment, scene, DIY, music or gradient state cannot be read over the LAN API.** The only status fields are the four cached values above plus an opaque `pt` blob. A `ptReal` query frame is forwarded as 0x83, but the controller's answer (0x63/0x64) is published to the **cloud** only (`FUN_9b022a00` → MQTT), never to a LAN client (observed: no LAN sender exists for it). Setting segments or scenes works (send the app frames via `ptReal`); reading them back does not.
-- LAN `ptReal` bypasses the ack/retry queue, so a lost UART frame is not retried; the cloud path retries three times (1.4).
+- LAN `ptReal` bypasses the ack/retry queue; cloud allows three transmissions total (§1.4).
+- **Observed, not a latency diagnosis:** initialization `0x9b02773c` → `0x9b006570` starts the task at `0x9b00652c`; `0x9b00654e` → `0x9b004838` → `0x9b078b64` requests power save **off**. Bluetooth lifecycle paths can disable it (`0x9b0025f0`) or call the enable path (`0x9b0025c2` → `0x9b004834` → `0x9b078b20`, arguments 3, 9). Neither the final radio mode nor the cause of slow LAN replies follows from these call sites.
 
 ---
 
@@ -382,8 +386,8 @@ Assembled Wi-Fi parameters (`FUN_9b02fff8`, `FUN_9b030150`, key `wifiparam`): SS
 | MD5 | `FUN_9b032b08` (state 4) | MD5 over the received stream; the 16 hex characters from digest offset 8..24 (the "middle" of the 32-character hex digest) must equal the server's `md5` text exactly (length must be 16). This is the same `md5[8:24]` that `tools/prepare_esphome_ota.py` prints |
 | Checksum | `HAL_Ota_DoChecksum` `FUN_9b032c8c` | Re-reads the written slot in 0x400 chunks, sums every byte after the first 0x20 up to but excluding the last 4 bytes, and compares with the trailing little-endian sum32 after removing the signature-byte sum (so the stored sum covers the whole image except its last 4 bytes). The stock image passes the tool's sum32 check |
 | Signature block | `HAL_Ota_UpdateSignature` `FUN_9b029ea8` -> `update_ota_signature` `FUN_9b006484` | Written **last** (second half first, then the first half), so a power loss mid-download leaves a slot that never looks valid |
-| Version / serial | none in the Wi-Fi application | **No local comparison, no anti-rollback check in the download path**. The server decides through `needUpdate`; the pushed `versionSoft` is only logged. Rollback protection, if any, is in the bootloader (6.4) |
-| Signed by Govee? | - | The Wi-Fi application does not verify a vendor signature. HMAC of each sub-image is verified at boot (6.6) |
+| Version / serial | `0x9b0325ae..9b032648` | `status` compares with `200`; `checkVersion` fields must parse, `size` must fit and `needUpdate` must compare equal to `true`. No greater-than test on `versionSoft` found here. Transfer version and boot serial are distinct |
+| Signed by Govee? | - | No vendor signature check identified in this HTTP download path. Boot-time enforcement unknown |
 
 After "firmware valid" the code calls the signature update and then reboots ("device will reboot because of ota", `FUN_9b022654`).
 
@@ -391,7 +395,7 @@ After "firmware valid" the code calls the signature update and then reboots ("de
 
 - Two application slots (A/B). `FUN_9b050654` reads an SDK RAM structure (`FUN_9b050648`): +0x16 = current index (1 or 2), +4 = slot 1 address, +8 = slot 2 address, +0xC and +0x10 = their serials. The update address is the **other** slot (`sys_update_ota_prepare_addr` `FUN_9b01dd70`, `HAL_Ota_GetUpdateAddr` `FUN_9b029d78`). Erase is 4 KB sectors (`FUN_9b029db4` -> `FUN_9b006404`).
 - The slot address check `_is_addr_len_valid` (`FUN_9b029c8c`) accepts only addr >= 0xC000, length <= 0xE0000, addr + length <= 0x1CC000.
-- The software version string is the image **serial** (u32 at image offset 0xF4) printed as `%d.%02d.%02d`; this image has serial 20602 = 2.06.02 (`HAL_Ota_GetSWVersion` `FUN_9b029cc0`; "ERROR invalid firmware sn" when the serial is bad).
+- **Observed:** `0x9b029cc0` reads the running slot serial via the index. Values ≤10000 hit the invalid-version log. For larger `s` it prints `(s % 100000) / 10000`, `(s % 10000) / 100`, `s % 100` with integer division and `%d.%02d.%02d`. Stock `0xF4` = 20602 → 2.06.02. This is a display rule, **not** proof of a boot floor.
 - **The boot loader is not part of this image.** By analogy with `docs/esphome.md` (H7131, the same SoC and the same SDK) it boots the valid slot with the higher serial and validates each sub-image HMAC (inferred, not observed on this lamp).
 
 ### 6.5 Flash map and where the user configuration lives
@@ -410,38 +414,36 @@ Observed from the flash helpers (`HAL_Flash_WriteData` `FUN_9b029170`, `HAL_Flas
 | 0x1F2000 | 0x72 | `device_data`: SKU, controller versions, device id and MAC strings | `FUN_9b03192c` and setters |
 | 0x1F3000 | 0x1694 | **System config**: Wi-Fi SSID and password, run mode, iot env, base URL, topics, client certificate, private key, MQTT address/port, OTA URL (4.4) | `FUN_9b030aec` (save), `FUN_9b030b18` (load), `FUN_9b030c44` (reset), `FUN_9b030e50` |
 | 0x1F7000 | 0x5C | **User config** (RAM copy at 0x10007a00) | `FUN_9b020cd4` (save), `FUN_9b020d00` (reset), `FUN_9b020d50` (load) |
+| 0x1FF000 | 0x9C read | SDK Wi-Fi restore compares this additional record with the saved SSID. Treat it as private even if the application config is empty | `0x9b004e08..9b004e52` |
 
-User-config bytes (observed): +0 / +8 / +0x38 marker `0x11031920` after a factory reset, +4 cloud timestamp, +0xC wake enable, +0x10 wake pin index (section 2), +0x14 "iot status update" enable, +0x15 wake delay, +0x16 extra flag, **+0x3C LAN switch** (0 after reset, section 3). All values the lamp user chose (LAN switch, Wi-Fi, time zone) live in these sectors; the lamp's colour, brightness and scenes are **not** stored here (they belong to the controller).
+User-config bytes (observed): +0 / +8 / +0x38 marker `0x11031920` after a factory reset, +4 cloud timestamp, +0xC wake enable, +0x10 wake pin index (section 2), +0x14 "iot status update" enable, +0x15 wake delay, +0x16 epoch sync flag, **+0x3C LAN switch** (0 after reset, section 3). These are network/service settings; no colour, brightness or scene restore record was identified here.
 
-Consequence for a replacement firmware: an OTA writes only an application slot. The old records stay in flash, including the plain-text Wi-Fi password and the AWS IoT private key (4.4). Erase 0x1F3000 (and ideally 0x1D2000-0x1F7FFF) after the migration, or accept that a flash dump leaks them.
+**Preservation rule:** a slot-only update leaves private records in flash. Preserve the entire original flash privately, including the low boot/system/calibration area and **all** high sectors, not just named records. Do not erase these to make room for preferences or log/decode their contents. The generic AmebaZ2 low map (§7.2 of [H60B0](h60b0-wifi.md)) is a comparison, not a read of the Lyra partition table.
 
 ### 6.6 Secure boot and flash encryption (inferred from evidence)
 
 - The image payload is plain text: code and strings decompile directly, so there is **no flash/RSIP encryption of the OTA file**.
-- `tools/prepare_esphome_ota.py` verifies the stock image's sub-image HMACs with the public Realtek default key, so **no vendor-unique signing key is in use** (observed with the tool; see the H7131 doc). Secure boot is therefore at most "present with the well-known key".
-- No eFuse or key-management code path is linked in the Wi-Fi application (no strings for it).
+- The stock file's sub-image HMACs match the public Realtek default used by `tools/prepare_esphome_ota.py`. This identifies the file format. It says nothing conclusive about additional validation, fused policy, or encryption of installed flash.
 - Not known without hardware: whether the boot ROM enforces the HMAC check at all, and whether a downgrade to a lower serial is accepted.
 
 ### 6.7 Would an image from `tools/prepare_esphome_ota.py` be accepted like the H7131 install?
 
-Short answer: **very likely yes (inferred), not tested.**
+**Format-compatible candidate, not a verified install path.** See the [per-board gates and rollback plan](esphome-lamps.md).
 
 | Requirement | H6072 status |
 |---|---|
 | Fits one slot, including the 4-byte checksum | Same 0xE0000 limit (6.3) |
-| Sub-image HMACs and sum32 recomputed with the public key | Application accepts the sum32 rule (6.3); HMAC is a boot-time check with the public key (6.6) |
-| Serial above the installed one | Must exceed **20602** (stock SW 2.06.02) |
+| Sub-image HMACs and sum32 | Stock file matches; the updater's sum32 check is distinct from boot authentication |
+| Serial | Installed image 20602. Higher valid serial is the heater precedent, not an observed lamp requirement |
 | `md5` field | The tool's `md5[8:24]` value matches the on-chip comparison exactly (6.3) |
 | URL scheme | Plain HTTP is accepted by the fetch module (6.2) |
-| Delivery | **Path B, DNS override**: make `app.govee.com` (iot env 0) resolve to the local server, serve `POST /device/rest/devices/v1/wifiCheckVersion` with `needUpdate:"true"`, `downloadUrl` (http), `md5`, `size`, `versionSoft`; honour `Range`. Power-cycling restarts the 180 s timer. `tools/ota_and_mqtt_server.py` needs only a route added for this body and path (its H7131 handler was not compared). Path A (patched stock polling a private URL) does not exist for this lamp |
-| Fallback if iot env is 1-3 | Env 1-2 use the dev or pre-production app host over HTTP (override that name instead); env 3 uses HTTPS and cannot be redirected |
+| Delivery | The normal stock check uses HTTP in environments 0–2 (§6.1). The heater's local server already implements the path and Range handling but guards for H7131; it is not a lamp installer. Environment 3 uses HTTPS |
 
-Risks: the HTTP request is unsigned, but a lamp that has no stored registration still checks (observed: the task does not test for a certificate). The lamp must have joined Wi-Fi once (credentials in the system config). Untested: boot-loader acceptance, behaviour if the ESPHome build is far larger than the stock one (stock = 0x80000 per sub-image, the slot is 0xE0000), and whether stock re-checks to roll back (the stock server decides; with DNS override it sees nothing).
+**Unknown:** installed partition table, actual active and alternate offsets, ROM policy and recovery access. A successful network transfer does not show a new slot will boot or fall back. After replacement there is no stock update poll to restore the prior image.
 
 ### 6.8 How the controller chip is updated
 
-- **No firmware passes through the Wi-Fi chip over the UART.** The UART tables (1.2, 1.3) contain no erase/write/verify, version-select or bootloader command, and the OTA image contains only Wi-Fi-chip code (header table at the top). Observed absence.
-- The controller's versions are only **reported** to the server (`bleVersionHard/Soft` in 4.3, 6.1), so the server knows them but the Wi-Fi chip cannot install a controller image.
+- **Observed:** no explicit controller firmware relay was identified. The UART tables contain no dedicated erase/write/verify, version-select or bootloader command, and this OTA contains only Wi-Fi-chip code. `bleVersionHard/Soft` are reported to the server (§4.3, §6.1), not evidence of delivery.
 - The controller's own Bluetooth is the likely update route (inferred, as for other Govee lamps whose "BLE" version is the lamp MCU's). A controller DFU tunnelled through MQTT `ptReal` (opaque 20-byte frames, 1.5) cannot be excluded from this image alone, but no such flow exists in the Wi-Fi application's own logic.
 
 ---
@@ -450,7 +452,7 @@ Risks: the HTTP request is unsigned, but a lamp that has no stored registration 
 
 ### 7.1 What an ESPHome external component must implement (to replace this chip)
 
-**Hardware:** UART at 115200 8N1 on PA14 (TX) and PA13 (RX) (2.1). Optional wake pin only if the controller sends 0xCF with the wake-enable byte set.
+**Hardware:** UART at 115200 8N1 on PA14 (TX) and PA13 (RX) (§2.1). Only drive a wake pin verified for that board. Shared implementation and simulator plan: [ESPHome lamps](esphome-lamps.md).
 
 **Frame:** `55 01 <len u32> <cmd> <payload> <sum8>` (1.1). Receive and send both.
 
@@ -461,21 +463,21 @@ Risks: the HTTP request is unsigned, but a lamp that has no stored registration 
 | TX | 0x81 | Send about every 2 s after boot until 0xC0 arrives (identity request) |
 | RX | 0xC0 | Store device id, SKU, controller versions (use them for the Home Assistant device info); stop 0x81 |
 | TX | 0xA8 | Send versions and the Wi-Fi MAC once after boot and on 0xC8 (36-byte layout in 1.2) |
-| TX | 0xAA, 0x23 | Send local time (8 B and 6 B forms) after SNTP, and on 0xCA |
-| TX | 0xAC | Send network state 2 ("cloud connected") once ESPHome is online, and on 0xCC and on changes; the controller most likely shows its "online" LED/state from this (inferred) |
-| TX | 0x82 | Request the full state (answer 0xC1) at start and periodically |
+| TX | 0xAA, 0x23 | Supply valid local time for 0xCA and clock changes; 0x23 only per §1.2 |
+| TX | 0xAC | Report actual link changes when enabled. Wi-Fi alone is 1, not cloud state 2; 0xCC asks specifically for cloud connectivity |
+| TX | 0x82 | Read the full state after startup or loss of synchronization, not on each LAN poll |
 | TX | 0x83 | Forward 20-byte app frames (scenes, segments, DIY, music) to the controller; frames come back in 0x63/0x64 and inside 0xC1 |
 | TX | 0x86 / 0x87 / 0x88 | Turn, brightness, RGB + colour temperature |
 | RX | 0xC1 / 0xC2 / 0xC3 | Parse light state (turn, brightness, mode, RGB, colour temperature, pactType/pactCode) |
 | RX | 0x63 / 0x64, 0x03 | Pass-through replies and the opaque state blob |
-| TX | 0x84 | After a 0x64, send 1 (ok) so the controller does not retry |
-| RX | 0xC4, 0xC5, 0xC6, 0xC7, 0xCB | Answer with 0xA4, 0xA5, 0xA6, 0xAB (accept and ignore Wi-Fi credentials; reset can be a no-op) |
-| RX | 0xCE, 0xCF | Answer 0xAE (1) and 0xAF (1); store the 0xCF flags |
-| RX | 0xD0, 0xD1, 0xF1 | Optional: answer 0x40 (result 2 = fail is acceptable) and 0x41; ignore 0xF1 |
+| RX | 0x64 | 0x84 is the cloud upload outcome; do not claim a successful upload when offline |
+| RX | 0xC7 | Handle signed offset; avoid conflict with an explicitly configured time zone |
+| RX | 0xCE, 0xCF | 0xAE (1) for ping; validate service version, length and allowed wiring before acknowledging settings |
+| RX | 0xC4, 0xC5, 0xC6, 0xCB, 0xD0, 0xD1, 0xF1 | Outside the local lighting interface: do not accept credentials, emulate successful provisioning, reset, or forward uploads |
 
 **Behaviour:**
 
-- Keep the **ack/retry** rule (1.4): the controller's replies 0xC1/C2/C3/63/64 clear the pending flags, but in the other direction it expects 0xAx answers; send each reply once per request.
+- Treat stock queue timings as bounds, not permission to replay uncertain writes. Serialize requests and resynchronize with a read on timeout.
 - There is no UART heartbeat. Missing 0xC0 is retried by 0x81.
 - Feed a watchdog only if ESPHome enables one (the stock firmware feeds every 2 s).
 - Optional LAN API (UDP 4001/4002/4003, section 3) can be reimplemented against the same commands: `turn`/`brightness`/`colorwc` map to 0x86/0x87/0x88, `ptReal` to 0x83, `devStatus` to cached 0xC1 values (no scene/segment read-back exists, 3.4).
@@ -486,19 +488,19 @@ Risks: the HTTP request is unsigned, but a lamp that has no stored registration 
 |---|---|
 | Govee cloud and the Govee app's Wi-Fi control, voice assistants, Matter, scenes synced by the cloud | The cloud connection (section 4) is dropped by design |
 | Govee OTA for the Wi-Fi chip (6) | Replaced by ESPHome OTA |
-| BLE sensor-gateway role and the Wi-Fi provisioning over BLE (5) | The controller's own Bluetooth (app control by phone) is unaffected |
-| GID/UUID and Matter blobs | Not needed locally |
-| Stock LAN API | Reimplement if wanted (section 3) |
-| Regression path | The Wi-Fi flash can be restored only from a dump or with a Govee OTA image over the same Path B (6.7) |
+| BLE sensor gateway and provisioning over the Realtek | Controller Bluetooth is separate; continued app behavior needs verification |
+| GID/UUID and provisioning services | Preserve records privately for rollback |
+| Stock LAN API | Keep the local lighting subset for Librevee (§3) |
+| Stock recovery | Requires an independent recovery path and original backup; the heater's DNS approach cannot restore a non-booting device |
 
 ### 7.3 Open questions / needs hardware
 
 1. **Controller behaviour without the Wi-Fi chip's replies**: does the lamp keep its own behaviour and BLE control working if the Wi-Fi chip never sends 0xAC or 0xA8? Does an unanswered 0x81 loop affect it? (Needs a bench test with the Wi-Fi chip removed or held in reset.)
 2. **Is 0xC1 pushed on local changes** (button, BLE app, scene change), or only on 0x82? This decides whether ESPHome must poll.
-3. **0xCF wake line**: which controller pin, if any, is wired to which of the eight GPIOs (PA2, 3, 4, 7, 11, 17, 18, 19), and whether the controller sleeps. (Probe with a scope during stock operation; stock sends 0xCF at boot.)
-4. **0x83 scene/segment frame compatibility**: confirm that the app frames documented for other Govee lamps (`docs/protocol.md`) work unchanged through 0x83, and whether the answers return inside 0x63/0x64 or in 0xC1.
-5. **Razer `BB 00 01 B3 00 09` packet** (1.2): purpose and when the controller needs it.
-6. **Boot loader acceptance** (6.7): a harmless first test is the stock image re-served with a higher serial; check serial semantics and rollback.
+3. **0xCF wake line**: which, if any, of the eight pins is populated? Record both directions and wake passively from power-on; no proof the controller sends 0xCF every boot.
+4. **0x83 replies**: correlate [known app writes](govee-app.md) with 0x63/0x64 and 0xC1; do not assume the Uplighter's report layout.
+5. **Razer B3**: confirm the H6072 controller answers with the same 0x03/B2 state as the Uplighter.
+6. **Boot selection and rollback**: establish from original metadata and a recoverable spare. Even a stock image with a changed serial is a real update, not a harmless test.
 7. The `0x66` BLE command and the scan-response field `02 88 EC 00 01 01`: only matter for BLE emulation.
 8. **GATT UUIDs** for the Wi-Fi chip's BLE (5.3): not in the image; needs a phone BLE scan of a running lamp (advertised name `ihoment_H6072_xxxx`, inferred).
 9. **HTTP-upload consumer** (0xF1, 4.7) host and path; the consumer of `s_http_post_queue` was not found.
