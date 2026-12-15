@@ -110,11 +110,14 @@ librevee_lamp:
     window: 10min
   # Boot guard, OFF by default: after 12 boots in a row that never ran healthy for 2 minutes it
   # clears one bit in THIS slot's image header so the lamp restarts into the stock firmware.
-  # Only works while the stock image is still in the other slot (the first ESPHome install).
-  # Read docs/devices/esphome-lamps.md "Boot guard" before turning it on.
+  # Runs BEFORE ESPHome safe_mode (so a Wi-Fi crash in safe mode or manual power-cycling still
+  # reaches rollback) and never confirms a safe-mode boot as healthy. Only works while stock is
+  # still in the other slot (the first ESPHome install). Read docs/devices/esphome-lamps.md
+  # "Boot guard" before turning it on.
   # boot_guard:
   #   max_failed_boots: 12
   #   confirm_after: 2min
+  #   require_wifi: true     # on a first install, also require Wi-Fi before confirming healthy
 
 binary_sensor:
   - platform: librevee_lamp
@@ -136,9 +139,17 @@ text_sensor:
       name: "Controller Link Stats"
     flash_backup_status:
       name: "Flash Backup Status"
+    # Uncomment when boot_guard: is enabled above:
+    # boot_guard_status:
+    #   name: "Boot Guard Status"
 
 button:
   - platform: librevee_lamp
     librevee_lamp_id: lamp_hub
     start_flash_backup:
       name: "Start Flash Backup"
+    # Uncomment when boot_guard: is enabled above (clears only this slot's +0xE8 byte to return
+    # directly to the untouched stock slot without touching low flash or overwriting stock):
+    # rollback_to_stock:
+    #   name: "Roll Back to Stock Firmware"
+    #   disabled_by_default: true

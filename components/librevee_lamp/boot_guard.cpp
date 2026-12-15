@@ -98,6 +98,8 @@ void BootGuardComponent::loop() {
 #ifdef LIBREVEE_BOOT_GUARD_SUPPORTED
   if (this->guard_ == nullptr || this->guard_->state() != core::GuardState::ARMED)
     return;
+  if (!this->normal_boot_)
+    return;  // never confirm a safe-mode boot as healthy
   if (static_cast<int32_t>(millis() - this->confirm_at_ms_) < 0)
     return;
   if (this->require_wifi_ && !network::is_connected())
@@ -110,6 +112,30 @@ void BootGuardComponent::loop() {
   this->guard_->describe(text, sizeof(text));
   this->set_status_(text);
   this->disable_loop();
+#endif
+}
+
+bool BootGuardComponent::rollback_to_stock() {
+#ifdef LIBREVEE_BOOT_GUARD_SUPPORTED
+  if (this->guard_ == nullptr) {
+    ESP_LOGW(TAG, "Rollback refused: boot guard did not initialize");
+    return false;
+  }
+  if (!this->guard_->rollback_now()) {
+    char text[96];
+    this->guard_->describe(text, sizeof(text));
+    this->set_status_(text);
+    ESP_LOGW(TAG, "Rollback refused: %s", text);
+    return false;
+  }
+  this->set_status_("rolling back to stock firmware");
+  ESP_LOGW(TAG, "Cleared this slot's header byte; restarting into the fallback firmware");
+  delay(100);
+  arch_restart();
+  return true;
+#else
+  ESP_LOGW(TAG, "Rollback refused: unsupported platform");
+  return false;
 #endif
 }
 

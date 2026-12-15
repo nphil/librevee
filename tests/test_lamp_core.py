@@ -642,3 +642,28 @@ def test_guard_log_wraps_without_forgetting_an_open_crash_loop(core) -> None:
     assert [t[2] for t in tail] == [1, 2, 3, 4, 5]
     assert [t[0] for t in tail] == ["ARMED"] * 4 + ["ROLLED_BACK"]
     assert all(t[0] == "ARMED" for t in boots(out)[:-1])
+
+
+def test_guard_explicit_rollback_now_clears_only_own_type_byte(core) -> None:
+    own = LAYOUTS["h6072"]["s"][1]
+    other = LAYOUTS["h6072"]["s"][0]
+    # Works from both ARMED and CONFIRMED states, touching only own +0xE8 (after the boot log snapshot).
+    for extra in (["boot", "snap", "rollback"], ["boot", "confirm", "snap", "rollback"]):
+        out = guard(core, "h6072", guard_script("h6072", running=2, k=12) + extra + [f"byte {own + TYPE_OFFSET:#x}", "changed"])
+        assert "rollback 1 ROLLED_BACK NONE" in out
+        assert "byte 00" in out
+        assert changed_ranges(out) == [(own + TYPE_OFFSET, own + TYPE_OFFSET + 1)]
+    # Refuses if the guard was INERT (no fallback at boot).
+    out = guard(core, "h6072", guard_script("h6072", running=2, k=12)[:-1] + ["info 2 0xC000 0xEC000 0 1", "snap", "boot", "rollback", "changed"])
+    assert "rollback 0 INERT NO_FALLBACK" in out
+    assert changed_ranges(out) == []
+    # Re-verifies the fallback right before rollback: if the other slot was invalidated after boot, refuse!
+    out = guard(
+        core,
+        "h6072",
+        guard_script("h6072", running=2, k=12)
+        + ["boot", "confirm", f"fill {other + TYPE_OFFSET:#x} 0 1", "snap", "rollback", f"byte {own + TYPE_OFFSET:#x}", "changed"],
+    )
+    assert "rollback 0 ERROR NO_FALLBACK" in out
+    assert "byte 02" in out
+    assert changed_ranges(out) == []
