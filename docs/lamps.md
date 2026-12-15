@@ -102,7 +102,7 @@ The first two-lamp migration retained the existing master light IDs. The Lightin
 **Not verified on hardware (check before relying on them):**
 
 - **Native motions.** `flow` (H6072) and `breathe` (H60B0) are verified on the lamps. The bytes `effects/encoder.py` builds for `twinkle`, `chase`, `step` and the other lamp/motion pairs follow the firmware reading but are not yet checked (speed, depth, chase direction).
-- **Music mode.** The frame `33 05 13 <mode> <sensitivity>` is a guess and is built in one function (`frames.music`). The mode codes are the Developer API's option positions, not proven protocol values.
+- **Music mode.** Currently `frames.music` sends `33 05 13 <mode> <sensitivity>` for both lamps. **Firmware + app analysis (2026-12-15) proved a split:** `33 05 13 <mode> <sensitivity>` (2 bytes) is the real command on **H60B0** (`h60b0-light-controller.md` §3), whereas **H6072 rejects `33 05 13`** and uses **`33 05 0F <submode> <sensitivity> ...`** (single-frame submodes `0, 2, 4, 6, 7, 8`; multi-packet `A3 41` + `33 05 0F` for `50, 77–81`, `h6072-light-controller.md` §5). Neither has been hardware-tested yet; fix H6072 in the next HA batch.
 - **Which zone the H60B0 drops** when a third is switched on (the model follows `models.ZONE_ON_TURNS_OFF`).
 - **H6072 segment count** (8 vs 10), the H6072 segment brightness frame (`33 05 15 02`), and the whole-lamp colour frame `33 05 15 01` used with all-segments mask for colour temperature.
 - **Snapshot content.** `from_current` frames are built from the model; the exact set a given lamp accepts and reproduces has only been proven for the app's own list.

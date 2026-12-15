@@ -203,7 +203,7 @@ Replies are single JSON datagrams `{"msg":{"cmd":"<same name>","data":{...}}}` s
 | `status` | `onOff`, `brightness`, `pt` (last 0x03 in base64, else `BB 01 00 B2 00 08` from `0x9b0259ba` → `0x9b022dfc`, literal `0x9b80b875`) |
 | `online` | `{}` |
 
-`devStatus` and `status` are served from the Wi-Fi chip's **cache** (turn, brightness, R, G, B, colour temperature) that is refreshed only by controller reports 0xC1/0xC2/0xC3 (1.3). The chip does not ask the controller (no 0x82 is sent for a LAN request), so the answer is as fresh as the last report. Whether the H6072 controller always pushes a 0xC1 after a button or BLE change is not visible here (section 7).
+`devStatus` and `status` are served from the Wi-Fi chip's **cache** (turn, brightness, R, G, B, colour temperature) that is refreshed only by controller reports 0xC1/0xC2/0xC3 (1.3). The chip does not ask the controller (no 0x82 is sent for a LAN request), so the answer is as fresh as the last report. **Cross-checked against H6072 controller `2.04.10` (`h6072-light-controller.md` §6, Observed):** the controller proactively pushes `0xC1` (RF power & BLE power-on), `0xC2` (RF brightness), and `0xC3` (RF colour/CCT & BLE whole-bar RGB/CCT), though not music mode or partial-segment edits.
 
 ### 3.4 Rate limit, auth, what cannot be read
 
@@ -211,7 +211,7 @@ Replies are single JSON datagrams `{"msg":{"cmd":"<same name>","data":{...}}}` s
 - **No rate limit** in code. Requests are handled one at a time in each thread; `ptReal` and `razer` sleep 20 ms after each datagram, so about 50 datagrams/s is the effective ceiling for them. Replies are built on the fly with a fresh UDP socket per reply.
 - **Segment, scene, DIY, music or gradient state cannot be read over the LAN API.** The only status fields are the four cached values above plus an opaque `pt` blob. A `ptReal` query frame is forwarded as 0x83, but the controller's answer (0x63/0x64) is published to the **cloud** only (`FUN_9b022a00` → MQTT), never to a LAN client (observed: no LAN sender exists for it). Setting segments or scenes works (send the app frames via `ptReal`); reading them back does not.
 - LAN `ptReal` bypasses the ack/retry queue; cloud allows three transmissions total (§1.4).
-- **Observed, not a latency diagnosis:** initialization `0x9b02773c` → `0x9b006570` starts the task at `0x9b00652c`; `0x9b00654e` → `0x9b004838` → `0x9b078b64` requests power save **off**. Bluetooth lifecycle paths can disable it (`0x9b0025f0`) or call the enable path (`0x9b0025c2` → `0x9b004834` → `0x9b078b20`, arguments 3, 9). Neither the final radio mode nor the cause of slow LAN replies follows from these call sites.
+- **Observed, not a latency diagnosis:** initialization `0x9b02773c` → `0x9b006570` starts the task at `0x9b00652c`; `0x9b00654e` → `0x9b004838` (`wifi_disable_powersave`) → `0x9b078b64` requests power save **off**. Bluetooth lifecycle paths can disable it (`0x9b0025f0`) or re-enable it (`0x9b0025c2` → `0x9b004834` `wifi_enable_powersave` → `0x9b078b20` `rltk_wlan_resume_powersave`, IPS=3, LPS=9). **No Govee application, LAN or Razer function (`0x9b01c000–0x9b040000`) calls `wifi_disable_powersave`**, so stock firmware never forces power-save off when LAN/Razer traffic starts. Measuring the active radio state still needs hardware.
 
 ---
 
@@ -496,7 +496,7 @@ User-config bytes (observed): +0 / +8 / +0x38 marker `0x11031920` after a factor
 ### 7.3 Open questions / needs hardware
 
 1. **Controller behaviour without the Wi-Fi chip's replies**: does the lamp keep its own behaviour and BLE control working if the Wi-Fi chip never sends 0xAC or 0xA8? Does an unanswered 0x81 loop affect it? (Needs a bench test with the Wi-Fi chip removed or held in reset.)
-2. **Is 0xC1 pushed on local changes** (button, BLE app, scene change), or only on 0x82? This decides whether ESPHome must poll.
+2. **Is 0xC1 pushed on local changes** — **Resolved statically from controller `2.04.10` (`h6072-light-controller.md` §6):** yes for RF remote power/brightness/colour/CCT and BLE power/whole-bar colour/CCT; not for music mode or partial-segment edits. Confirm on hardware with a UART log.
 3. **0xCF wake line**: which, if any, of the eight pins is populated? Record both directions and wake passively from power-on; no proof the controller sends 0xCF every boot.
 4. **0x83 replies**: correlate [known app writes](govee-app.md) with 0x63/0x64 and 0xC1; do not assume the Uplighter's report layout.
 5. **Razer B3**: confirm the H6072 controller answers with the same 0x03/B2 state as the Uplighter.

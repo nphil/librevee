@@ -240,7 +240,7 @@ Note on the 1024-byte datagram limit: a base64 frame is 28 characters plus quote
 | `online` | empty |
 | `turn`, `brightness`, `colorwc`, `ptReal`, `razer` | **no reply at all** |
 
-**Observed:** `devStatus` uses the cached controller header. `status.pt` reads the cached pointer at +0x20 (`0x9b02d59e`); only the null path uses `0x9b029978` and the literal at `0x9b80d18c`. Its default length bytes differ from the live B2 packet (§3.5). Neither LAN response carries the C1 tail. Cloud `status`/`ptReal` can carry controller app frames from C1/63/64; Bluetooth can also report settings ([app capture](govee-app.md)).
+**Observed:** `devStatus` uses the cached controller header. `status.pt` reads the cached pointer at +0x20 (`0x9b02d59e`); only the null path uses `0x9b029978` and the literal at `0x9b80d18c`. Its default length bytes differ from the live B2 packet (§3.5). Neither LAN response carries the C1 tail. Cloud `status`/`ptReal` can carry controller app frames from C1/63/64; Bluetooth can also report settings ([app capture](govee-app.md)). **Matter cross-check (`0x9b099f40`, `0x9b099f9c`, `0x9b09a278`):** Matter `OnOff` and `ColorControl` attribute updates are driven from this same Wi-Fi whole-lamp cache (fed by controller `C1`/`C2`/`C3`), so Matter has no access to per-zone switches, side-ring segments or ripple speed either.
 
 ### 3.4 Rate limit and the reported ~150 ms drop
 
@@ -249,7 +249,7 @@ Note on the 1024-byte datagram limit: a base64 frame is 28 characters plus quote
 - **Observed:** the cloud path is different: one acknowledged command at a time, with up to 1 s to hear back on each try.
 - **Observed:** the 200 ms constant in `FUN_9b02c81c` is only the razer statistics counter ("set razer data timeout"); it does not drop data.
 - **Inferred:** a busy controller or a full UDP receive queue can explain loss; neither is proven. If the controller enables 0xCF wake, its configured wait and the extra 50 ms are added per frame while holding the UART lock. For example, 45 ms of wake delay plus 50 ms of post-send delay, 35 ms on the wire and the 20 ms LAN sleep total about 150 ms. A UART capture including the wake line would separate these causes. The only limits proved on the Realtek side are the 1,024-byte datagram buffer and 200-frame parse cap.
-- **Observed:** radio paths include conditional power-save disable on Bluetooth reset (`0x9b0012d0` → `0x9b007274` → `0x9b10e760`) and enable/resume (`0x9b00127c`, `0x9b0012a2` → `0x9b007270` → `0x9b10e71c`, also `0x9b0e0da0`). Effective mode after association/reconnect is unmeasured. A slow **cached** poll need not involve UART at all.
+- **Observed:** radio paths include conditional power-save disable on Bluetooth reset (`0x9b0012d0` → `0x9b007274` `wifi_disable_powersave` → `0x9b10e760`) and enable/resume (`0x9b00127c`, `0x9b0012a2` → `0x9b007270` `wifi_enable_powersave` → `0x9b10e71c` `rltk_wlan_resume_powersave`, also `0x9b0e0da0`). Unlike H6072, there is no startup power-save-off task, and **zero Govee application, LAN or Razer functions call `wifi_disable_powersave`**. Effective mode after association/reconnect is unmeasured. A slow **cached** poll need not involve UART at all.
 - **Inferred from the code:** batching frames into one datagram lowers per-datagram overhead, up to the buffer limit. A controller-side cap could still be lower. `razer` is a separate one-way streaming path, not a delivery guarantee.
 
 ### 3.5 Razer streaming mode
