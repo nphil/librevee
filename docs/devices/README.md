@@ -37,6 +37,14 @@ Each item was sent from Home Assistant's side and confirmed by eye at the lamp; 
 | H60B0 side segments and ripple speed | Decoded from the app's own commands (not yet sent by us): side colour `33 05 2c 02 01 RR GG BB KK KK <mask>` with a one-byte mask, bit 0 = top, clockwise; ripple speed `33 05 2c 01 03 <0-100>`. |
 | Two of three H60B0 zones | The lamp itself switches one zone off when a third is turned on. |
 
+## Wi-Fi performance (measured 2026-12-14, and goals for our own firmware)
+
+Smooth effects and streaming depend on the lamp's Wi-Fi link more than on anything else.
+
+- **Measured on stock firmware (H6072, IoT network, server on another subnet):** `razer` streaming at 30 and 45 frames/s with 16 colour points and the lamp's gradient on looked smooth with occasional judder. The sender was steady (largest gap 36 ms at 45 frames/s); UDP `devStatus` round trips were median 57 ms, 90th percentile 152 ms, worst 449 ms over 60 tries with no loss. The bursts point at the lamp's Wi-Fi power saving, which the stock firmware does not let us change.
+- **Goals for the ESPHome firmware on the Wi-Fi chip:** join the main network (same subnet as Home Assistant, no inter-VLAN routing); Wi-Fi power saving off; strongest transmit power the chip allows; pin the nearest access point where it helps; a UDP streaming receiver with a small jitter buffer that plays frames to the light controller at a fixed rate over the UART; animations uploaded once and played locally. Acceptance: round trip under 20 ms at the 90th percentile and no visible judder at 50 frames/s, measured with the same test as above.
+- **Router side (optional, affects every device on that Wi-Fi):** the network's DTIM interval and 2.4 GHz channel load change how long a power-saving device waits for packets. Not changed so far.
+
 ## Known gaps
 
 - No copy of the H6072 light-controller firmware (Govee's check offered no update for it), so its hardware map is missing.
