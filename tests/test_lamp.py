@@ -16,7 +16,7 @@ from custom_components.librevee.number import LampMusicSensitivity, LampRippleFl
 from custom_components.librevee.looks import LooksStore
 from custom_components.librevee.scenes import SceneCatalogue
 from custom_components.librevee.select import LampLookSelect, LampMusicSelect, LampSceneSelect
-from custom_components.librevee.switch import LampMusicSwitch, LampZoneSwitch
+from custom_components.librevee.switch import LampGradientSwitch, LampMusicSwitch, LampZoneSwitch
 
 from .fake_lamp import until
 from .lamp_harness import LampTestCase, store_key
@@ -43,6 +43,11 @@ class ZoneTest(LampTestCase):
         self.assertEqual(on_zones(lamp), {"side", "bottom"})
         await lamp.async_zone_set("ripple", on=True)  # the lamp drops the bottom light
         self.assertEqual(on_zones(lamp), {"side", "ripple"})
+        await lamp.async_zone_set("side", on=False)
+        await lamp.async_zone_set("bottom", on=True)
+        self.assertEqual(on_zones(lamp), {"ripple", "bottom"})
+        await lamp.async_zone_set("side", on=True)  # H60B0 0x0100B9F4 drops bottom
+        self.assertEqual(on_zones(lamp), {"ripple", "side"})
         await lamp.async_zone_set("bottom", on=True)
         await lamp.async_zone_set("side", on=False)
         self.assertEqual(on_zones(lamp), {"bottom"})
@@ -212,7 +217,7 @@ class SegmentTest(LampTestCase):
         lamp, fake = await self.make("H6072")
         light = LibreveeLampLight(lamp)
         await light.async_set_segments([0, 1], rgb_color=(255, 0, 0))
-        await light.async_set_segments([7], color_temp_kelvin=2700, brightness_pct=50)
+        await light.async_set_segments([7], rgb_color=(0, 0, 255), brightness_pct=50)
         await self.flush(fake, 2)
         got = hexes(fake.frames())
         self.assertEqual(got[0], fr.segments_color((255, 0, 0), None, (0, 0, 0), 0xC0).hex())
@@ -222,6 +227,14 @@ class SegmentTest(LampTestCase):
         self.assertEqual(attrs["segment_count"], 8)
         self.assertEqual(attrs["segment_colors"][1], [255, 0, 0])
         self.assertIsNone(attrs["segment_colors"][2])
+        # Kelvin on H6072 drives whole-bar white PWM and clears all RGB segments
+        await light.async_set_segments([7], color_temp_kelvin=2700, brightness_pct=50)
+        self.assertEqual(lamp.state.kelvin, 2700)
+        self.assertTrue(all(seg.rgb is None for seg in lamp.state.segments))
+        # Setting all segments back to RGB clears whole-bar kelvin
+        await light.async_set_segments(list(range(8)), rgb_color=(0, 255, 0))
+        self.assertIsNone(lamp.state.kelvin)
+        self.assertEqual(lamp.state.segments[0].rgb, (0, 255, 0))
         with self.assertRaises(ServiceValidationError):
             await light.async_set_segments([8], rgb_color=(1, 1, 1))
         with self.assertRaises(ServiceValidationError):
@@ -426,13 +439,86 @@ class MusicTest(LampTestCase):
         self.assertEqual(fake.frames()[-1], fr.music(code, 80))
 
     async def test_colour_leaves_music(self) -> None:
-        lamp, _ = await self.make("H6072")
-        await lamp.async_set_music(on=True)
+        lamp, fake = await self.make("H6072")
+        await lamp.async_set_music(mode="Dynamic", sensitivity=60)
+        await self.flush(fake, 1)
         self.assertTrue(lamp.state.music_on)
+        self.assertEqual(fake.frames()[-1], fr.music_h6072(4, 60, b"\x01\x00"))
+        await lamp.async_set_music(mode="Calm", sensitivity=40)
+        await self.flush(fake, 2)
+        self.assertEqual(fake.frames()[-1], fr.music_h6072(4, 40, b"\x00\x00"))
+        await lamp.async_set_music(mode="Bounce", sensitivity=70)
+        await self.flush(fake, 3)
+        self.assertEqual(fake.frames()[-1], fr.music_h6072(8, 70, b"\x00"))
         await lamp.async_turn_on(rgb=(1, 2, 3))
         self.assertFalse(lamp.state.music_on)
         with self.assertRaises(ServiceValidationError):
             await lamp.async_set_music(mode="Nope")
+
+    async def test_gradient_switch_and_snapshot(self) -> None:
+        lamp, fake = await self.make("H6072")
+        sw = LampGradientSwitch(lamp)
+        self.assertIsNone(sw.is_on)
+        await sw.async_turn_on()
+        await self.flush(fake, 1)
+        self.assertTrue(sw.is_on)
+        self.assertEqual(fake.frames()[-1], fr.gradient(True))
+        self.assertIn(fr.gradient(True), lamp.snapshot_frames())
+        await sw.async_turn_off()
+        await self.flush(fake, 2)
+        self.assertFalse(sw.is_on)
+        self.assertEqual(fake.frames()[-1], fr.gradient(False))
+
+    async def test_h6072_kelvin_clears_rgb_segments_and_interprets_all_seg_brightness(self) -> None:
+        lamp, _ = await self.make("H6072")
+        await lamp.async_set_segments([0, 1], rgb=(255, 0, 0))
+        self.assertEqual(lamp.state.segments[0].rgb, (255, 0, 0))
+        await lamp.async_set_segments([0], kelvin=3000)
+        self.assertEqual(lamp.state.kelvin, 3000)
+        self.assertTrue(all(seg.rgb is None and seg.kelvin is None for seg in lamp.state.segments))
+        # Firmware 0x010041A4: 33 05 15 03 sets all 8 segment brightnesses in one frame
+        all_bri = fr.xor_frame(bytes([0x33, 0x05, 0x15, 0x03, 10, 20, 30, 40, 50, 60, 70, 80]))
+        after = lamp.state_after([all_bri])
+        self.assertEqual([seg.brightness for seg in after.segments], [10, 20, 30, 40, 50, 60, 70, 80])
+
+    async def test_h60b0_interprets_2c_04_and_03_03(self) -> None:
+        lamp, _ = await self.make("H60B0")
+        await lamp.async_zone_set("ripple", on=True)
+        await lamp.async_zone_set("side", on=True)
+        # 33 05 2C 03 03 sets bottom kelvin + activates bottom (dropping ripple)
+        bottom_act = fr.xor_frame(bytes([0x33, 0x05, 0x2C, 0x03, 0x03, 0x0F, 0xA0]))
+        after = lamp.state_after([bottom_act])
+        self.assertTrue(after.zones["bottom"].on)
+        self.assertFalse(after.zones["ripple"].on)
+        self.assertEqual(after.zones["bottom"].kelvin, 4000)
+        # 33 05 2C 04 02 sets all segment brightnesses + activates side & ripple (dropping bottom)
+        top_side_bri = fr.xor_frame(bytes([0x33, 0x05, 0x2C, 0x04, 0x02, 55, 56, 57, 58, 59, 60, 61, 62]))
+        after2 = lamp.state_after([bottom_act, top_side_bri])
+        self.assertTrue(after2.zones["side"].on)
+        self.assertTrue(after2.zones["ripple"].on)
+        self.assertFalse(after2.zones["bottom"].on)
+        self.assertEqual([seg.brightness for seg in after2.segments], [55, 56, 57, 58, 59, 60, 61, 62])
+        # Unhandled 33 05 2C 04 01 subcommand must not mutate zones
+        unknown_2c04 = fr.xor_frame(bytes([0x33, 0x05, 0x2C, 0x04, 0x01, 0x00]))
+        after3 = lamp.state_after([bottom_act, unknown_2c04])
+        self.assertIsNone(after3.zones["side"].on)
+        self.assertIsNone(after3.zones["ripple"].on)
+        self.assertIsNone(after3.zones["bottom"].on)
+
+    async def test_gradient_toggle_updates_active_look_snapshot(self) -> None:
+        lamp, fake = await self.make("H6072")
+        await lamp.async_save_look(
+            "Blendy",
+            frames=[fr.master_brightness(80), fr.gradient(True)],
+            kind="snapshot",
+        )
+        await lamp.async_apply_look("snapshot", "Blendy")
+        self.assertTrue(lamp.state.gradient)
+        await lamp.async_set_gradient(False)
+        await self.flush(fake, 2)
+        snap = lamp.snapshot_frames()
+        grad_frames = [f for f in snap if f[:2] == b"\x33\xa3"]
+        self.assertEqual(grad_frames, [fr.gradient(False)])
 
 
 class RediscoveryTest(LampTestCase):

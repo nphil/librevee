@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.2.2";
+const CARD_VERSION = "0.2.3";
 const CARD_TAG = "librevee-light-card";
 
 const MODELS = {
@@ -108,6 +108,7 @@ const ROLE_CANDIDATES = {
   looks: ["select", "snapshot"],
   musicMode: ["select", "music_mode"],
   musicSwitch: ["switch", "music_mode"],
+  gradient: ["switch", "gradient"],
   musicSens: ["number", "music_sensitivity"],
   refresh: ["button", "refresh_scenes"],
   connected: ["binary_sensor", "connected"],
@@ -122,6 +123,7 @@ const ROLE_CANDIDATES = {
 const ROLE_ALIASES = {
   musicMode: ["music_mode", "musicMode"],
   musicSwitch: ["music_switch", "musicSwitch"],
+  gradient: ["gradient", "gradientSwitch"],
   musicSens: ["music_sensitivity", "musicSens"],
   swRipple: ["ripple_switch", "swRipple"],
   swSide: ["side_switch", "swSide"],
@@ -1828,7 +1830,18 @@ const PAL_SOURCES = {
   wled: { label: "Gradients", sorts: [], tags: ["colorful", "gradient", "pastel", "monochrome", "striped", "thematic"], credit: "Gradients from cpt-city, collected by the WLED project." },
   lifx: { label: "Moods", sorts: [], tags: [], credit: "Mood palettes from LIFX, MIT licence." },
 };
-const MUSIC_HINTS = { rhythm: "Pulses with the beat", spectrum: "Colours follow the pitch", energic: "Fast, bright bursts", rolling: "Slow waves that roll through" };
+const MUSIC_HINTS = {
+  rhythm: "Pulses with the beat",
+  spectrum: "Colours follow the pitch",
+  energic: "Fast, bright bursts",
+  dynamic: "Lively beat-reactive motion",
+  calm: "Gentle, softer rhythm",
+  bounce: "Jumps along with the music",
+  hopping: "Playful stepping colours",
+  strike: "Sharp flashes on loud beats",
+  vibrate: "Rapid shimmer to the sound",
+  rolling: "Slow waves that roll through",
+};
 const PAL_MOTIONS = [
   ["none", "Still"],
   ["flow", "Flow"],
@@ -2663,6 +2676,7 @@ class LibreveeLightCard extends HTMLElement {
                     ${this._model === "h6072" ? '<div class="ll-strip-ends"><span>Top</span><span>Bottom</span></div>' : ""}
                   </div>
                   <div class="ll-rail" role="group" aria-label="Quick selection">${quick}</div>
+                  <div data-r="gradRow" hidden></div>
                 </section>
                 <section class="ll-section" data-r="segColor">
                   <div class="ll-section-head"><h3 data-r="segTitle">Colour</h3></div>
@@ -2743,6 +2757,7 @@ class LibreveeLightCard extends HTMLElement {
       panelLight: q('[data-r="panelLight"]'),
       panelLightTitle: q('[data-r="panelLightTitle"]'),
       panelSeg: q('[data-r="panelSeg"]'),
+      gradRow: q('[data-r="gradRow"]'),
       saveTitle: q('[data-r="saveTitle"]'),
       saveNote: q('[data-r="saveNote"]'),
       saveChanges: q('[data-r="saveChanges"]'),
@@ -3296,6 +3311,21 @@ class LibreveeLightCard extends HTMLElement {
           .join("");
       }
       r.ideasHead.textContent = sel.size ? "Ideas from the first selected colour" : "Ideas from the first segment";
+      if (r.gradRow) {
+        const gsw = this._st("gradient");
+        r.gradRow.hidden = !gsw;
+        if (gsw) {
+          const optG = this._getOpt("gradient", gsw);
+          const known = optG !== undefined || gsw.state === "on" || gsw.state === "off";
+          const gOn = optG !== undefined ? optG : gsw.state === "on";
+          const gKey = `${known}|${gOn}`;
+          if (r.gradRow.dataset.sig !== gKey) {
+            r.gradRow.dataset.sig = gKey;
+            const sub = !known ? "Tap to choose smooth or sharp edges" : gOn ? "Smooth colour blend between segments" : "Sharp edges between segments";
+            r.gradRow.innerHTML = `<div class="ll-toggle-row"><div><b>Blend segments</b><small>${sub}</small></div><button type="button" class="ll-toggle" data-act="gradient-toggle" aria-pressed="${gOn}" aria-label="Blend segments"><i></i></button></div>`;
+          }
+        }
+      }
     }
     this._updateSave();
   }
@@ -5497,6 +5527,15 @@ class LibreveeLightCard extends HTMLElement {
         this._call("switch", next ? "turn_on" : "turn_off", { entity_id: this._map.musicSwitch });
         this._musicSig = "";
         this._updateMusic(this._v);
+        break;
+      }
+      case "gradient-toggle": {
+        const gsw = this._st("gradient");
+        const next = !(this._getOpt("gradient", gsw) ?? gsw?.state === "on");
+        this._setOpt("gradient", next, gsw);
+        this._call("switch", next ? "turn_on" : "turn_off", { entity_id: this._map.gradient });
+        if (this._r.gradRow) this._r.gradRow.dataset.sig = "";
+        this._updateStudio(this._v);
         break;
       }
       case "music-mode":

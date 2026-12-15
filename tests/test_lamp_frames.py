@@ -73,6 +73,10 @@ class FrameTest(unittest.TestCase):
 
     def test_music_and_master_brightness(self) -> None:
         self.assertEqual(hexed(fr.music(3, 50)), "3305130332000000000000000000000000000014")
+        self.assertEqual(hexed(fr.music_h6072(0, 50, b"\x00")), "33050f003200000000000000000000000000000b")
+        self.assertEqual(hexed(fr.music_h6072(4, 60, b"\x01\x00")), "33050f043c010000000000000000000000000000")
+        self.assertEqual(hexed(fr.gradient(True)), "33a3010000000000000000000000000000000091")
+        self.assertEqual(hexed(fr.gradient(False)), "33a3000000000000000000000000000000000090")
         self.assertEqual(hexed(fr.master_brightness(57)), "330439000000000000000000000000000000000e")
 
     def test_parse_frame(self) -> None:

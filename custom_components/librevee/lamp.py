@@ -124,6 +124,7 @@ class LampState:
     music_on: bool = False
     music_mode: str | None = None
     music_sensitivity: int = 50
+    gradient: bool | None = None  # None: never set by us (`33 A3 <0|1>`)
     segments: list[SegmentState] = field(default_factory=list)
     migrated: bool = False  # the old `govee` names/areas were already copied
     pending_ids: dict[str, str] = field(default_factory=dict)  # unique id -> legacy entity id not free yet
@@ -140,6 +141,7 @@ class LampState:
             "music_on": self.music_on,
             "music_mode": self.music_mode,
             "music_sensitivity": self.music_sensitivity,
+            "gradient": self.gradient,
             "segments": [seg.as_dict() for seg in self.segments],
             "migrated": self.migrated,
             "pending_ids": self.pending_ids,
@@ -159,6 +161,7 @@ class LampState:
         state.music_on = bool(data.get("music_on", False))
         state.music_mode = data.get("music_mode")
         state.music_sensitivity = int(data.get("music_sensitivity", state.music_sensitivity))
+        state.gradient = None if data.get("gradient") is None else bool(data.get("gradient"))
         state.segments = [SegmentState.from_dict(v) for v in (data.get("segments") or [])]
         state.migrated = bool(data.get("migrated", False))
         state.pending_ids = dict(data.get("pending_ids") or {})
@@ -535,9 +538,11 @@ class LibreveeLamp:
         except ServiceValidationError:
             frames = [fr.master_brightness(snap.brightness)]
         self._lan.send_frames(frames, key="look")
+        if snap.gradient is not None and not any(f[:2] == b"\x33\xa3" for f in frames):
+            self._lan.send_frames([fr.gradient(snap.gradient)], key="gradient")
         if snap.music_on:
-            code = self.model.music_code(snap.music_mode or self.model.music_modes[0])
-            self._lan.send_frames([fr.music(code, snap.music_sensitivity)], key="music")
+            mode = snap.music_mode or self.model.music_modes[0]
+            self._lan.send_frames([self._music_frame(mode, snap.music_sensitivity)], key="music")
         if snap.power is False:
             self._lan.send_message(msg_turn(False), key="turn")
         self.commit()
@@ -551,16 +556,19 @@ class LibreveeLamp:
         s = self.state
         if s.active is not None:
             kind, name = s.active["kind"], s.active["name"]
+            active_frames: list[bytes] | None = None
             if kind == "native":
-                return [bytes.fromhex(h) for h in s.active["frames"]]
-            if kind == "scene":
+                active_frames = [bytes.fromhex(h) for h in s.active["frames"]]
+            elif kind == "scene":
                 scene = self.catalogue.get(name)
                 if scene is not None:
-                    return scene.frames()
+                    active_frames = scene.frames()
             else:
-                frames = self.looks.frames(self.device_id, kind, name)
-                if frames is not None:
-                    return frames
+                active_frames = self.looks.frames(self.device_id, kind, name)
+            if active_frames is not None:
+                if s.gradient is not None:
+                    active_frames = [f for f in active_frames if f[:2] != b"\x33\xa3"] + [fr.gradient(s.gradient)]
+                return active_frames
         out: list[bytes] = [fr.master_brightness(s.brightness)]
         if self.model.zones:
             for zone in ZONES:
@@ -578,6 +586,8 @@ class LibreveeLamp:
                 out.extend(self._segment_override_frames())
         else:
             out.extend(self._segment_snapshot())
+        if s.gradient is not None:
+            out.append(fr.gradient(s.gradient))
         if len(out) < 2:
             raise ServiceValidationError("Nothing to save yet: this lamp has no last-set look")
         return out
@@ -694,13 +704,16 @@ class LibreveeLamp:
 
     def _interpret_frame(self, f: bytes) -> bool:
         s = self.state
-        if f[0] in (0xA3, 0xAA) or f[:3] in (b"\x33\x05\x04", b"\x33\x05\x13"):
+        if f[0] in (0xA3, 0xAA) or f[:3] in (b"\x33\x05\x04", b"\x33\x05\x0f", b"\x33\x05\x13", b"\x33\x05\x16"):
             return True  # scene data / scene select / keep-alive / music: no readable fields
         if f[:2] == b"\x33\x04":
             s.brightness = max(1, min(100, f[2]))
             return True
         if f[:2] == b"\x33\x01":
             s.power = bool(f[2])
+            return True
+        if f[:2] == b"\x33\xa3":
+            s.gradient = bool(f[2])
             return True
         if self.model.zones:
             return self._interpret_zone_frame(f)
@@ -752,6 +765,11 @@ class LibreveeLamp:
                 z.kelvin = int.from_bytes(f[5:7], "big") or z.kelvin
             elif op == 2:
                 z.brightness = max(1, min(100, f[5]))
+            elif op == 3:
+                z.kelvin = int.from_bytes(f[5:7], "big") or z.kelvin
+                z.brightness = 100
+                z.on = True
+                self._limit_zones("bottom")
             else:
                 return False
             return True
@@ -778,8 +796,13 @@ class LibreveeLamp:
             else:
                 return False
             return True
-        if zid == 5:  # the app's per-slot form of the side ring (9 slots, we model the first 8)
+        if zid in (4, 5):  # combined top+side form (4 activates side+ripple, 5 keeps active zones)
             if op == 3 and 1 <= f[5] <= 3:
+                if zid == 4:
+                    s.zones["side"].on = True
+                    self._limit_zones("side")
+                    s.zones["ripple"].on = True
+                    self._limit_zones("ripple")
                 for j in range(4):
                     slot = (f[5] - 1) * 4 + j
                     if slot < len(s.segments):
@@ -787,6 +810,11 @@ class LibreveeLamp:
                         s.segments[slot].kelvin = None
                 return True
             if op == 2:
+                if zid == 4:
+                    s.zones["side"].on = True
+                    self._limit_zones("side")
+                    s.zones["ripple"].on = True
+                    self._limit_zones("ripple")
                 for slot, seg in enumerate(s.segments):
                     seg.brightness = max(1, min(100, f[5 + slot]))
                 return True
@@ -796,18 +824,23 @@ class LibreveeLamp:
         s = self.state
         if f[:3] != b"\x33\x05\x15":
             return False
+        if f[3] == 3:
+            for slot, seg in enumerate(s.segments):
+                seg.brightness = max(1, min(100, f[4 + slot]))
+            return True
         indices = fr.lyra_mask_indices(f[12] if f[3] == 1 else f[5], len(s.segments))
         if f[3] == 1:
             rgb, kelvin = (f[4], f[5], f[6]), int.from_bytes(f[7:9], "big") or None
-            if len(indices) == len(s.segments):
-                if kelvin:
-                    s.kelvin = max(self.model.min_kelvin, min(self.model.max_kelvin, kelvin))
-                else:
-                    s.rgb, s.kelvin = rgb, None
+            if kelvin:
+                # H6072 hardware (0x010040EA) clears all 8 RGB segments and drives whole-bar white PWM.
+                s.kelvin = max(self.model.min_kelvin, min(self.model.max_kelvin, kelvin))
+                self._clear_segments(colours=True)
+            elif len(indices) == len(s.segments):
+                s.rgb, s.kelvin = rgb, None
                 self._clear_segments(colours=True)
             else:
                 for i in indices:
-                    s.segments[i].rgb, s.segments[i].kelvin = (None, kelvin) if kelvin else (rgb, None)
+                    s.segments[i].rgb, s.segments[i].kelvin = rgb, None
             return True
         if f[3] == 2:
             for i in indices:
@@ -944,17 +977,42 @@ class LibreveeLamp:
                 out.append(fr.segments_brightness(brightness_pct, mask))
         self._ensure_power()
         self._lan.send_frames(out)
-        for i in segments:
-            seg = self.state.segments[i]
-            if shade is not None:
-                seg.rgb, seg.kelvin = (None, kelvin) if kelvin else (rgb, None)
+        if not self.model.zones and kelvin is not None:
+            # H6072 hardware clears all RGB segments and drives whole-bar white PWM for any Kelvin write.
+            self.state.kelvin = kelvin
+            self._clear_segments(colours=True)
             if brightness_pct is not None:
-                seg.brightness = max(1, min(100, int(brightness_pct)))
+                for i in segments:
+                    self.state.segments[i].brightness = max(1, min(100, int(brightness_pct)))
+        else:
+            if not self.model.zones and rgb is not None and len(set(segments)) == count:
+                self.state.kelvin = None
+            for i in segments:
+                seg = self.state.segments[i]
+                if shade is not None:
+                    seg.rgb, seg.kelvin = (None, kelvin) if kelvin else (rgb, None)
+                if brightness_pct is not None:
+                    seg.brightness = max(1, min(100, int(brightness_pct)))
         self.state.active = None
         self._leave_music()
         self.commit()
 
-    # -- music (frame UNVERIFIED) --------------------------------------------------------
+    # -- gradient (segment blend `33 A3 <0|1>`) -----------------------------------------
+
+    async def async_set_gradient(self, on: bool) -> None:
+        """Toggle smooth colour blending between segments (`33 A3 <0|1>`)."""
+        self._user_action()
+        self._lan.send_frames([fr.gradient(on)], key="gradient")
+        self.state.gradient = bool(on)
+        self.commit()
+
+    # -- music (opcodes confirmed in controller firmware; untested on live hardware) ----
+
+    def _music_frame(self, mode: str, sensitivity: int) -> bytes:
+        code = self.model.music_code(mode)
+        if self.model.music_opcode == 0x0F:
+            return fr.music_h6072(code, sensitivity, self.model.music_extra(mode))
+        return fr.music(code, sensitivity)
 
     async def async_set_music(
         self,
@@ -976,8 +1034,8 @@ class LibreveeLamp:
             want_on = True  # picking a mode starts it
         if want_on:
             self._ensure_power()
-            code = self.model.music_code(s.music_mode or self.model.music_modes[0])
-            self._lan.send_frames([fr.music(code, s.music_sensitivity)], key="music")
+            chosen = s.music_mode or self.model.music_modes[0]
+            self._lan.send_frames([self._music_frame(chosen, s.music_sensitivity)], key="music")
             s.active = None
         elif s.music_on:
             self._lan.send_message(msg_brightness(s.brightness), key="brightness")

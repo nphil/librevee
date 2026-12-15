@@ -28,7 +28,7 @@ async def async_setup_entry(
         lamp = entry.runtime_data
         if lamp.model.basic:
             return
-        entities: list[SwitchEntity] = [LampMusicSwitch(lamp)]
+        entities: list[SwitchEntity] = [LampMusicSwitch(lamp), LampGradientSwitch(lamp)]
         if lamp.model.zones:
             entities.extend(LampZoneSwitch(lamp, zone) for zone in ZONES)
         async_add_entities(entities)
@@ -157,7 +157,7 @@ class LampZoneSwitch(LampEntity, SwitchEntity):
 
 
 class LampMusicSwitch(LampEntity, SwitchEntity):
-    """Music mode on/off (frame not yet verified on hardware)."""
+    """Music mode on/off."""
 
     _attr_assumed_state = True
     _attr_icon = "mdi:music"
@@ -174,3 +174,23 @@ class LampMusicSwitch(LampEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.lamp.async_set_music(on=False)
+
+
+class LampGradientSwitch(LampEntity, SwitchEntity):
+    """Smooth colour blending across segments (`33 A3 <0|1>`)."""
+
+    _attr_assumed_state = True
+    _attr_icon = "mdi:gradient-horizontal"
+
+    def __init__(self, lamp: LibreveeLamp) -> None:
+        super().__init__(lamp, "gradient", "Gradient")
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.lamp.state.gradient
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.lamp.async_set_gradient(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.lamp.async_set_gradient(False)

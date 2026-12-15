@@ -283,7 +283,7 @@ class SegmentSnapshotTest(LampTestCase):
     async def test_h6072_base_colour_is_always_included(self) -> None:
         lamp, _ = await self.make("H6072")
         await lamp.async_set_segments([0], rgb=(255, 0, 0))
-        await lamp.async_set_segments([1], kelvin=2700, brightness_pct=30)
+        await lamp.async_set_segments([1], rgb=(0, 0, 255), brightness_pct=30)
         got = hexes(lamp.snapshot_frames())
         base = lamp.h6072_color_frame(lamp.state.rgb, lamp.state.kelvin, lamp.all_segments_mask).hex()
         self.assertEqual(got[1], base)
