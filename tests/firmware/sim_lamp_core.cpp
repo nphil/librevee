@@ -16,9 +16,13 @@
 //   sim_lamp_core script   argv: PROFILE; stdin: commands for the E-command gate, stream and microphone
 //                          (t, restart, reset, probe, e3, state, ready, frame, poll, stop, lease,
 //                           razer, micwant, micpoll, e2, e1, gaveup)
+//   sim_lamp_core guard    argv: PROFILE; stdin: boot guard script against a fake flash that ANDs programs,
+//                          can lose power mid-operation and reports what changed (flash, fill, image, info,
+//                          cfg, snap, cut, boot, confirm, byte, changed, text)
 #include <cstdio>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -251,6 +255,146 @@ int main(int argc, char **argv) {
           printf("e1 refused\n");
       } else if (cmd == "gaveup") {
         printf("gaveup %d\n", mic.gave_up(now));
+      }
+    }
+  } else if (mode == "guard") {
+    // Fake flash that ANDs programs (like the real chip), counts any 0 -> 1 attempt, can lose power
+    // in the middle of an operation, and remembers a snapshot so the test can see what changed.
+    struct FakeFlash : FlashIo {
+      std::vector<uint8_t> mem, snap;
+      long ops{0}, cut_at{-1};
+      bool dead{false};
+      int violations{0};
+      bool read(uint32_t off, uint8_t *buf, size_t len) override {
+        if (static_cast<uint64_t>(off) + len > mem.size())
+          return false;
+        memcpy(buf, mem.data() + off, len);
+        return true;
+      }
+      bool torn() {
+        if (dead)
+          return true;
+        ops++;
+        if (cut_at >= 0 && ops == cut_at) {
+          dead = true;
+          cut_at = -1;
+          return true;  // this operation is the one that loses power
+        }
+        return false;
+      }
+      bool program(uint32_t off, const uint8_t *data, size_t len) override {
+        if (static_cast<uint64_t>(off) + len > mem.size())
+          return false;
+        bool was_dead = dead;
+        bool lose = torn();
+        size_t n = lose && !was_dead ? (len + 1) / 2 : (lose ? 0 : len);
+        if (lose && !was_dead && len == 1)
+          n = 0;
+        for (size_t i = 0; i < n; i++) {
+          if ((mem[off + i] & data[i]) != data[i])
+            violations++;
+          mem[off + i] &= data[i];
+        }
+        return !lose;
+      }
+      bool erase_sector(uint32_t off) override {
+        if (off % 0x1000 != 0 || static_cast<uint64_t>(off) + 0x1000 > mem.size())
+          return false;
+        bool was_dead = dead;
+        bool lose = torn();
+        size_t n = lose && !was_dead ? 0x800 : (lose ? 0 : 0x1000);
+        memset(mem.data() + off, 0xFF, n);
+        return !lose;
+      }
+    } flash;
+    BootInfo info;
+    GuardConfig cfg;
+    std::unique_ptr<BootGuard> guard;
+    static const char *const STATES[] = {"NOT_RUN", "INERT", "ARMED", "CONFIRMED", "ROLLED_BACK", "ERROR"};
+    static const char *const WHYS[] = {"NONE", "BAD_CONFIG", "GEOMETRY", "OWN_HEADER", "NO_FALLBACK", "IMAGE_LAYOUT", "FLASH"};
+    std::istringstream lines(input);
+    std::string line;
+    while (std::getline(lines, line)) {
+      std::istringstream words(line);
+      std::string cmd;
+      words >> cmd;
+      std::vector<unsigned long> n;
+      std::string w;
+      while (words >> w)
+        n.push_back(strtoul(w.c_str(), nullptr, 0));
+      if (cmd == "flash" && n.size() >= 1) {
+        flash.mem.assign(n[0], 0xFF);
+      } else if (cmd == "fill" && n.size() >= 3) {
+        memset(flash.mem.data() + n[0], static_cast<int>(n[1]), n[2]);  // fill OFF BYTE LEN
+      } else if (cmd == "image" && n.size() >= 6) {
+        // image START SIZE TYPE KEYBYTE SIGBYTE SERIAL: two sub-images, tail of 0x87 like the stock file
+        uint8_t *p = flash.mem.data() + n[0];
+        size_t size = n[1];
+        memset(p, 0xA5, size);
+        memset(p, static_cast<int>(n[4]), 0x20);
+        memset(p + 0x20, static_cast<int>(n[3]), 0x20);
+        uint32_t hdr2 = 0x1000;
+        put_le32(p + 0xE0, 0x200);
+        put_le32(p + 0xE4, hdr2 - 0xE0);
+        p[0xE8] = static_cast<uint8_t>(n[2]);
+        put_le32(p + 0xF4, static_cast<uint32_t>(n[5]));
+        uint32_t len2 = static_cast<uint32_t>(size - hdr2 - 0x60 - 32 - 36);
+        put_le32(p + hdr2, len2);
+        put_le32(p + hdr2 + 4, 0xFFFFFFFFu);
+        memset(p + size - 36, 0x87, 36);
+      } else if (cmd == "info" && n.size() >= 5) {
+        info.loaded = static_cast<uint8_t>(n[0]);  // info LOADED START1 START2 VALID1 VALID2
+        info.start[1] = static_cast<uint32_t>(n[1]);
+        info.start[2] = static_cast<uint32_t>(n[2]);
+        info.valid[1] = n[3] != 0;
+        info.valid[2] = n[4] != 0;
+      } else if (cmd == "cfg" && n.size() >= 4) {
+        // cfg K START1 START2 SLOTLEN [WINDOW_END]; the window end comes from the profile unless given
+        const Profile *profile = profile_by_name(argv[2]);
+        if (profile == nullptr)
+          return 2;
+        cfg.max_failed = static_cast<uint8_t>(n[0]);
+        cfg.start[1] = static_cast<uint32_t>(n[1]);
+        cfg.start[2] = static_cast<uint32_t>(n[2]);
+        cfg.slot_len = static_cast<uint32_t>(n[3]);
+        cfg.window_end = n.size() >= 5 ? static_cast<uint32_t>(n[4]) : profile->flash_window_end;
+      } else if (cmd == "snap") {
+        flash.snap = flash.mem;
+      } else if (cmd == "cut" && n.size() >= 1) {
+        flash.cut_at = flash.ops + static_cast<long>(n[0]);
+      } else if (cmd == "boot") {
+        flash.dead = false;  // power is back
+        guard = std::make_unique<BootGuard>(flash, cfg, info);
+        GuardState s = guard->run();
+        printf("boot %s %s unconfirmed=%u\n", STATES[static_cast<int>(s)], WHYS[static_cast<int>(guard->why())],
+               static_cast<unsigned>(guard->unconfirmed_boots()));
+      } else if (cmd == "confirm") {
+        bool ok = guard != nullptr && guard->confirm();
+        printf("confirm %d %s\n", ok, guard ? STATES[static_cast<int>(guard->state())] : "NOT_RUN");
+      } else if (cmd == "byte" && n.size() >= 1) {
+        printf("byte %02X\n", flash.mem[n[0]]);
+      } else if (cmd == "changed") {
+        // Coalesced ranges that differ from the snapshot: "changed START END" (END exclusive).
+        size_t i = 0;
+        while (i < flash.mem.size()) {
+          if (flash.mem[i] == flash.snap[i]) {
+            i++;
+            continue;
+          }
+          size_t j = i;
+          while (j < flash.mem.size() && flash.mem[j] != flash.snap[j])
+            j++;
+          printf("changed 0x%zX 0x%zX\n", i, j);
+          i = j;
+        }
+        printf("violations %d\n", flash.violations);
+      } else if (cmd == "text") {
+        char text[96];
+        if (guard)
+          guard->describe(text, sizeof(text));
+        else
+          snprintf(text, sizeof(text), "none");
+        printf("text %s\n", text);
       }
     }
   } else {

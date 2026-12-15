@@ -82,7 +82,7 @@ The [stock Lyra measurement](README.md) is median 57 ms, p90 152 ms, worst 449 m
 
 ## Installation gates and rollback
 
-**Not a flashing recipe.** The OTA files omit the partition table, bootloader, calibration and per-unit secrets. Boot ROM → system/partition metadata → selected slot → loaded RAM and mapped flash application is the working model; only the application's view of the running index, offsets and serials is established here. Do not assume the numerically newer image wins or that a broken new image auto-reverts.
+**Not a flashing recipe.** The OTA files omit the partition table, bootloader, calibration and per-unit secrets. Boot ROM → system/partition metadata → selected slot → loaded RAM and mapped flash application is the working model; only the application's view of the running index, offsets and serials is established here. The reference bootloader does pick the higher serial and does not auto-revert a broken new image ([how the boot stage chooses a slot](#how-the-boot-stage-chooses-a-slot)); the lamps' own bootloaders are unread. The optional [boot guard](#boot-guard) adds a software rollback for one case; it does not replace these gates.
 
 1. **Before any install**, use an owner-approved, electrically isolated spare and establish a documented independent wired recovery route. Confirm module revision, voltage, pin routing, flash size, active slot, partition metadata, boot policy and recoverability. Obtain two matching private reads of the original static flash regions and a complete restorable backup, including both slots, boot, system, calibration and all unnamed sectors. Account for mutable counters separately. If read-back, original boot or exact recovery cannot be established, stop. Never clone per-device data between lamps.
 2. **Prove the board map offline.** Match the linker, initial image, update writer, safe-mode/recovery image and **all** SDK persistence (preferences, filesystem, crash logs, Wi-Fi and OTA counters). Reserve every original non-app range. Verify a distinct writable area from actual metadata before enabling any new persistence; otherwise block installation. Treat the first update, next OTA, failed OTA, reset and rollback as separate write sets. Never erase an apparently blank sector just because the OTA doesn't mention it.
@@ -108,12 +108,40 @@ This is the broader acceptance plan. The host core and controller simulator have
 
 **Observed in the Realtek reference bootloader** (`bootloader.axf` in the PlatformIO `framework-realtek-ambz2` package, disassembled; function `boot_get_load_fw_idx`). **Inferred for the lamps:** their own bootloader is not in any OTA file and has not been read. The H7131 precedent (docs/esphome.md) is consistent with this rule.
 
-- The ROM supplies per slot a valid flag and a serial (the 32-bit `ImageHeader.serial` at image offset `0xF4`). Only valid slots compete. Inferred: "valid" is a header test (LibreTiny's own `lt_ota_is_valid` checks the public key at `+0x20` and image type byte `0x02` at `+0xE8`, and invalidates a slot by zeroing that byte).
-- Both valid: the **higher serial wins**. An exact tie goes to slot 2 (inferred from the compare), so never rely on a tie. One valid: that slot. None valid: the bootloader logs a failure and does not boot.
+- The ROM supplies per slot a valid flag and a serial (the 32-bit `ImageHeader.serial` at image offset `0xF4`). **Observed:** the reference flash bootloader does not decide either: it reads them from a ROM table (`fw_img_info_tbl_query`; the struct is LibreTiny's `fw_img_export_info_type_t`) and only applies the choice below. The running application reads the same table. Only valid slots compete. Inferred: "valid" is a header test (LibreTiny's own `lt_ota_is_valid` checks the public key at `+0x20` and image type byte `0x02` at `+0xE8`, and invalidates a slot by zeroing that byte). The ROM itself was not available offline, so that the ROM honours the zeroed byte is **unproven**.
+- Both valid: the **higher serial wins**. **Observed (reference bootloader):** an exact tie goes to slot 2, so never rely on a tie. One valid: that slot. None valid: the bootloader logs a failure and does not boot.
 - An optional pin override exists (a flag word in the partition table, off when `0xFF`; it would pick the *lower* serial while the pin is at a set level). Nothing says the lamps use it.
-- **No fallback after the choice.** Once a slot is picked, the bootloader checks the sub-image headers and HMAC-SHA256 hashes ("Invalid FW Image Signature", "Sub_img Section Hdr Validate"). A failure returns an error to `boot_start`, which ends in `bootload_fail_callback`, an endless empty loop. It never tries the other slot. There is no boot counter either: an image that passes the checks but crashes or never joins Wi-Fi is selected again on every boot. ESPHome's safe mode runs inside the application, so it only helps if the application starts.
+- **No fallback after the choice.** Once a slot is picked, the bootloader checks the sub-image headers and HMAC-SHA256 hashes ("Invalid FW Image Signature", "Sub_img Section Hdr Validate"). A failure returns an error to `boot_start`, which leaves the bootloader's watchdog running and ends in `bootload_fail_callback`, an endless empty loop. So a failed check is a watchdog-reset loop (period inferred about 20 s; the unit of the programmed value is unverified) that picks the same slot every time. It never tries the other slot. There is no boot counter either: an image that passes the checks but crashes or never joins Wi-Fi is selected again on every boot. ESPHome's safe mode runs inside the application, so it only helps if the application starts.
 - The Matter updater and the Govee HTTP updater (observed in both stock images) only erase and write the *other* slot and write the 32-byte signature last. Neither changes a boot flag. So if the lamp boots the new image at all, the serial rule is what selects it (strong inference). If its bootloader were the flag-based kind (LibreTiny detects those by the string `fw1 USE` in the boot region), a stock-style update could never switch slots; Step 0 would then show the old version after reboot.
 - Consequences: the new image needs a serial **above both slots** (the inactive slot's serial is unread, so use a margin); a bad-but-valid-looking higher-serial image is a dead lamp until wired recovery; and after Step 0 the lamp runs from the other slot, so the next OTA (ESPHome) overwrites the original stock slot and leaves only the Step 0 copy of stock as the way back, selectable only by re-sending it with a higher serial.
+- **ESPHome's own OTA leaves no old slot behind.** Observed in LibreTiny (`lt_ota_end` → `lt_ota_switch`): it revalidates the new slot, then zeroes the type byte of the slot that was running. So after an ESPHome-to-ESPHome OTA the previous image is invalid, not a fallback. ESPHome also starts a 10 s hardware watchdog early in `setup()` (`arch_init`), after the bootloader's watchdog is off.
+
+### Boot guard
+
+**Optional, default OFF, not run on any lamp.** The host-tested logic is `BootGuard` in `components/librevee_lamp/lamp_core.h` (tests: `tests/test_lamp_core.py`, mode `guard` of `tests/firmware/sim_lamp_core.cpp`, with a fake flash); the ESPHome side is `boot_guard.h/.cpp`. Both lamp YAMLs carry a commented example:
+
+```yaml
+librevee_lamp:
+  boot_guard:
+    max_failed_boots: 12   # 2-20; must stay above safe mode's 10 so safe mode gets its chance
+    confirm_after: 2min    # a boot counts as healthy after the main loop ran this long
+    require_wifi: false    # true also waits for Wi-Fi; false so a router outage never rolls back
+text_sensor:
+  - platform: librevee_lamp
+    boot_guard_status: {name: "Boot Guard Status"}
+```
+
+**What it does.** It runs before every other component. It keeps a boot log in the last 4 KB sector of the running slot. Each boot adds a "started" mark; after `confirm_after` it adds "confirmed", which restarts the count. At `max_failed_boots` unconfirmed boots in a row it clears the image-type byte (`+0xE8`, `0x02` → `0x00`) of **its own** slot and resets. The boot stage then sees only the other slot valid and starts it. A new image (new signature or serial) starts a fresh count.
+
+**What it writes.** Only inside the running slot: the log sector and that one byte, both by clearing bits (no erase except the log sector). Never the other slot, the low flash, the boot area, calibration or any protected range. The slot map is checked at run time against the ROM boot table and the YAML slot offsets; any mismatch, a missing or invalid fallback, or an image layout it does not recognise makes it do nothing (status `INERT`). It never revalidates the other slot: that would need an erase outside its own slot.
+
+**Covers (inferred; needs the checks below).** An image that starts but then crash-loops or hangs until the 10 s watchdog, provided the guard runs first. It works only while the **stock image is still in the other slot**: the first ESPHome install, before any second ESPHome OTA. After a second OTA the other slot is invalid or ESPHome, so the guard refuses and does nothing.
+
+**Does not cover.** A crash before the guard runs (SDK/RTOS start, static constructors, `arch_init`); a bad header or hash (the bootloader's watchdog loop above, which no software can undo); a ROM that ignores the zeroed type byte (then the guard would leave a slot that fails its hash check, a dead loop needing wired recovery); a fallback slot that is valid but not actually bootable; and anything after the second ESPHome OTA. A Wi-Fi outage is not a trigger.
+
+**Stock with its other slot invalidated.** The stock updaters only write the other slot and the stock application reads only the ROM table, so it should not care; that is an inference, never run. The stock slot itself is not touched by the first-install route (the stock updater writes only the other slot; observed in both stock images).
+
+**Before anyone enables it:** the ROM's honouring of the type byte and the lamps' own bootloaders are unverified, so treat the guard as untested until a spare lamp with wired recovery has shown a forced crash loop roll back to stock. It does not lift any [installation gate](#installation-gates-and-rollback).
 
 ### Prepared files (git-ignored, in `firmware/`)
 

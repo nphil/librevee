@@ -108,6 +108,13 @@ librevee_lamp:
     token: !secret h6072_backup_token
     port: 8099
     window: 10min
+  # Boot guard, OFF by default: after 12 boots in a row that never ran healthy for 2 minutes it
+  # clears one bit in THIS slot's image header so the lamp restarts into the stock firmware.
+  # Only works while the stock image is still in the other slot (the first ESPHome install).
+  # Read docs/devices/esphome-lamps.md "Boot guard" before turning it on.
+  # boot_guard:
+  #   max_failed_boots: 12
+  #   confirm_after: 2min
 
 binary_sensor:
   - platform: librevee_lamp

@@ -40,6 +40,8 @@ void LibreveeLamp::setup() {
     this->link_ok_bs_->publish_state(false);
   if (this->flash_ts_ != nullptr && this->flash_.configured())
     this->flash_ts_->publish_state("idle");
+  if (this->guard_ != nullptr && this->guard_ts_ != nullptr)
+    this->guard_ts_->publish_state(this->guard_->status());
   if (this->patch_ts_ != nullptr && !this->probe_patched_)
     this->patch_ts_->publish_state("not probed (probe_patched_controller is off)");
   if (this->mic_switch_ != nullptr)
@@ -84,6 +86,8 @@ void LibreveeLamp::loop() {
   std::string status;
   if (this->flash_.take_status(status) && this->flash_ts_ != nullptr)
     this->flash_ts_->publish_state(status);
+  if (this->guard_ != nullptr && this->guard_->take_status(status) && this->guard_ts_ != nullptr)
+    this->guard_ts_->publish_state(status);
   this->publish_stats_(now);
 }
 

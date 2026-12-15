@@ -16,6 +16,7 @@ CONF_DEVICE_ID = "device_id"
 CONF_REPORTED_LIGHT_STATE = "reported_light_state"
 CONF_LINK_STATS = "link_stats"
 CONF_FLASH_BACKUP_STATUS = "flash_backup_status"
+CONF_BOOT_GUARD_STATUS = "boot_guard_status"
 CONF_CONTROLLER_PATCH = "controller_patch"
 
 
@@ -31,6 +32,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_REPORTED_LIGHT_STATE): _schema("mdi:lightbulb-question-outline"),
         cv.Optional(CONF_LINK_STATS): _schema("mdi:counter"),
         cv.Optional(CONF_FLASH_BACKUP_STATUS): _schema("mdi:content-save-outline"),
+        cv.Optional(CONF_BOOT_GUARD_STATUS): _schema("mdi:shield-refresh-outline"),
         cv.Optional(CONF_CONTROLLER_PATCH): _schema("mdi:chip"),
     }
 )
@@ -44,6 +46,7 @@ async def to_code(config):
         (CONF_REPORTED_LIGHT_STATE, "set_light_state_text_sensor"),
         (CONF_LINK_STATS, "set_link_stats_text_sensor"),
         (CONF_FLASH_BACKUP_STATUS, "set_flash_backup_text_sensor"),
+        (CONF_BOOT_GUARD_STATUS, "set_boot_guard_text_sensor"),
         (CONF_CONTROLLER_PATCH, "set_controller_patch_text_sensor"),
     )
     for key, setter in mapping:
