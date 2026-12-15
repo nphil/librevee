@@ -35,7 +35,7 @@ def flash() -> bytes:
 
 def header(bank: bytes) -> tuple[int, int, int]:
     """(crc, image_size, firmware_version) of a bank image."""
-    crc, size = struct.unpack_from("<II", bank, 0)[0], struct.unpack_from("<I", bank, 0x0C)[0]
+    crc, size = struct.unpack_from("<II", bank, 0)[0], struct.unpack_from("<I", bank, 4)[0]
     return crc, size, bank[VERSION_OFFSET]
 
 

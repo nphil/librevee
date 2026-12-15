@@ -18,7 +18,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from unicorn import (
     UC_ARCH_ARM,
@@ -135,8 +135,17 @@ class RomCall:
 
 
 class ControllerSim:
-    def __init__(self, image: bytes, *, trace_unstubbed: bool = False, trace_pcs: int = 0):
+    def __init__(self, image: bytes, *, rom: bytes | None = None, native: Iterable[str] = (),
+                 trace_unstubbed: bool = False, trace_pcs: int = 0):
+        """`rom`: the real mask ROM (128 KB dump). Without it the ROM area is empty and every ROM call
+        is answered by a Python stub. With it, the ROM functions named in `native` run as the ROM's
+        own code (only for functions that touch no hardware or kernel state, e.g. the memory
+        helpers); every other named ROM entry is still answered by its stub."""
         self.image = bytes(image)
+        self.rom = bytes(rom) if rom is not None else None
+        self.native = frozenset(native)
+        if self.rom is not None and len(self.rom) != ROM_SIZE:
+            raise SimError(f"unexpected ROM size {len(self.rom):#x}")
         self.rom_names = load_rom_symbols()
         self.mmio_writes: list[MmioWrite] = []
         self.mmio_regs: dict[int, int] = {}      # simple read-back store for peripherals
@@ -166,8 +175,11 @@ class ControllerSim:
         uc.mem_map(0, ROM_SIZE + 0x10000)
         # ROM is zero-filled; the code hook below rejects execution at any address that is not a
         # known ROM function entry. Constant data the application dereferences is poked in here.
+        if self.rom is not None:
+            uc.mem_write(0, self.rom)
         for addr, val in ROM_CONSTANTS.items():
-            uc.mem_write(addr, struct.pack("<I", val))
+            if self.rom is None:
+                uc.mem_write(addr, struct.pack("<I", val))
         uc.mem_map(IMAGE_BASE, 0x80000)
         uc.mem_write(IMAGE_BASE, self.image)
         uc.mem_map(SRAM_BASE, SRAM_SIZE)
@@ -242,9 +254,14 @@ class ControllerSim:
             return
         name = self.rom_names.get(addr)
         if name is None:
+            if self.rom is not None:
+                return                       # inside a ROM function that runs natively
             # inside the ROM window but not a function entry we know: only the stub fill
             raise UnstubbedRomCall(f"execution at unknown ROM address {addr:#x}")
         r = [uc.reg_read(x) for x in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)]
+        if name in self.native:
+            self.rom_calls.append(RomCall(name, tuple(r), uc.reg_read(UC_ARM_REG_LR), True))
+            return                           # run the ROM's own code
         fn = self.stubs.get(name)
         self.rom_calls.append(RomCall(name, tuple(r), uc.reg_read(UC_ARM_REG_LR), fn is not None))
         if fn is None:
