@@ -1,6 +1,6 @@
 # AI look and effect creator: design
 
-Status: **v1 is built (static looks)**; the rest is design. Scope: the Govee floor lamps (H6072 Lyra, H60B0 Uplighter) in Librevee. Lamp facts: [`lamps.md`](lamps.md) and the "Verified on the real lamps" table in [`devices/README.md`](devices/README.md). The lamps' native animation format is decoded in `devices/effect-format.md`; every field marked **TBD-FORMAT** below is filled from that document, not guessed here.
+Status: **static looks, native animation, temporary previews and HA model providers are implemented** for H6072 and H60B0. The implementation summary below takes precedence over later design proposals; see the [handoff](HANDOFF.md) for verification limits, [lamp guide](lamps.md) for behaviour and [effect format](devices/effect-format.md) for decoded fields. The experimental H6095 is excluded.
 
 **What is built** (package `custom_components/librevee/ai/`, set up in `__init__.py`):
 

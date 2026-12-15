@@ -6,7 +6,7 @@
 
 **100% local control for Govee smart appliances in Home Assistant — with zero disassembly, zero soldering, and zero cloud.**
 
-Librevee is an extensible local Govee platform built for Home Assistant. It liberates Govee Wi-Fi devices wirelessly over their built-in OTA mechanism and pairs them with a custom Lucent-style dashboard card.
+Librevee pairs local device control with custom Lucent dashboard cards. The lamps use the stock LAN API; the heater has two replacement firmware options. Optional catalogue downloads and remote AI providers are separate from local lamp control.
 
 ### Supported Devices
 
@@ -19,6 +19,8 @@ Librevee is an extensible local Govee platform built for Home Assistant. It libe
 | *More coming* | Ambient lights, fans, and additional heaters | Modular layout (`components/librevee_<model>/`, `esphome/`, `custom_components/librevee/`; the H6072 build is [`docs/devices/esphome-lamps.md`](docs/devices/esphome-lamps.md#h6072-build)) | Extensible platform |
 
 **Lamps (H6072, H60B0; the H6095 projector with fewer features)** need no flashing: switch on *LAN Control* in the Govee app, then **Add integration → Librevee → Govee LAN lamp**. You get the light, scenes (cached, work offline), saved looks, segment control, and for the H60B0 the ripple/side/bottom zones. Optional: **AI looks** (add "AI looks" from the same menu to use your own model; without it, built-in rules design the looks) and a palette gallery for the Librevee light card. Details, entity list, services and what is still unverified: [`docs/lamps.md`](docs/lamps.md).
+
+**Continuing the lighting work?** Start with the [lighting handoff](docs/HANDOFF.md) for release boundaries, verified features, hardware evidence and next decisions. Both lamp ESPHome builds are **research only**. Neither has a proven recovery path without opening the device. The installation and rollback steps below are for the **H7131 heater only**.
 
 ---
 
@@ -154,6 +156,8 @@ Because the RTL8720CF uses a dual-slot bootloader (`OTA1` and `OTA2`), returning
 
 ## Documentation
 
+- [Lighting handoff](docs/HANDOFF.md) · [LAN integration and card](docs/lamps.md) · [device research index](docs/devices/README.md)
+- [AI looks and previews](docs/ai-effects.md) · [palette sources](docs/palette-sources.md) · [lamp ESPHome research](docs/devices/esphome-lamps.md)
 - [`docs/architecture.md`](docs/architecture.md) — End-to-end platform architecture (Patched Stock MQTT, ESPHome Native API, dual-backend card auto-discovery, multi-device roadmap)
 - [`docs/protocol.md`](docs/protocol.md) — Complete H7131 hardware, RTL8720CF flash map, AmebaZ2 HMAC-SHA256 & `sum32`, all 7 binary patches, Tencent qcloud `CONNECT` quirk, `0x33`/`0x3A`/`0xAA` MQTT frames, and `55 10`/`AA 10` MCU UART protocol
 - [`docs/esphome.md`](docs/esphome.md) — Compiling, packaging, wirelessly flashing, and updating ESPHome (`librevee-h7131.yaml`) plus full entity & hardware matrix

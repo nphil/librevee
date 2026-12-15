@@ -1,6 +1,6 @@
 # Govee LAN lamps (H6072 Lyra, H60B0 Uplighter; H6095 projector, experimental)
 
-Librevee controls these lamps over Govee's own **LAN API** (UDP on the local network). No cloud, no firmware change, no Bluetooth. The lamp must have **LAN Control** switched on in the Govee app once. The only thing that touches the internet is the optional scene-list download (see [Scenes](#scenes)).
+Librevee controls these lamps over Govee's **LAN API** (UDP on the local network). Enable *LAN Control* once in the Govee app. Routine lamp commands require no cloud, firmware change or Bluetooth. Scene and palette downloads, remote artwork and optional non-local AI providers can use the internet. For release status, hardware evidence and open work see the [lighting handoff](HANDOFF.md).
 
 Code: `custom_components/librevee/` (`lan.py`, `frames.py`, `lamp.py`, `scenes.py`, `looks.py`, `migration.py`, plus the entity platforms; `ai/` and `palettes/` for generated looks and palette libraries). Protocol background: [`devices/`](devices/README.md).
 
@@ -60,12 +60,12 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 ## Light card and AI looks
 
 - **Card resource.** `librevee-light-card.js` (served from `/librevee/`, like the heater card) is registered as a Lovelace module resource with `?v=<integration version>` the first time a lamp entry loads (storage mode only; otherwise add it by hand). Entries are updated in place on a version change.
-- **Whole-lamp brightness and colour reach the lit zones (H60B0).** `light.<lamp>` sends the LAN `brightness` and `colorwc` commands only; the lamp applies them to each lit zone that can show them (seen on hardware: colour temperature reaches the bottom light), so the zone state follows: colour temperature and brightness to every lit zone, RGB to ripple and side only (bottom is white only). Unlit zones keep their own values. The lamp lights at most two zones, and switching side or ripple on turns the bottom off.
+- **Whole-lamp brightness and colour reach the lit zones (H60B0).** Whole-lamp brightness and white temperature update the model for every lit zone; RGB applies to ripple and side only. White temperature reaching the downlight was observed on hardware. Unlit zones retain their values. The [two-of-three rule](#entities) applies only when a third zone is requested; switching on the side ring alongside the downlight does not by itself drop the downlight.
 - **Manual edits clear the active look.** Any change made by hand (brightness, colour, zone, segments, ripple speed, raw frames) clears `active_look`, so `librevee.save_look` with `from_current` saves what is on now, not the scene it started from.
 - **Preview.** `librevee/preview/start|keep|stop` plays a scene, look, palette or AI look for 1 to 120 seconds (default 20) and puts the lamp back as it was (including off); any manual change keeps the user's change instead. The light's `preview` attribute is `{name, until}` while one runs. `librevee/effects/frames` returns a loop of colours the card draws for an item (`approximate: true` when it moves); see [`ai-effects.md`](ai-effects.md).
 - **Native effects.** An AI look or palette with a motion (`flow`, `breathe`, `twinkle`, `chase`, `step`) is encoded as the lamp's own effect (`effects/encoder.py`) and played with the custom selector `0x0192`; the lamp animates it by itself. The light's `active_look` is then `{kind: "native", name}` and the lamp state keeps the frames, so a preview or undo restores it. See [`ai-effects.md`](ai-effects.md).
-- **Zone lights.** `light.turn_on` on an off zone light switches that zone on (and the lamp drops the other zone per the two-of-three rule), with or without a colour.
-- **AI looks and palettes.** `librevee/ai/*` and `librevee/palettes/*` WebSocket commands serve the card; see [`ai-effects.md`](ai-effects.md) and [`palette-sources.md`](palette-sources.md). Optional model setup: **Add integration -> Librevee -> AI looks** (a Home Assistant AI Task entity or conversation agent with "Control Home Assistant" off; an OpenAI-compatible server is advanced; a Home Assistant AI Task entity); without it looks come from built-in rules.
+- **Zone lights.** Turning on an off zone light enables it with or without a colour. The two-of-three rule only displaces another zone if both others were already lit.
+- **AI looks and palettes.** `librevee/ai/*` and `librevee/palettes/*` serve the card; see [AI looks](ai-effects.md) and [palette sources](palette-sources.md). Use **Add integration → Librevee → AI looks** to select an HA AI Task entity or dedicated conversation agent with “Control Home Assistant” off. Creating the agent in HA does not select it in Librevee. Check `librevee/ai/status` for the configured provider. A direct OpenAI-compatible endpoint is optional, not required. Built-in rules work without a provider.
 
 ## Scenes
 
@@ -94,7 +94,9 @@ Each service runs **once per lamp**, however many of its lights are targeted (fo
 
 ## Verified and unverified
 
-Verified on real lamps (2026-12-14, LAN `ptReal`): scene stream on both lamps (the H60B0 as opcode `5a` with a new effect and selector `0x0192`), including the longest H60B0 scene ("Carnival", 18 frames) sent as two messages 200 ms apart; replaying the app's 12-frame H60B0 snapshot as one message; H6072 segment colour and mask bit order (bit 7 = top); zone power frames; ripple speed and side-segment frames are copied from the app's own traffic.
+Verified on real lamps (2026-12-14, LAN `ptReal`): scene streams on both lamps, including a new H60B0 effect and the longest H60B0 scene (“Carnival”, 18 frames in two messages 200 ms apart); replaying the app's 12-frame H60B0 snapshot; H6072 segment colour and mask bit order (bit 7 = top); zone power. Ripple speed and side-segment frames are based on observed app traffic.
+
+The first two-lamp migration retained the existing master light IDs. The Lighting dashboard, grow-light automation, nine script targets/options, HomeKit bridge and external sync configuration were checked in HA. This is not proof of accessory identity in Apple Home or that every consumer has run successfully.
 
 **Not verified on hardware (check before relying on them):**
 
@@ -104,4 +106,4 @@ Verified on real lamps (2026-12-14, LAN `ptReal`): scene stream on both lamps (t
 - **H6072 segment count** (8 vs 10), the H6072 segment brightness frame (`33 05 15 02`), and the whole-lamp colour frame `33 05 15 01` used with all-segments mask for colour temperature.
 - **Snapshot content.** `from_current` frames are built from the model; the exact set a given lamp accepts and reproduces has only been proven for the app's own list.
 - **H60B0 `devStatus`** reliability (the reason its state is last-set).
-- **Entity naming after migration** on a real system (the copy logic is tested against registries, not against an old Govee install).
+- **Other migrations:** verify name and area overrides, missing or conflicting IDs, Repairs, dashboard references and downstream accessory assignments on each installation.
