@@ -94,6 +94,15 @@ class LampSceneSelect(_EffectSelect):
         await self.lamp.async_apply_scene(name)
 
 
+def _tile_colours(lamp: LibreveeLamp, frames: list[bytes]) -> list[list[int]]:
+    """The first picture of a saved look: its segment colours, at most 8 spread over the bar."""
+    from .effects.items import frames_loop
+
+    shown = frames_loop(lamp, frames).frames[0]
+    step = max(1, len(shown) // 8)
+    return [list(c) for c in shown[::step][:8]]
+
+
 class LampLookSelect(_EffectSelect):
     """Looks saved with `librevee.save_look` (the "DIY Scene" and "Snapshot" selects)."""
 
@@ -102,10 +111,28 @@ class LampLookSelect(_EffectSelect):
     def __init__(self, lamp: LibreveeLamp, kind: str, key: str, name: str) -> None:
         super().__init__(lamp, key, name)
         self.kind = kind
+        self._previews: dict[str, tuple[bytes, list[list[int]]]] = {}
 
     @property
     def _names(self) -> list[str]:
         return self.lamp.looks.names(self.lamp.device_id, self.kind)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """`previews`: {look name: up to 8 [r, g, b]}, what the light card draws on the look's tile."""
+        lamp = self.lamp
+        out: dict[str, list[list[int]]] = {}
+        for name in self._names:
+            frames = lamp.looks.frames(lamp.device_id, self.kind, name)
+            key = None if frames is None else b"".join(frames)
+            if key is None:
+                continue
+            cached = self._previews.get(name)
+            if cached is None or cached[0] != key:
+                cached = self._previews[name] = (key, _tile_colours(lamp, frames))
+            out[name] = cached[1]
+        self._previews = {n: v for n, v in self._previews.items() if n in out}
+        return {"previews": out}
 
     async def _apply(self, name: str) -> None:
         await self.lamp.async_apply_look(self.kind, name)
