@@ -437,7 +437,7 @@ User-config bytes (observed): +0 / +8 / +0x38 marker `0x11031920` after a factor
 | Serial | Installed image 20602. Higher valid serial is the heater precedent, not an observed lamp requirement |
 | `md5` field | The tool's `md5[8:24]` value matches the on-chip comparison exactly (6.3) |
 | URL scheme | Plain HTTP is accepted by the fetch module (6.2) |
-| Delivery | **Blocked on `2.06.02` (2026-12-15):** normal boot uses AWS IoT MQTT TLS (Amazon Root CA 1); HTTP `wifiCheckVersion` only starts if AWS IoT returns `channelType: 0` (`channelRollback true`), and factory mode forces `iot_env = 3` (HTTPS). No local wireless entry path without wired serial access |
+| Delivery | **Local Amazon Root CA 1 bridge (`tools/h6072_local_ota_bridge.py` + `tools/h6072_ble_provision.py`, live-verified 2026-12-15 on real H6072 stock `2.06.02 → 2.06.99`):** normal boot uses AWS IoT MQTT TLS (`Amazon Root CA 1`, hostname checked); HTTP `wifiCheckVersion` only starts if MQTT returns `channelType: 0` (`channelRollback true`, `0x9b02b8a6`). Because registration (`0x9b0320c2`) accepts any `https://<host>` `baseUrl` supplied via controller BLE `0xA1 0x11` -> UART `0xC4`, a real Amazon Root CA 1 cert for your own hostname lets the lamp register locally (`:443`, needs OpenSSL `SECLEVEL=1` for mbedTLS `AES256-SHA256`), connect to local TLS MQTT (`:8883`, draining QCloud SDK's 12 trailing `CONNECT` bytes before `CONNACK`), receive `channelType: 0`, download over HTTP `:80`, switch OTA slots, and reboot cleanly |
 
 **Unknown:** installed partition table, actual active and alternate offsets, ROM policy and recovery access. A successful network transfer does not show a new slot will boot or fall back. After replacement there is no stock update poll to restore the prior image.
 
