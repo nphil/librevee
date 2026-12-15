@@ -254,6 +254,44 @@ class ServiceTest(PlatformTestCase):
         self.assertEqual((colors[0], colors[1], colors[3]), ([0, 255, 0], None, [0, 255, 0]))
 
 
+class WholeLampToZonesTest(PlatformTestCase):
+    """A grow-light automation: bottom and side on, then one colour temperature and brightness for the lamp."""
+
+    async def _on(self, *zones: str, **light: Any):
+        lamp, fake = await self.make("H60B0")
+        await self.load_platforms(lamp, self.add_entry("librevee", unique_id=ID))
+        for zone in zones:
+            await lamp.async_zone_set(zone, on=True)  # what switch.<lamp>_<zone>_light does
+        await lamp.async_turn_on(**light)  # what light.<lamp> does
+        await self.hass.async_block_till_done()
+        return lamp, fake
+
+    async def test_colour_temperature_and_brightness_reach_every_lit_zone(self) -> None:
+        from .fake_lamp import until
+
+        lamp, fake = await self._on("side", "bottom", kelvin=5000, brightness_pct=100)  # bottom after side: side-on would turn the bottom off
+        self.assertTrue(await until(lambda: "colorwc" in [m["cmd"] for m in fake.actuations()]))
+        # What the lamp gets: both zones on, then the lamp-wide brightness and colour temperature (no zone frames).
+        self.assertEqual(fake.frames(), [fr.zone_power(2, True), fr.zone_power(3, True)])
+        self.assertEqual([m["cmd"] for m in fake.actuations()][-2:], ["brightness", "colorwc"])
+        zones = lamp.state.zones
+        self.assertEqual([(zones[z].kelvin, zones[z].brightness) for z in ("side", "bottom")], [(5000, 100)] * 2)
+        self.assertEqual((zones["ripple"].on, zones["ripple"].kelvin), (False, None))
+        self.assertEqual(self.hass.states.get("light.test_lamp_bottom").attributes["color_temp_kelvin"], 5000)
+        self.assertEqual(self.hass.states.get("light.test_lamp_side").attributes["color_mode"], "color_temp")
+
+    async def test_rgb_goes_to_ripple_and_side_not_the_white_bottom(self) -> None:
+        lamp, _ = await self._on("ripple", "side", rgb=(255, 0, 0), brightness_pct=40)
+        zones = lamp.state.zones
+        self.assertEqual([(zones[z].rgb, zones[z].kelvin, zones[z].brightness) for z in ("ripple", "side")], [((255, 0, 0), None, 40)] * 2)
+        self.assertEqual((zones["bottom"].rgb, zones["bottom"].kelvin, zones["bottom"].brightness), ((255, 255, 255), 2700, 100))
+
+    async def test_unlit_zone_is_left_alone(self) -> None:
+        lamp, _ = await self._on("side", kelvin=4000, brightness_pct=30)
+        self.assertEqual((lamp.state.zones["side"].kelvin, lamp.state.zones["side"].brightness), (4000, 30))
+        self.assertEqual((lamp.state.zones["bottom"].kelvin, lamp.state.zones["bottom"].brightness), (2700, 100))
+
+
 class MigrationTest(PlatformTestCase):
     async def test_snapshot_reads_name_area_and_customised_entities(self) -> None:
         dining = self.build_old_device()
