@@ -34,6 +34,29 @@
 
 **Observed** (`0x0102e07c`, `0x01026938`, `0x010269b8`): factory motor control accepts separate direction and speed, and the factory mode also writes raw RGB data. The public ripple control carries speed only. **Inferred:** no evidence of app-facing reverse, closed-loop position control, or addressing side-ring positions finer than the eight board slots.
 
+### Bottom white pair: brightness ceiling and derating (static analysis)
+
+**Observed** (board table `0x4dd30–0x4dde7`, writer `0x0100225c`, brightness stage `0x01002c58`, white-pair stage `0x0102714c`/`0x010272a4`, mixer `0x01026310`): the last of the three LED outputs is the bottom pair. It is PD1/PWM1 and PD0/PWM0 at 15 kHz, with a full-scale count of 2399 of 2400 (99.96%) on both pins. The order ring, ripple, bottom comes from the split-zone colour indexing above; the pin-to-zone mapping is **inferred**.
+
+| Stage | What the firmware does | Evidence |
+|---|---|---|
+| Mixer | Warm and cold bytes always add to 255. Cold = (CCT − 2700) × 255 / 3800 and warm = (6500 − CCT) × 255 / 3800; 4000 K is about 34% cold and 66% warm, 2700 K is warm only, and 6500 K is cold only. The 50/50 point is about 4600 K. An RGB cell and a CCT cell are alternatives, not additive: a non-zero CCT replaces the RGB value for that cell. | `0x01026310`, caller `0x01019c0e` |
+| Per-channel gain | White byte × a 10-entry percentage table (`0x20004b50`, entries 8 and 9 for ripple and bottom), filled from the effect context on each render. Where its defaults come from was not decoded. Each board output record also carries five bytes of value 100 (file `0x4dd8c`, `0x4ddc8`). No code that raises a gain above 100 was found. | `0x01027446`, `0x01027466`, `0x01028072` |
+| Brightness | Effective brightness = floor + (100 − floor) × brightness / 100; at brightness 100 it is exactly 100% whatever the floor. The value is capped at 100 on input. A separate per-device brightness (1–100, default 100, never below 5) can only scale down. | `0x01002c58`, `0x0100a56c`, `0x0100a508` |
+| Current-style caps | The board record holds sum limits for each output (150 ring, 204 ripple, 765 bottom). 765 = 3 × 255 is the largest sum three 8-bit channels can reach; a two-channel pair reaches 510 at most, so the cap cannot engage on the bottom pair. The ripple's 204 can. The three cap modes are not fully decoded. | board record, `0x01002e38–0x01003018` |
+| Output | duty = 2399 × byte / 255. Linear: no gamma table or curve was found in this path. | `0x0100225c` |
+
+**Result (observed):** at brightness 100 and a pure CCT end point, one bottom channel can reach 2399/2400 and the other is 0. Through the application mixer the pair always carries one channel-equivalent of drive in total, spread across both pins. There is no firmware cap below 100% duty on the bottom pair.
+
+**No both-channels-full path found (observed absence):** the only code that sets the two white bytes independently is the factory/burn-in routine (`0x0101cd78`, called through the step table at `0x104ac38`; step names such as "down cold white" and "down warm white" at `0x104ad73`). It sets one channel to 255 and the other to 0, runs at 30–80% brightness, and is started by the factory state machine (`0x01026738`, `0x0101d568`), not by the normal opcodes. Nothing found raises a ceiling. **Inferred** because the opcode table was not exhaustively fuzzed: no stock frame makes both pins 100% at the same time.
+
+**Derating (observed absence):** the image has no ADC driver (no reference to the SAR ADC base `0x50090000`, no temperature, NTC, voltage or current strings), so the controller cannot measure temperature or load. The only timers are the burn-in ticker (60 s), sleep/wake schedules and the gradual on/off ramp. No time-based dimming was found. The two-of-three zone rule (`0x0100b9f4`) is a plain mask rule with no power figures next to it; it is **inferred** to be a supply or thermal design limit, which would argue against running more channels at once, not for it.
+
+**Hardware limits (web, not from the image):** the Govee specification sheet gives a 24 V DC, 1 A (24 W) lamp input and about 1000 lm for the lower light. That is the whole lamp: ring, ripple, motor, Wi-Fi and bottom share it. The bottom driver and LED power are not published; the FCC filing (ID 2A7VD-H60B0) lists internal photos but the schematics and block diagram are confidential.
+
+**Options.** Without firmware changes the only lever is the CCT end point: 6500 K drives the cold channel to 100%, 2700 K the warm channel to 100%. Total drive stays about constant, so gain is only the efficacy difference between the two LED types (inferred, roughly 0–20%). Driving both pins at 100% needs a firmware patch (change the mixer in `0x01026310` so each channel is scaled to 255), which would give up to roughly +100% electrical drive on the bottom board. That is untested, would leave the 24 W supply, driver and LED temperature unmeasured (no sensor), and the OTA route has no signature check in the app but a bad image can brick the controller (see section 7).
+
+
 ## 3. Local command frames
 
 **Observed** (`0x01006824`, `0x010064e8`): most messages are 20 bytes, with a head byte, opcode byte, 17 payload bytes and XOR of the first 19 bytes. The normal heads are `33`, `AA`, `AC`, `C0`, `66`, `CC`; the receiver also accepts concatenated 20-byte frames. The following are different framing families:

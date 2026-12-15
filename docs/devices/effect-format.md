@@ -135,7 +135,7 @@ Every layer is drawn into its own buffer. Per LED, the lit layer with the highes
 Entries play one after another and loop. Entry `[e0 hi, e1 lo, e2 shape, e3 ramp, e4 holdA, e5 holdB]` [FW 0x01017570 state machine; 0x01016ff8 for the duration]:
 
 * `e2` shape: `0` hold `hi` for `e4`, ramp down to `lo`, hold `lo` for `e5`; `1` same, then ramp back up and hold; `2` start at `lo`, ramp up, hold `hi`; `3` start at `lo`, up, hold, down, hold. [INFERRED from the state machine]
-* `e3` ramp speed: `0xff` = jump (no ramp); `0xc9..0xfe` = `e3 − 199` levels per tick; `< 0xc9` = one level every `200 − e3` ticks (`0xc8` = 1 level per tick). `0xc9` takes about 2.6 s for the full range.
+* `e3` ramp speed: `0xff` = jump (no ramp); `0xc9..0xfe` = `e3 − 199` levels per tick (`0xc9` = 2, `0xca` = 3, ...); below `0xc9` = **one level every `201 − e3` ticks** (`0xc8` = 1 level per tick, `0xc7` = one level per 2 ticks, `0xc1` = one per 8). Whole range 255 levels: `0xc9` about 2.6 s, `0xc8` about 5.1 s, `0xc7` about 10 s. [FW 0x01017570: the counter is incremented first and the level steps once it exceeds `200 − e3`]
 * Steady colour at any level: `e0 = e1` (corpus: `ff ff 00 00 00 00`, 105 uses; Snow DIY: `34 34 03 ff 14 14`).
 
 ### 5.3 Colour motion (`P0 & 0x0f`)

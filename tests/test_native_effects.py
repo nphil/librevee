@@ -86,6 +86,18 @@ class EncoderTest(unittest.TestCase):
         shallow, deep = (decode("H6072", make("H6072", "breathe", depth=d))[0][0].entries[0][1] for d in (10, 100))
         self.assertGreater(shallow, deep)
 
+    def test_ramp_byte_follows_the_firmware_scale(self) -> None:
+        self.assertEqual(encoder._ramp_byte(100, 100), 0xC8)  # one level per tick
+        self.assertEqual(encoder._ramp_byte(100, 200), 0xC7)  # one level per two ticks
+        self.assertEqual(encoder._ramp_byte(200, 100), 0xC9)  # two levels per tick
+        self.assertEqual(encoder._ramp_byte(235, 47), 0xCC)  # five levels per tick
+
+    def test_breathe_is_always_clearly_visible(self) -> None:
+        for depth in (0, 50, 100):
+            entry = decode("H6072", make("H6072", "breathe", depth=depth))[0][0].entries[0]
+            self.assertGreaterEqual(entry[0] - entry[1], 150, depth)
+            self.assertLessEqual(entry[1], 0x69, depth)
+
     def test_never_faster_than_the_safety_period(self) -> None:
         for kind in ("breathe", "twinkle", "flow", "step"):
             loop = sim.render_effects(decode("H6072", make("H6072", kind, speed=100, depth=100))[0], None, 8)

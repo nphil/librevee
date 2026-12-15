@@ -37,6 +37,7 @@ CHASE_WIDTH = 3  # LEDs lit by the moving highlight
 CHASE_BASE_LEVEL = 64  # brightness (0..255) of the colour the highlight runs over
 MIN_RAMP_TICKS = 25  # a fade is never shorter than 0.5 s
 MIN_HOLD_TICKS = 10
+MIN_DELTA, MAX_DELTA = 150, 235  # brightness swing at depth 0 / 100 (lowest level 0x69 / 0x14): always clearly visible
 
 
 @dataclass
@@ -60,9 +61,9 @@ def period_ticks(speed: int) -> int:
 def _ramp_byte(delta: int, ticks: int) -> int:
     """Brightness ramp byte (doc §5.2) that covers `delta` levels in about `ticks` ticks."""
     ticks = max(1, ticks)
-    if delta >= 2 * ticks:  # two or more levels per tick
+    if 2 * delta >= 3 * ticks:  # about two or more levels per tick
         return min(0xFE, 199 + round(delta / ticks))
-    return max(1, min(0xC8, 200 - max(1, round(ticks / max(1, delta)))))  # `0xc8` = one level per tick
+    return max(1, min(0xC8, 201 - max(1, round(ticks / max(1, delta)))))  # `0xc8` = one level per tick, `0xc7` = one per 2
 
 
 def _envelope(delta: int, ramp_ticks: int, hold_hi: int, hold_lo: int) -> bytes:
@@ -70,9 +71,14 @@ def _envelope(delta: int, ramp_ticks: int, hold_hi: int, hold_lo: int) -> bytes:
     return codec.breathe(255, 255 - delta, _ramp_byte(delta, ramp_ticks), min(255, hold_hi), min(255, hold_lo))
 
 
+def _delta(depth: int) -> int:
+    """Levels a brightness swing drops by: depth 0..100 maps to 150..235 (hardware: 235 reads clearly)."""
+    return MIN_DELTA + round((MAX_DELTA - MIN_DELTA) * max(0, min(100, depth)) / 100)
+
+
 def _breathe_entry(period: int, depth: int) -> bytes:
     """One brightness swing that takes about `period` ticks."""
-    delta = max(8, round(255 * max(0, min(100, depth)) / 100))
+    delta = _delta(depth)
     ramp = max(MIN_RAMP_TICKS, round(period * 0.4))
     real = _ramp_ticks(_ramp_byte(delta, ramp), delta)  # the ramp byte has coarse steps
     hold = max(MIN_HOLD_TICKS, (period - 2 * real) // 2)
@@ -125,7 +131,7 @@ def _layers(sku: str, motion: str, logical: list[Rgb], stops: list[Rgb], *, spee
         return [codec.make_effect([c], width=w, start=s, entries=[entry], ext=zones)
                 for s, w, c in _fit(logical, limit)]
     if motion == "twinkle":
-        delta = max(8, round(255 * max(0, min(100, depth)) / 100))
+        delta = _delta(depth)
         scale = period / 300
         layers = []
         for i, (s, w, c) in enumerate(_bands(logical, limit)):
