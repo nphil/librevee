@@ -49,13 +49,14 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 | `binary_sensor.<lamp>_connected` | yes | | Link state; `host` attribute |
 | `sensor.<lamp>_wi_fi_firmware`, `_controller_firmware` | yes | | Diagnostic; hardware versions as attributes |
 
-**Two-of-three rule (H60B0).** The lamp lights at most two of ripple, side and bottom. Librevee mirrors it in the model: turning ripple or side on switches bottom off in the model, turning bottom on switches ripple off. Which zone the lamp itself drops is the unverified part; the model never shows three zones on.
+**Two-of-three rule (H60B0).** The lamp lights at most two of ripple, side and bottom. Librevee mirrors it in the model only when a third zone is switched on: then turning ripple or side on switches bottom off in the model, and turning bottom on switches ripple off. Two zones (for example side + bottom, the grow-light pair) stay on together. Which zone the lamp itself drops is the unverified part; the model never shows three zones on.
 
 **Segments.** Index 0 is the top segment everywhere. H60B0 side ring: 8 slots, clockwise. H6072: 8 segments top to bottom (option `segment_count` for fewer).
 
 ## Light card and AI looks
 
 - **Card resource.** `librevee-light-card.js` (served from `/librevee/`, like the heater card) is registered as a Lovelace module resource with `?v=<integration version>` the first time a lamp entry loads (storage mode only; otherwise add it by hand). Entries are updated in place on a version change.
+- **Whole-lamp brightness and colour reach the lit zones (H60B0).** `light.<lamp>` sends the LAN `brightness` and `colorwc` commands only; the lamp applies them to each lit zone that can show them (seen on hardware: colour temperature reaches the bottom light), so the zone state follows: colour temperature and brightness to every lit zone, RGB to ripple and side only (bottom is white only). Unlit zones keep their own values. The lamp lights at most two zones, and switching side or ripple on turns the bottom off.
 - **Manual edits clear the active look.** Any change made by hand (brightness, colour, zone, segments, ripple speed, raw frames) clears `active_look`, so `librevee.save_look` with `from_current` saves what is on now, not the scene it started from.
 - **Preview.** `librevee/preview/start|keep|stop` plays a scene, look, palette or AI look for 1 to 120 seconds (default 20) and puts the lamp back as it was (including off); any manual change keeps the user's change instead. The light's `preview` attribute is `{name, until}` while one runs. `librevee/effects/frames` returns a loop of colours the card draws for an item (`approximate: true` when it moves); see [`ai-effects.md`](ai-effects.md).
 - **Native effects.** An AI look or palette with a motion (`flow`, `breathe`, `twinkle`, `chase`, `step`) is encoded as the lamp's own effect (`effects/encoder.py`) and played with the custom selector `0x0192`; the lamp animates it by itself. The light's `active_look` is then `{kind: "native", name}` and the lamp state keeps the frames, so a preview or undo restores it. See [`ai-effects.md`](ai-effects.md).

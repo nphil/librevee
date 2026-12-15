@@ -419,7 +419,23 @@ class LibreveeLamp:
                 self._clear_segments(colours=True)  # a whole-lamp colour replaces segment colours
                 s.active = None
                 self._leave_music()
+            if self.model.zones:
+                self._apply_to_lit_zones(brightness_pct, rgb, kelvin)
         self.commit()
+
+    def _apply_to_lit_zones(self, brightness_pct: int | None, rgb: Rgb | None, kelvin: int | None) -> None:
+        """The lamp applies a whole-lamp brightness or colour (the LAN `brightness` and `colorwc`
+        commands) to each lit zone that can show it, so the zone state follows: colour temperature
+        to all lit zones, RGB to ripple and side only (the bottom light is white only)."""
+        for zone, z in self.state.zones.items():
+            if self.zone_is_on(zone) is not True:
+                continue
+            if kelvin is not None:
+                z.kelvin = kelvin
+            elif rgb is not None and zone != "bottom":
+                z.rgb, z.kelvin = rgb, None
+            if brightness_pct is not None:
+                z.brightness = max(1, min(100, int(brightness_pct)))
 
     async def async_turn_off(self) -> None:
         self._user_action()
@@ -688,6 +704,21 @@ class LibreveeLamp:
             return self._interpret_zone_frame(f)
         return self._interpret_lyra_frame(f)
 
+    def _limit_zones(self, turned_on: str) -> None:
+        """Mirror the lamp's rule after `turned_on` lit: it shows at most two of the three zones.
+
+        With all three lit it drops the zone `ZONE_ON_TURNS_OFF` names; with exactly two lit, a
+        zone whose state is unknown must be off.
+        """
+        zones = self.state.zones
+        lit = [k for k in ZONES if zones[k].on]
+        if len(lit) == 3:
+            zones[ZONE_ON_TURNS_OFF[turned_on]].on = False
+        elif len(lit) == 2:
+            for k in ZONES:
+                if zones[k].on is None:
+                    zones[k].on = False
+
     def _interpret_zone_frame(self, f: bytes) -> bool:
         s = self.state
         if f[:2] == b"\x33\x30":
@@ -696,7 +727,7 @@ class LibreveeLamp:
                 return False
             s.zones[zone].on = bool(f[3])
             if f[3]:
-                s.zones[ZONE_ON_TURNS_OFF[zone]].on = False
+                self._limit_zones(zone)
             return True
         if f[:3] != b"\x33\x05\x2c":
             return False
@@ -835,7 +866,7 @@ class LibreveeLamp:
             if on is True or not self.zone_is_on(zone):
                 frames.append(fr.zone_power(ZONE_IDS[zone], True))
                 z.on = True
-                s.zones[ZONE_ON_TURNS_OFF[zone]].on = False  # the lamp does this itself
+                self._limit_zones(zone)  # the lamp does this itself
             if rgb is not None:
                 z.rgb, z.kelvin = rgb, None
             elif kelvin is not None:

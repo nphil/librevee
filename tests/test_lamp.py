@@ -61,11 +61,18 @@ class ZoneTest(LampTestCase):
             await light.async_turn_off()
             self.assertFalse(switch.is_on)
             self.assertEqual(light.is_on, switch.is_on)
-        a, b = LampZoneSwitch(lamp, "ripple"), LampZoneSwitch(lamp, "bottom")
+        a, b, c = (LampZoneSwitch(lamp, z) for z in ("ripple", "bottom", "side"))
         await a.async_turn_on()
         await b.async_turn_on()
-        self.assertFalse(a.is_on)  # turning the bottom on turned the ripple off
-        self.assertTrue(b.is_on)
+        self.assertTrue(a.is_on and b.is_on)  # two zones (Govee's "upper and lower") stay on
+        await c.async_turn_off()
+        await a.async_turn_off()
+        await c.async_turn_on()
+        await b.async_turn_on()
+        self.assertTrue(c.is_on and b.is_on)  # side + bottom, the grow-light pair
+        await a.async_turn_on()
+        self.assertFalse(b.is_on)  # a third zone on: the lamp drops the bottom
+        self.assertTrue(a.is_on and c.is_on)
 
     async def test_zone_frames(self) -> None:
         lamp, fake = await self.make("H60B0")
