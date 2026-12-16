@@ -666,6 +666,64 @@ class TestProtocolAndInterlocks:
 
         asyncio.run(_run())
 
+    def test_erase_bootguard_log_recovery_clears_stale_rollback_log(self) -> None:
+        """After a BootGuard rollback the log still ends in 6 unconfirmed 0xFE bytes: a re-flashed Bank B
+        would roll back again on its first boot. The opt-in recovery mode must clear exactly that."""
+
+        async def _run() -> None:
+            chip = FakeH6072OtaChip(running_bank="A", running_version=4)
+            chip.flash[ota.BOOTGUARD_LOG_PHYS : ota.BOOTGUARD_LOG_PHYS + 6] = b"\xFE" * 6
+            sess = ota.ControllerOtaSession(chip, HANDLES, dry_run=False)
+            chip.session = sess
+            probe = await sess.probe()
+            img = make_synthetic_image(size=0x4500, fw_ver=0)
+
+            res = await sess.flash_image(
+                img,
+                probe,
+                write_chunk_size=240,
+                read_chunk_size=240,
+                expect_running_version=4,
+                expect_target_bank="B",
+                erase_bootguard_log=True,
+                packet_delay=0,
+            )
+            assert res.erased_end_addr == ota.BANK_B_BASE + ota.BANK_SIZE
+            assert chip.flash[0x73000:0x74000] == b"\xFF" * 0x1000
+            assert chip.flash[0x74000:0x74100] == b"\x5C" * 0x100           # settings untouched
+            assert all(lo >= ota.BANK_B_BASE and hi <= 0x74000 for lo, hi in chip.erased_ranges)
+            assert chip.reboot_scheduled is True
+            assert bytes(chip.flash[0x3A100 : 0x3A000 + len(img)]) == img[0x100:]
+
+        asyncio.run(_run())
+
+    def test_erase_bootguard_log_refuses_bank_a_target_and_check_flag(self) -> None:
+        async def _run() -> None:
+            chip = FakeH6072OtaChip(running_bank="B", running_version=5)
+            sess = ota.ControllerOtaSession(chip, HANDLES, dry_run=False)
+            chip.session = sess
+            probe = await sess.probe()
+            img = make_synthetic_image(size=0x4500, fw_ver=0)
+            kwargs = dict(
+                write_chunk_size=240, read_chunk_size=240, expect_running_version=5, packet_delay=0
+            )
+            with pytest.raises(ota.OtaSafetyError, match="only allowed with Bank B"):
+                await sess.flash_image(
+                    img, probe, expect_target_bank="A", erase_bootguard_log=True, **kwargs
+                )
+            with pytest.raises(ota.OtaSafetyError, match="mutually exclusive"):
+                await sess.flash_image(
+                    img,
+                    probe,
+                    expect_target_bank="A",
+                    erase_bootguard_log=True,
+                    check_bootguard_sector=True,
+                    **kwargs,
+                )
+            assert not (set(chip.opcodes_seen) & {0x03, 0x04, 0x09})
+
+        asyncio.run(_run())
+
     def test_flash_bank_a_uses_0x80000_remap_read_alias(self) -> None:
         async def _run() -> None:
             chip = FakeH6072OtaChip(running_bank="B", running_version=5)

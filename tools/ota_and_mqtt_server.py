@@ -599,7 +599,7 @@ def make_control_handler(state: SharedState):
 
 
 def ensure_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
-    cert_dir.mkdir(parents=True, exist_ok=True)
+    cert_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     cert_path = cert_dir / "temp_ota_cert.pem"
     key_path = cert_dir / "temp_ota_key.pem"
     if not (cert_path.exists() and key_path.exists()):
@@ -629,7 +629,7 @@ def ensure_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bind-ip", default="192.168.1.75")
+    ap.add_argument("--bind-ip", required=True, help="LAN IPv4 of this machine to bind the OTA/MQTT servers to")
     ap.add_argument("--http-port", type=int, default=80)
     ap.add_argument("--https-port", type=int, default=443)
     ap.add_argument("--mqtt-port", type=int, default=18883)

@@ -60,9 +60,10 @@ def _b64u(data: bytes) -> str:
 
 
 def _write_private(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
+        os.fchmod(fd, 0o600)
         os.write(fd, text.encode("utf-8"))
     finally:
         os.close(fd)
@@ -137,7 +138,7 @@ def issue_cert_via_relay(cert_dir: Path, relay_url: str = DEFAULT_RELAY_URL) -> 
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 
-    cert_dir.mkdir(parents=True, exist_ok=True)
+    cert_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     id_key_path = cert_dir / "identity.key"
     if id_key_path.exists():
         identity_key = serialization.load_pem_private_key(id_key_path.read_bytes(), password=None)

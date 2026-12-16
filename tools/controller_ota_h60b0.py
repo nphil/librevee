@@ -493,16 +493,19 @@ def build_cmd_query(opcode: int) -> bytes:
     return bytes([opcode])
 
 
-def build_cmd_erase(erase_len: int) -> bytes:
+def build_cmd_erase(erase_len: int, *, include_bootguard_log: bool = False) -> bytes:
     """Build 7-byte ``0x03`` bulk-erase command: ``<BHI(0x03, 7, erase_len)``.
 
     Strictly rejects ``erase_len > MAX_IMAGE_SIZE`` so ``0x68000`` / ``0xD1000``
-    (BootGuard log) and ``0xD2000+`` (settings/calibration) can never be erased.
+    (BootGuard log) and ``0xD2000+`` (settings/calibration) can never be erased. Only the
+    explicit recovery mode (``include_bootguard_log=True``, whole inactive Bank B) may go up
+    to ``BANK_SIZE`` (``0x69000``), which still ends at ``0xD1FFF`` and never reaches ``0xD2000``.
     """
-    if not (1 <= erase_len <= MAX_IMAGE_SIZE):
+    limit = BANK_SIZE if include_bootguard_log else MAX_IMAGE_SIZE
+    if not (1 <= erase_len <= limit):
         raise OtaSafetyError(
             f"Refusing to build 0x03 erase with length {erase_len:#x}; "
-            f"must be in 1..{MAX_IMAGE_SIZE:#x}"
+            f"must be in 1..{limit:#x}"
         )
     return struct.pack("<BHI", OP_ERASE_BANK, 7, erase_len)
 
@@ -1079,25 +1082,33 @@ class ControllerOtaH60B0Session:
                     f"+{probe.bootguard_first_non_ff_offset:#x}). Aborting before erase."
                 )
 
-    async def erase_target_bank(self, image_info: ImageInfo, storage_base: int) -> int:
-        """Send encrypted ``0x03`` to erase exactly the sectors needed for ``image_info.size``."""
+    async def erase_target_bank(
+        self, image_info: ImageInfo, storage_base: int, *, include_bootguard_log: bool = False
+    ) -> int:
+        """Send encrypted ``0x03`` to erase exactly the sectors needed for ``image_info.size``.
+
+        ``include_bootguard_log=True`` (recovery after a BootGuard rollback only) erases the
+        whole target bank so the stale boot log at ``storage_base + 0x68000`` is cleared too.
+        """
         self._require_flash_enabled("0x03 erase")
-        cmd = build_cmd_erase(image_info.size)
+        if include_bootguard_log:
+            if storage_base != BANK_B_BASE:
+                raise OtaSafetyError("Erasing the BootGuard log is only allowed with Bank B as target")
+            erase_len = BANK_SIZE
+            expected_end = storage_base + BANK_SIZE
+        else:
+            erase_len = image_info.size
+            expected_end = storage_base + image_info.aligned_erase_len
+        cmd = build_cmd_erase(erase_len, include_bootguard_log=include_bootguard_log)
         _, body = await self._send_and_expect(
             cmd, OP_ERASE_BANK, timeout=self.erase_timeout
         )
         if len(body) < 4:
             raise OtaProtocolError(f"Short 0x03 erase reply: {body.hex()}")
         end_addr = struct.unpack_from("<I", body, 0)[0]
-        expected_end = storage_base + image_info.aligned_erase_len
         if end_addr != expected_end:
             raise OtaProtocolError(
                 f"0x03 erase end address mismatch: got {end_addr:#x}, expected {expected_end:#x}"
-            )
-        if end_addr > storage_base + MAX_IMAGE_SIZE:
-            raise OtaSafetyError(
-                f"0x03 erase end {end_addr:#x} exceeded BootGuard boundary "
-                f"{storage_base + MAX_IMAGE_SIZE:#x}"
             )
         return end_addr
 
@@ -1277,6 +1288,7 @@ class ControllerOtaH60B0Session:
         expect_running_version: int | None,
         expect_target_bank: str | None,
         check_bootguard_sector: bool = False,
+        erase_bootguard_log: bool = False,
         packet_delay: float = 0.015,
         progress_cb: Callable[[str, int, int, float], None] | None = None,
     ) -> FlashResult:
@@ -1284,6 +1296,8 @@ class ControllerOtaH60B0Session:
         self._require_flash_enabled("flash_image")
         self._require_handshake("flash_image")
         info = validate_image(image)
+        if erase_bootguard_log and check_bootguard_sector:
+            raise OtaSafetyError("--erase-bootguard-log and --check-bootguard-sector are mutually exclusive")
         self.check_interlocks(
             probe,
             expect_running_version=expect_running_version,
@@ -1292,8 +1306,19 @@ class ControllerOtaH60B0Session:
             require_expectations=True,
         )
 
-        # 1. Erase target bank sectors (only ceil(len(image)/4096) sectors; never 0x68000/0xD1000)
-        erased_end = await self.erase_target_bank(info, probe.storage_base)
+        # 1. Erase target bank sectors (only ceil(len(image)/4096) sectors; never 0x68000/0xD1000,
+        #    unless the explicit BootGuard-log recovery mode erases the whole inactive Bank B)
+        erased_end = await self.erase_target_bank(
+            info, probe.storage_base, include_bootguard_log=erase_bootguard_log
+        )
+        if erase_bootguard_log:
+            sector = await self.read_flash_range(
+                BOOTGUARD_LOG_PHYS, BOOTGUARD_LOG_SIZE, read_chunk_size, phase_label="bootguard-erase-check"
+            )
+            if any(b != 0xFF for b in sector):
+                raise OtaVerificationError(
+                    "BootGuard log sector 0xD1000..0xD1FFF is not all 0xFF after erase; not streaming"
+                )
 
         # 2. Enter streaming mode (0x04)
         await self.start_stream(info)
@@ -1547,6 +1572,8 @@ async def run_ota(args: argparse.Namespace) -> int:
     print_image_summary(image_path, info)
 
     dry_run = not args.flash
+    if args.erase_bootguard_log and args.check_bootguard_sector:
+        raise OtaSafetyError("--erase-bootguard-log and --check-bootguard-sector are mutually exclusive")
     if not dry_run:
         if not args.proxy_host or not args.mac:
             raise ValueError("--flash requires --proxy-host and --mac")
@@ -1721,11 +1748,18 @@ async def run_ota(args: argparse.Namespace) -> int:
                 else probe.running_version + 1
             )
             print("\n=== DRY-RUN ONLY (zero erase/write/reboot commands sent) ===")
-            print(
-                f"  Would erase {info.sectors_to_erase} sectors at "
-                f"{probe.storage_base:#x}..{probe.storage_base + info.aligned_erase_len:#x} "
-                f"(leaving {probe.storage_base + BOOTGUARD_LOG_OFFSET:#x} untouched)"
-            )
+            if args.erase_bootguard_log:
+                print(
+                    f"  Would erase the WHOLE inactive Bank B {probe.storage_base:#x}.."
+                    f"{probe.storage_base + BANK_SIZE:#x} including the BootGuard log "
+                    f"({probe.storage_base + BOOTGUARD_LOG_OFFSET:#x}), then check it reads all 0xFF"
+                )
+            else:
+                print(
+                    f"  Would erase {info.sectors_to_erase} sectors at "
+                    f"{probe.storage_base:#x}..{probe.storage_base + info.aligned_erase_len:#x} "
+                    f"(leaving {probe.storage_base + BOOTGUARD_LOG_OFFSET:#x} untouched)"
+                )
             print(
                 f"  Would stream {info.size} bytes in {n_packets} encrypted packets ({write_chunk} B/pkt), "
                 f"verify {info.size - HEADER_SIZE} bytes via 0x06 at "
@@ -1764,6 +1798,7 @@ async def run_ota(args: argparse.Namespace) -> int:
             expect_running_version=args.expect_running_version,
             expect_target_bank=args.expect_target_bank,
             check_bootguard_sector=args.check_bootguard_sector,
+            erase_bootguard_log=args.erase_bootguard_log,
             packet_delay=args.packet_delay,
             progress_cb=on_progress,
         )
@@ -1877,6 +1912,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--check-bootguard-sector",
         action="store_true",
         help="Verify physical 0xD1000..0xD1FFF (BootGuard log sector) is all 0xFF before flashing",
+    )
+    p.add_argument(
+        "--erase-bootguard-log",
+        action="store_true",
+        help=(
+            "Recovery after a BootGuard rollback only: erase the whole inactive Bank B including its "
+            "boot log (a re-flashed image otherwise rolls back again on its first boot). Bank B target only"
+        ),
     )
 
     p.add_argument(
