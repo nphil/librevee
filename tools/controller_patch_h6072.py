@@ -33,8 +33,10 @@ What this patch does (100% offline; stock header 0x04..0xFF untouched):
      arming SSP0; drives PWM ch2/ch3 (20 kHz); zeroes all 4 PWM halfwords + hardware PWM ch2/ch3
      and restores stock cleanly on lease expiry, lease_ms == 0, RF key press, or any mutating stock
      UART command (0x83/86/87/88/30).
-   - E2 / E1 microphone control & reports (opt-in, default OFF; reads 8 kHz PCM via 0x01019024 /
-     0x01018FF0, emits E1 [level, beat, peak] at <= 10 Hz inside the 0x01001F52 tick hook).
+   - E2 / E1 microphone control & reports (opt-in, default OFF; cold-inits codec via 0x01019058
+     if needed, flushes stale ring-buffer backlog on enable, drains up to 4x128 = 512 8 kHz PCM
+     samples/tick via 0x01019024 / 0x01018FF0, emits E1 [level, beat, peak] at <= 10 Hz inside
+     the 0x01001F52 tick hook whether the lamp is ON or OFF).
    - E4 optional UART0 baud switch (idx 8..11 = 115200..921600; ACKs at old baud, flushes via
      ROM 0x0001C670, switches via ROM uart_init(0x50050000, idx), auto-reverts to 115200 after
      2,000 ms without a valid UART frame).
@@ -96,6 +98,7 @@ MIC_MAX_RATE = 10
 MIC_MIN_INTERVAL_MS = 100
 MIC_LEVEL_SHIFT = 5
 MIC_MAX_DRAIN_SAMPLES = 128
+MIC_MAX_DRAIN_BATCHES = 4                # up to 4*128 = 512 samples/tick (25.6 kHz @ 20 ms tick)
 
 BAUD_DEFAULT = 8                         # 115200
 BAUD_MIN = 8
@@ -137,6 +140,7 @@ LAMP_RESTORE_OFF = 0x01001F9C            # ()
 MILLIS = 0x0101A6BC                      # () -> u32 ms
 MIC_SAMPLE_COUNT = 0x01019024            # () -> int16 samples available
 MIC_DRAIN = 0x01018FF0                   # (dst_i16, count) -> 0 on success
+AUDIO_INIT = 0x01019058                  # () -> 0 on success (codec/I2S/IRQ9/ringbuf init)
 
 # SRAM flash helpers (Thumb bit set for blx)
 SRAM_FLASH_WRITE_REMAP_SAFE = 0x20000C51  # (offset, buf, len) -- NOTE reversed r1/r2!
@@ -188,6 +192,7 @@ OFF_MIC_LEVEL = 0x19                     # u8: latest computed level
 OFF_E0_SEQ = 0x1A                        # u16: last E0 sequence number
 OFF_BG_FAIL_CNT = 0x1C                   # u8: trailing unconfirmed count recorded at boot
 OFF_MIC_SENT = 0x1D                      # u8: 1 once at least one E1 sent (avoids MILLIS()==0 bug)
+OFF_MIC_FLUSH = 0x1E                     # u8: 1 = flush stale ringbuf on next tick before emitting E1
 
 
 def _mov32(reg: str, val: int) -> str:
@@ -544,6 +549,7 @@ Lcmd_e2:
     strb r0, [r7, #{OFF_MIC_EN}]
     movs r1, #0
     strb r1, [r7, #{OFF_MIC_SENT}]
+    strb r1, [r7, #{OFF_MIC_FLUSH}]
     cmp r0, #0
     beq Le2_reply
     strb r1, [r7, #{OFF_MIC_BEAT}]
@@ -551,6 +557,13 @@ Lcmd_e2:
     strb r1, [r7, #{OFF_MIC_LEVEL}]
     str r1, [r7, #{OFF_MIC_AVG}]
     str r1, [r7, #{OFF_MIC_LAST_MS}]
+    movs r1, #1
+    strb r1, [r7, #{OFF_MIC_FLUSH}]
+    {_mov32("r2", MIC_RINGBUF_PTR)}
+    ldr r2, [r2]
+    cmp r2, #0
+    bne Le2_reply
+    bl {AUDIO_INIT:#x}
 Le2_reply:
     ldrb r0, [r7, #{OFF_MIC_EN}]
     strb r0, [sp]
@@ -805,9 +818,10 @@ def _main_tick_src(e0_release_addr: int) -> str:
        flushes UART0 and reverts to 115200 (idx 8).
     3. E0 lease expiry: when e0_active && (int32_t)(millis() - deadline) >= 0,
        calls e0_release() to restore stock lamp state.
-    4. E1 microphone reports: when mic_en != 0, drains up to 128 PCM samples from
-       0x2000524C via 0x01019024 / 0x01018FF0, computes level/beat/peak, and emits
-       E1 [level, beat, peak] at <= 10 Hz (>= 100 ms spacing).
+    4. E1 microphone reports: when mic_en != 0, if mic_flush != 0 flushes up to 4x128 stale
+       PCM samples from 0x2000524C and clears mic_flush without emitting E1; otherwise drains
+       up to 4x128 = 512 PCM samples/tick via 0x01019024 / 0x01018FF0, computes level/beat/peak
+       across all drained samples, and emits E1 [level, beat, peak] at <= 10 Hz (>= 100 ms).
     5. Calls stock 0x0100E2E0() iff e0_active == 0.
     """
     return f"""
@@ -884,38 +898,75 @@ Ltick_e0:
 Ltick_mic:
     ldrb r0, [r4, #{OFF_MIC_EN}]
     cmp r0, #0
-    beq Ltick_stock
+    beq.w Ltick_stock
     {_mov32("r0", MIC_RINGBUF_PTR)}
     ldr r0, [r0]
     cmp r0, #0
-    beq Ltick_stock
+    beq.w Ltick_stock
+    ldrb r0, [r4, #{OFF_MIC_FLUSH}]
+    cmp r0, #0
+    beq Lmic_active
+
+    movs r5, #0
+Lmic_flush_loop:
     bl {MIC_SAMPLE_COUNT:#x}
     cmp r0, #0
-    ble Ltick_stock
+    ble Lmic_flush_done
     cmp r0, #{MIC_MAX_DRAIN_SAMPLES}
     it hi
     movhi r0, #{MIC_MAX_DRAIN_SAMPLES}
-    mov r5, r0
+    mov r1, r0
     add r0, sp, #8
-    mov r1, r5
     bl {MIC_DRAIN:#x}
     cmp r0, #0
-    bne Ltick_stock
+    bne Lmic_flush_done
+    adds r5, #1
+    cmp r5, #{MIC_MAX_DRAIN_BATCHES}
+    blo Lmic_flush_loop
+Lmic_flush_done:
+    movs r0, #0
+    strb r0, [r4, #{OFF_MIC_FLUSH}]
+    b.w Ltick_stock
 
-    add r6, sp, #8
+Lmic_active:
+    movs r5, #0
     movs r7, #0
     movs r8, #0
+Lmic_drain_loop:
+    bl {MIC_SAMPLE_COUNT:#x}
+    cmp r0, #0
+    ble Lmic_drain_done
+    cmp r0, #{MIC_MAX_DRAIN_SAMPLES}
+    it hi
+    movhi r0, #{MIC_MAX_DRAIN_SAMPLES}
+    mov r6, r0
+    add r0, sp, #8
+    mov r1, r6
+    bl {MIC_DRAIN:#x}
+    cmp r0, #0
+    bne Lmic_drain_done
+
+    add r1, sp, #8
+    movs r2, #0
 Lmic_sum:
-    ldrsh r0, [r6], #2
+    ldrsh r0, [r1], #2
     cmp r0, #0
     it lt
     rsblt r0, r0, #0
     add r7, r7, r0
-    adds r8, #1
-    cmp r8, r5
+    adds r2, #1
+    cmp r2, r6
     blo Lmic_sum
 
-    udiv r0, r7, r5
+    add r8, r8, r6
+    adds r5, #1
+    cmp r5, #{MIC_MAX_DRAIN_BATCHES}
+    blo Lmic_drain_loop
+
+Lmic_drain_done:
+    cmp r8, #0
+    beq.w Ltick_stock
+    udiv r0, r7, r8
     lsrs r0, r0, #{MIC_LEVEL_SHIFT}
     cmp r0, #255
     it hi

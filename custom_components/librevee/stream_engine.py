@@ -10,6 +10,8 @@ for `still`) with seamless zero-flicker spec swapping and clean automatic teardo
 from __future__ import annotations
 
 import asyncio
+import colorsys
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import logging
 import math
@@ -421,6 +423,30 @@ def _clamp_byte(v: float) -> int:
     return iv
 
 
+def shift_rgb_hue(rgb: Rgb, deg: float) -> Rgb:
+    """Rotate an RGB color's hue by `deg` degrees via HSV (no-op at multiples of 360)."""
+    norm_deg = float(deg) % 360.0
+    if norm_deg < 1e-6 or (360.0 - norm_deg) < 1e-6:
+        return rgb
+    h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+    r, g, b = colorsys.hsv_to_rgb((h + norm_deg / 360.0) % 1.0, s, v)
+    return (_clamp_byte(r * 255.0), _clamp_byte(g * 255.0), _clamp_byte(b * 255.0))
+
+
+def shift_spec_hue(spec: StreamSpec, hue_shift_deg: float) -> StreamSpec:
+    """Return a copy of `spec` with every RGB stop (and ripple_color) hue-shifted by `hue_shift_deg`."""
+    norm_deg = float(hue_shift_deg) % 360.0
+    if norm_deg < 1e-6 or (360.0 - norm_deg) < 1e-6:
+        return spec
+    shifted_stops = tuple(
+        StreamStop(pos=st.pos, color=shift_rgb_hue(st.color, norm_deg)) for st in spec.stops
+    )
+    shifted_ripple = (
+        shift_rgb_hue(spec.ripple_color, norm_deg) if spec.ripple_color is not None else None
+    )
+    return replace(spec, stops=shifted_stops, ripple_color=shifted_ripple)
+
+
 def render_stream_frame(
     spec: StreamSpec,
     t_s: float,
@@ -429,8 +455,12 @@ def render_stream_frame(
     mic_peak: int = 0,
     mic_beat: bool = False,
     num_pixels: int = DEFAULT_NUM_PIXELS,
+    phase_offset: float = 0.0,
+    hue_shift_deg: float = 0.0,
 ) -> tuple[bytes, int, int]:
     """Render one frame: `(pixels_rgb_bytes (num_pixels*3), ww_0_2399, cw_0_2399)`."""
+    if hue_shift_deg:
+        spec = shift_spec_hue(spec, hue_shift_deg)
     n = max(1, int(num_pixels))
     denom = float(max(1, n - 1))
     stops = spec.stops
@@ -441,6 +471,8 @@ def render_stream_frame(
     looped = _is_looped(stops)
 
     t = 0.0 if (math.isnan(t_s) or math.isinf(t_s)) else float(t_s)
+    po = 0.0 if (math.isnan(phase_offset) or math.isinf(phase_offset)) else float(phase_offset)
+    po_rad = po * _TWO_PI
 
     base_ww = (spec.warm_white / 100.0) * WHITE_CH_CAP * bright
     base_cw = (spec.cold_white / 100.0) * WHITE_CH_CAP * bright
@@ -458,7 +490,7 @@ def render_stream_frame(
             buf[off + 2] = _clamp_byte(b * bright)
 
     elif motion == "flow":
-        phase = (t * spd * 0.25) % 1.0
+        phase = (t * spd * 0.25 + po) % 1.0
         for i in range(n):
             r, g, b = _sample_cyclic(stops, (i / denom) - phase, smooth, looped)
             off = i * 3
@@ -467,7 +499,7 @@ def render_stream_frame(
             buf[off + 2] = _clamp_byte(b * bright)
 
     elif motion == "breathe":
-        breath = 0.18 + 0.82 * (0.5 + 0.5 * math.cos(t * spd * 1.6))
+        breath = 0.18 + 0.82 * (0.5 + 0.5 * math.cos(t * spd * 1.6 + po_rad))
         scale = bright * breath
         white_scale = 0.35 + 0.65 * breath
         ww_val = base_ww * white_scale
@@ -484,7 +516,7 @@ def render_stream_frame(
             r, g, b = _sample_stops(stops, i / denom, smooth)
             phase = _hash_unit(i * 17 + 3) * _TWO_PI
             freq = (1.2 + _hash_unit(i * 31 + 11) * 2.4) * spd
-            s = math.sin(t * freq + phase)
+            s = math.sin(t * freq + phase + po_rad)
             spark = (s * s * s * s * s * s) if s > 0.0 else 0.0
             level = 0.30 + 0.70 * spark
             # Gentle crisp white star highlight on peak twinkle
@@ -499,7 +531,7 @@ def render_stream_frame(
 
     elif motion == "chase":
         pulses = 3
-        head_base = (t * spd * 0.45) % 1.0
+        head_base = (t * spd * 0.45 + po) % 1.0
         for i in range(n):
             u = i / denom
             r, g, b = _sample_cyclic(stops, u - head_base * 0.25, smooth, looped)
@@ -525,7 +557,7 @@ def render_stream_frame(
 
     elif motion == "step":
         bands = max(2, len(stops))
-        step_idx = int(math.floor(t * spd * 1.4))
+        step_idx = int(math.floor(t * spd * 1.4 + po * bands))
         for i in range(n):
             band_pos = ((i * bands) // n + step_idx) % bands
             u = band_pos / max(1, bands - 1) if smooth else (band_pos + 0.5) / bands
@@ -537,7 +569,7 @@ def render_stream_frame(
 
     elif motion == "comet":
         # Smooth ping-pong bounce across 0..(n-1)
-        cycle = (t * spd * 0.42) % 2.0
+        cycle = (t * spd * 0.42 + po * 2.0) % 2.0
         if cycle <= 1.0:
             head = cycle * denom
             direction = 1.0
@@ -570,9 +602,9 @@ def render_stream_frame(
             buf[off + 2] = _clamp_byte(bb * bright)
 
     elif motion == "aurora":
-        t1 = t * spd * 0.90
-        t2 = t * spd * 0.63
-        t3 = t * spd * 0.41
+        t1 = t * spd * 0.90 + po_rad
+        t2 = t * spd * 0.63 + po_rad
+        t3 = t * spd * 0.41 + po_rad
         for i in range(n):
             u = i / denom
             w1 = 0.5 + 0.5 * math.sin(u * _TWO_PI * 1.5 + t1)
@@ -592,7 +624,7 @@ def render_stream_frame(
         sparks: list[tuple[float, float, float, float, float]] = []
         for k in range(ember_count):
             rate = (0.14 + _hash_unit(k * 23 + 5) * 0.26) * spd
-            life = (t * rate + _hash_unit(k * 41 + 19)) % 1.0
+            life = (t * rate + _hash_unit(k * 41 + 19) + po) % 1.0
             # Rise from bottom (n-1) toward top (0)
             pos = (1.0 - life) * denom
             # Smooth fade in at bottom, gentle fade out near top
@@ -626,7 +658,7 @@ def render_stream_frame(
         drops: list[tuple[float, float, float, float, float]] = []
         for k in range(drop_count):
             rate = (0.28 + _hash_unit(k * 29 + 13) * 0.38) * spd
-            phase = (t * rate + _hash_unit(k * 47 + 3)) % 1.0
+            phase = (t * rate + _hash_unit(k * 47 + 3) + po) % 1.0
             pos = phase * (n + 12) - 4.0
             trail_len = 5.0 + _hash_unit(k * 61 + 17) * 7.0
             dr, dg, db = _sample_stops(stops, _hash_unit(k * 71 + 2), smooth)
@@ -657,9 +689,9 @@ def render_stream_frame(
             buf[off + 2] = _clamp_byte(bb * bright)
 
     elif motion == "prism":
-        t_shift = t * spd * 0.18
-        t_wave = t * spd * 1.1
-        t_shim = t * spd * 2.1
+        t_shift = t * spd * 0.18 + po
+        t_wave = t * spd * 1.1 + po_rad
+        t_shim = t * spd * 2.1 + po_rad
         for i in range(n):
             u = i / denom
             u_shifted = u + 0.18 * math.sin(u * _TWO_PI * 2.0 + t_wave) + t_shift
@@ -676,7 +708,7 @@ def render_stream_frame(
         beat = bool(mic_beat)
         if lvl == 0 and pk == 0 and not beat:
             # Gentle breathing idle pulse when silent
-            idle = 0.20 + 0.25 * (0.5 + 0.5 * math.cos(t * spd * 1.3))
+            idle = 0.20 + 0.25 * (0.5 + 0.5 * math.cos(t * spd * 1.3 + po_rad))
             ww_val = base_ww * idle
             cw_val = base_cw * idle
             for i in range(n):
@@ -747,6 +779,8 @@ def render_h60b0_stream_frame(
     mic_level: int = 0,
     mic_peak: int = 0,
     mic_beat: bool = False,
+    phase_offset: float = 0.0,
+    hue_shift_deg: float = 0.0,
 ) -> tuple[bytes, Rgb, int, int, int, int]:
     """Render one H60B0 Patch 2 3-zone frame:
     `(ring_24b, ripple_rgb, ripple_ww, ripple_cw, bottom_ww, bottom_cw)`.
@@ -756,6 +790,8 @@ def render_h60b0_stream_frame(
     projector harmonises with (or uses explicit `spec.ripple_color`) and the bottom downlight
     drives `PD1`/`PD0` warm/cold white simultaneously.
     """
+    if hue_shift_deg:
+        spec = shift_spec_hue(spec, hue_shift_deg)
     n = H60B0_NUM_PIXELS
     denom = float(n - 1)
     stops = spec.stops
@@ -766,6 +802,8 @@ def render_h60b0_stream_frame(
     looped = _is_looped(stops)
 
     t = 0.0 if (math.isnan(t_s) or math.isinf(t_s)) else float(t_s)
+    po = 0.0 if (math.isnan(phase_offset) or math.isinf(phase_offset)) else float(phase_offset)
+    po_rad = po * _TWO_PI
 
     base_bww = (spec.warm_white / 100.0) * H60B0_WHITE_CH_CAP * bright
     base_bcw = (spec.cold_white / 100.0) * H60B0_WHITE_CH_CAP * bright
@@ -798,7 +836,7 @@ def render_h60b0_stream_frame(
         rip_r, rip_g, rip_b = rip_r * bright, rip_g * bright, rip_b * bright
 
     elif motion == "flow":
-        phase = (t * spd * 0.25) % 1.0
+        phase = (t * spd * 0.25 + po) % 1.0
         for i in range(n):
             r, g, b = _sample_cyclic(stops, (i / n) - phase, smooth, looped)
             off = i * 3
@@ -807,11 +845,11 @@ def render_h60b0_stream_frame(
             buf[off + 2] = _clamp_byte(b * bright)
         if not fixed_rip:
             rip_r, rip_g, rip_b = _sample_cyclic(stops, phase + 0.5, smooth, looped)
-        shimmer = 0.85 + 0.15 * math.sin(t * spd * 1.1)
+        shimmer = 0.85 + 0.15 * math.sin(t * spd * 1.1 + po_rad)
         rip_r, rip_g, rip_b = rip_r * shimmer * bright, rip_g * shimmer * bright, rip_b * shimmer * bright
 
     elif motion == "breathe":
-        breath = 0.18 + 0.82 * (0.5 + 0.5 * math.cos(t * spd * 1.6))
+        breath = 0.18 + 0.82 * (0.5 + 0.5 * math.cos(t * spd * 1.6 + po_rad))
         scale = bright * breath
         white_scale = 0.35 + 0.65 * breath
         bww_val = base_bww * white_scale
@@ -824,7 +862,7 @@ def render_h60b0_stream_frame(
             buf[off] = _clamp_byte(r * scale)
             buf[off + 1] = _clamp_byte(g * scale)
             buf[off + 2] = _clamp_byte(b * scale)
-        rip_breath = 0.25 + 0.75 * (0.5 + 0.5 * math.cos(t * spd * 1.6 - 0.5))
+        rip_breath = 0.25 + 0.75 * (0.5 + 0.5 * math.cos(t * spd * 1.6 + po_rad - 0.5))
         rip_r = base_rip[0] * rip_breath * bright
         rip_g = base_rip[1] * rip_breath * bright
         rip_b = base_rip[2] * rip_breath * bright
@@ -834,7 +872,7 @@ def render_h60b0_stream_frame(
             r, g, b = _sample_stops(stops, i / denom, smooth)
             phase = _hash_unit(i * 17 + 3) * _TWO_PI
             freq = (1.3 + _hash_unit(i * 31 + 11) * 2.2) * spd
-            s = math.sin(t * freq + phase)
+            s = math.sin(t * freq + phase + po_rad)
             spark = (s * s * s * s) if s > 0.0 else 0.0
             level = 0.30 + 0.70 * spark
             star = 0.32 * spark
@@ -846,13 +884,13 @@ def render_h60b0_stream_frame(
             buf[off + 1] = _clamp_byte(gg * bright)
             buf[off + 2] = _clamp_byte(bb * bright)
         if not fixed_rip:
-            rip_r, rip_g, rip_b = _sample_cyclic(stops, (t * spd * 0.12) % 1.0, smooth, looped)
-        tw = 0.62 + 0.38 * (0.5 + 0.5 * math.sin(t * spd * 2.3))
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, (t * spd * 0.12 + po) % 1.0, smooth, looped)
+        tw = 0.62 + 0.38 * (0.5 + 0.5 * math.sin(t * spd * 2.3 + po_rad))
         rip_r, rip_g, rip_b = rip_r * tw * bright, rip_g * tw * bright, rip_b * tw * bright
 
     elif motion == "chase":
         pulses = 2
-        head_base = (t * spd * 0.55) % 1.0
+        head_base = (t * spd * 0.55 + po) % 1.0
         for i in range(n):
             u = i / n
             r, g, b = _sample_cyclic(stops, u - head_base * 0.25, smooth, looped)
@@ -881,7 +919,7 @@ def render_h60b0_stream_frame(
 
     elif motion == "step":
         bands = max(2, min(n, len(stops)))
-        step_idx = int(math.floor(t * spd * 1.4))
+        step_idx = int(math.floor(t * spd * 1.4 + po * bands))
         for i in range(n):
             band_pos = ((i * bands) // n + step_idx) % bands
             u = band_pos / max(1, bands - 1) if smooth else (band_pos + 0.5) / bands
@@ -897,11 +935,11 @@ def render_h60b0_stream_frame(
 
     elif motion == "comet":
         # Continuous orbit around the 8-LED ring with bright head & smooth fading tail
-        head = (t * spd * 0.65 * n) % n
+        head = ((t * spd * 0.65 + po) * n) % n
         tail_len = 2.6
         for i in range(n):
             u = i / n
-            r, g, b = _sample_cyclic(stops, u + (t * spd * 0.08), smooth, looped)
+            r, g, b = _sample_cyclic(stops, u + (t * spd * 0.08 + po), smooth, looped)
             behind = (head - i) % n
             if behind <= 0.65 or (n - behind) <= 0.45:
                 d_head = min(behind, n - behind)
@@ -920,15 +958,15 @@ def render_h60b0_stream_frame(
         # Ceiling ripple pulses softly in complementary palette hues
         if not fixed_rip:
             rip_r, rip_g, rip_b = _sample_cyclic(stops, (head / n) + 0.5, smooth, looped)
-        rip_pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.cos(t * spd * 2.0))
+        rip_pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.cos(t * spd * 2.0 + po_rad))
         rip_r = rip_r * rip_pulse * bright
         rip_g = rip_g * rip_pulse * bright
         rip_b = rip_b * rip_pulse * bright
 
     elif motion == "aurora":
-        t1 = t * spd * 0.90
-        t2 = t * spd * 0.63
-        t3 = t * spd * 0.41
+        t1 = t * spd * 0.90 + po_rad
+        t2 = t * spd * 0.63 + po_rad
+        t3 = t * spd * 0.41 + po_rad
         for i in range(n):
             u = i / n
             w1 = 0.5 + 0.5 * math.sin(u * _TWO_PI + t1)
@@ -953,8 +991,8 @@ def render_h60b0_stream_frame(
         for i in range(n):
             u = i / denom
             r, g, b = _sample_stops(stops, u, smooth)
-            f1 = 0.5 + 0.5 * math.sin(t * spd * (2.2 + _hash_unit(i * 19 + 5) * 2.4) + _hash_unit(i * 37 + 1) * _TWO_PI)
-            f2 = 0.5 + 0.5 * math.sin(t * spd * (4.1 + _hash_unit(i * 29 + 7) * 2.0) + i * 1.7)
+            f1 = 0.5 + 0.5 * math.sin(t * spd * (2.2 + _hash_unit(i * 19 + 5) * 2.4) + _hash_unit(i * 37 + 1) * _TWO_PI + po_rad)
+            f2 = 0.5 + 0.5 * math.sin(t * spd * (4.1 + _hash_unit(i * 29 + 7) * 2.0) + i * 1.7 + po_rad)
             flicker = 0.28 + 0.72 * (0.65 * f1 + 0.35 * (f2 * f2))
             spark = (f1 * f2) ** 3
             rr = r * flicker + 255.0 * 0.22 * spark
@@ -964,8 +1002,8 @@ def render_h60b0_stream_frame(
             buf[off] = _clamp_byte(rr * bright)
             buf[off + 1] = _clamp_byte(gg * bright)
             buf[off + 2] = _clamp_byte(bb * bright)
-        rf1 = 0.5 + 0.5 * math.sin(t * spd * 1.9 + 0.4)
-        rf2 = 0.5 + 0.5 * math.sin(t * spd * 3.7 + 1.9)
+        rf1 = 0.5 + 0.5 * math.sin(t * spd * 1.9 + 0.4 + po_rad)
+        rf2 = 0.5 + 0.5 * math.sin(t * spd * 3.7 + 1.9 + po_rad)
         if not fixed_rip:
             rip_r, rip_g, rip_b = _sample_stops(stops, 0.3 + 0.7 * rf1, smooth)
         hearth = 0.45 + 0.55 * (0.65 * rf1 + 0.35 * rf2)
@@ -977,7 +1015,7 @@ def render_h60b0_stream_frame(
             u = i / denom
             r, g, b = _sample_stops(stops, u, smooth)
             rate = (0.45 + _hash_unit(i * 23 + 9) * 0.55) * spd
-            phase = (t * rate + _hash_unit(i * 47 + 3)) % 1.0
+            phase = (t * rate + _hash_unit(i * 47 + 3) + po) % 1.0
             drop = math.exp(-phase * 7.0)
             rr = r * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
             gg = g * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
@@ -987,16 +1025,16 @@ def render_h60b0_stream_frame(
             buf[off + 1] = _clamp_byte(gg * bright)
             buf[off + 2] = _clamp_byte(bb * bright)
         if not fixed_rip:
-            rip_r, rip_g, rip_b = _sample_cyclic(stops, (t * spd * 0.14) % 1.0, smooth, looped)
-        rip_glint = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(t * spd * 2.1 + 0.8))
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, (t * spd * 0.14 + po) % 1.0, smooth, looped)
+        rip_glint = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(t * spd * 2.1 + 0.8 + po_rad))
         rip_r = rip_r * rip_glint * bright
         rip_g = rip_g * rip_glint * bright
         rip_b = rip_b * rip_glint * bright
 
     elif motion == "prism":
-        t_shift = t * spd * 0.22
-        t_wave = t * spd * 1.1
-        t_shim = t * spd * 2.1
+        t_shift = t * spd * 0.22 + po
+        t_wave = t * spd * 1.1 + po_rad
+        t_shim = t * spd * 2.1 + po_rad
         for i in range(n):
             u = i / n
             u_shifted = u + 0.18 * math.sin(u * _TWO_PI * 2.0 + t_wave) + t_shift
@@ -1016,7 +1054,7 @@ def render_h60b0_stream_frame(
         pk = max(lvl, max(0, min(255, int(mic_peak))))
         beat = bool(mic_beat)
         if lvl == 0 and pk == 0 and not beat:
-            idle = 0.22 + 0.25 * (0.5 + 0.5 * math.cos(t * spd * 1.3))
+            idle = 0.22 + 0.25 * (0.5 + 0.5 * math.cos(t * spd * 1.3 + po_rad))
             bww_val = base_bww * idle
             bcw_val = base_bcw * idle
             rww_val = base_rww * idle
@@ -1045,7 +1083,7 @@ def render_h60b0_stream_frame(
                 u = i / n
                 # Distance from front of ring (0.0..1.0 symmetrically across 4 pairs)
                 sym = min(i, n - i) / (n / 2.0)
-                r, g, b = _sample_cyclic(stops, u + (t * spd * 0.15), smooth, looped)
+                r, g, b = _sample_cyclic(stops, u + (t * spd * 0.15 + po), smooth, looped)
                 if sym <= lit_half:
                     level = 0.55 + 0.45 * lvl_f
                     rr = r * level + 255.0 * beat_boost * 0.45
@@ -1067,7 +1105,7 @@ def render_h60b0_stream_frame(
                 buf[off + 2] = _clamp_byte(bb * bright)
             # Ceiling ripple blooms vibrantly on live audio & beats
             if not fixed_rip:
-                rip_r, rip_g, rip_b = _sample_cyclic(stops, lvl_f * 0.65 + (t * spd * 0.1), smooth, looped)
+                rip_r, rip_g, rip_b = _sample_cyclic(stops, lvl_f * 0.65 + (t * spd * 0.1 + po), smooth, looped)
             rip_level = 0.25 + 0.75 * lvl_f
             rip_r = (rip_r * rip_level + 255.0 * beat_boost * 0.55) * bright
             rip_g = (rip_g * rip_level + 255.0 * beat_boost * 0.55) * bright
@@ -1225,14 +1263,35 @@ def stream_spec_fallback_frames(lamp: LibreveeLamp, spec: StreamSpec) -> list[by
 # -- Live Async Stream Runner ---------------------------------------------------------
 
 
+_UNSET: Any = object()
+
+
 class StreamRunner:
     """Manages the live animation loop for one `LibreveeLamp` (35 fps H6072 / 50 fps H60B0)."""
 
-    def __init__(self, lamp: LibreveeLamp, *, fps: float | None = None) -> None:
+    def __init__(
+        self,
+        lamp: LibreveeLamp,
+        *,
+        fps: float | None = None,
+        phase_offset: float = 0.0,
+        hue_shift_deg: float = 0.0,
+        clock_fn: Callable[[], float] | None = None,
+        mic_reader: Callable[[], tuple[int, int, bool]] | None = None,
+    ) -> None:
         self._lamp = lamp
         default_fps = H60B0_FPS if lamp.model.zones else DEFAULT_FPS
         self._fps = max(1.0, float(default_fps if fps is None else fps))
+        self._default_phase_offset: float = float(phase_offset)
+        self._default_hue_shift_deg: float = float(hue_shift_deg)
+        self._default_clock_fn: Callable[[], float] | None = clock_fn
+        self._default_mic_reader: Callable[[], tuple[int, int, bool]] | None = mic_reader
+        self._phase_offset: float = self._default_phase_offset
+        self._hue_shift_deg: float = self._default_hue_shift_deg
+        self._clock_fn: Callable[[], float] | None = self._default_clock_fn
+        self._mic_reader: Callable[[], tuple[int, int, bool]] | None = self._default_mic_reader
         self._spec: StreamSpec | None = None
+        self._render_spec: StreamSpec | None = None
         self._name: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._wake = asyncio.Event()
@@ -1258,6 +1317,18 @@ class StreamRunner:
     def started_at(self) -> float:
         return self._start_time
 
+    @property
+    def phase_offset(self) -> float:
+        return self._phase_offset
+
+    @property
+    def hue_shift_deg(self) -> float:
+        return self._hue_shift_deg
+
+    def clear_shared_mic(self) -> None:
+        """Stop reading a shared sync microphone and revert to this lamp's own mic."""
+        self._mic_reader = self._default_mic_reader
+
     async def _wait_for_gen(self, target_gen: int, timeout: float = 0.5) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -1273,10 +1344,28 @@ class StreamRunner:
             except TimeoutError:
                 break
 
-    async def async_start(self, spec: StreamSpec, name: str | None = None) -> None:
+    async def async_start(
+        self,
+        spec: StreamSpec,
+        name: str | None = None,
+        *,
+        phase_offset: float = _UNSET,
+        hue_shift_deg: float = _UNSET,
+        clock_fn: Callable[[], float] | None = _UNSET,
+        mic_reader: Callable[[], tuple[int, int, bool]] | None = _UNSET,
+    ) -> None:
         """Start streaming `spec`, or swap it in-place with zero dark flicker if already active."""
         norm = normalize_stream_spec(spec)
+        self._phase_offset = (
+            self._default_phase_offset if phase_offset is _UNSET else float(phase_offset)
+        )
+        self._hue_shift_deg = (
+            self._default_hue_shift_deg if hue_shift_deg is _UNSET else float(hue_shift_deg)
+        )
+        self._clock_fn = self._default_clock_fn if clock_fn is _UNSET else clock_fn
+        self._mic_reader = self._default_mic_reader if mic_reader is _UNSET else mic_reader
         self._spec = norm
+        self._render_spec = shift_spec_hue(norm, self._hue_shift_deg)
         self._name = name
         self._spec_gen += 1
         target_gen = self._spec_gen
@@ -1296,18 +1385,27 @@ class StreamRunner:
             return None
         updated = self._spec.with_brightness(pct)
         self._spec = updated
+        self._render_spec = shift_spec_hue(updated, self._hue_shift_deg)
         self._spec_gen += 1
         target_gen = self._spec_gen
         self._wake.set()
         await self._wait_for_gen(target_gen)
         return updated
 
+    def _reset_sync_overrides(self) -> None:
+        self._phase_offset = self._default_phase_offset
+        self._hue_shift_deg = self._default_hue_shift_deg
+        self._clock_fn = self._default_clock_fn
+        self._mic_reader = self._default_mic_reader
+
     def cancel_now(self) -> bool:
         """Synchronously stop the stream task immediately (used from @callback handlers like RF)."""
         was_active = self._spec is not None or (self._task is not None and not self._task.done())
         self._spec_gen += 1
         self._spec = None
+        self._render_spec = None
         self._name = None
+        self._reset_sync_overrides()
         task = self._task
         self._task = None
         self._wake.set()
@@ -1321,7 +1419,9 @@ class StreamRunner:
         was_active = self._spec is not None or (self._task is not None and not self._task.done())
         self._spec_gen += 1
         self._spec = None
+        self._render_spec = None
         self._name = None
+        self._reset_sync_overrides()
         task = self._task
         self._task = None
         self._wake.set()
@@ -1344,21 +1444,32 @@ class StreamRunner:
         try:
             while self._spec is not None:
                 spec = self._spec
+                render_spec = self._render_spec or spec
+                phase_offset = self._phase_offset
+                clock_fn = self._clock_fn
+                mic_reader = self._mic_reader
                 gen = self._spec_gen
                 if not self._lamp.connected:
                     _LOGGER.debug("Stopping 132-LED stream on %s: lamp disconnected", self._lamp.name)
                     break
                 tick_start = loop.time()
-                t_s = tick_start - self._start_time
+                t_s = float(clock_fn()) if clock_fn is not None else (tick_start - self._start_time)
+                if mic_reader is not None:
+                    mic_lvl, mic_pk, mic_bt = mic_reader()
+                else:
+                    mic_lvl = self._lamp.microphone_level or 0
+                    mic_pk = self._lamp.microphone_peak or 0
+                    mic_bt = bool(self._lamp.microphone_beat)
                 lease_ms = STILL_LEASE_MS if spec.motion == "still" else ACTIVE_LEASE_MS
                 try:
                     if self._lamp.is_h60b0_stream:
                         ring_rgb, rip_rgb, r_ww, r_cw, b_ww, b_cw = render_h60b0_stream_frame(
-                            spec,
+                            render_spec,
                             t_s,
-                            mic_level=self._lamp.microphone_level or 0,
-                            mic_peak=self._lamp.microphone_peak or 0,
-                            mic_beat=bool(self._lamp.microphone_beat),
+                            mic_level=mic_lvl,
+                            mic_peak=mic_pk,
+                            mic_beat=mic_bt,
+                            phase_offset=phase_offset,
                         )
                         await self._lamp._async_send_h60b0_stream_frame(
                             ring_rgb, rip_rgb, r_ww, r_cw, b_ww, b_cw, lease_ms
@@ -1366,12 +1477,13 @@ class StreamRunner:
                     else:
                         num_px = self._lamp.controller_num_pixels or DEFAULT_NUM_PIXELS
                         pixels, ww, cw = render_stream_frame(
-                            spec,
+                            render_spec,
                             t_s,
-                            mic_level=self._lamp.microphone_level or 0,
-                            mic_peak=self._lamp.microphone_peak or 0,
-                            mic_beat=bool(self._lamp.microphone_beat),
+                            mic_level=mic_lvl,
+                            mic_peak=mic_pk,
+                            mic_beat=mic_bt,
                             num_pixels=num_px,
+                            phase_offset=phase_offset,
                         )
                         await self._lamp._async_send_stream_frame(pixels, ww, cw, lease_ms)
                 except asyncio.CancelledError:
@@ -1427,5 +1539,7 @@ class StreamRunner:
                 self._task = None
                 if self._spec is not None and not self._lamp.connected:
                     self._spec = None
+                    self._render_spec = None
                     self._name = None
+                    self._reset_sync_overrides()
                     self._lamp._on_stream_stopped_unexpectedly()

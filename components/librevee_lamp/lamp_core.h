@@ -2967,6 +2967,312 @@ class BootGuard {
   uint32_t streak_{0};
 };
 
+// --- DDP (Distributed Display Protocol, UDP 4048) --------------------------------------------
+//
+// Standard DDP v1 receiver so WLED, Hyperion, SignalRGB, LedFX and xLights can stream pixel frames
+// directly to the lamp Wi-Fi chip at up to 50 fps without going through Home Assistant.
+//
+// Wire header:
+//   [0]    flags1: bits 7..6 = version (0x40 = v1), bit 4 = TIMECODE (14-byte header),
+//                  bit 3 = STORAGE, bit 2 = REPLY, bit 1 = QUERY, bit 0 = PUSH
+//   [1]    flags2 (sequence in low nibble)
+//   [2]    data_type (0x00 unspecified, 0x01 RGB 8-bit, 0x0B RGB 8-bit)
+//   [3]    id (1 = default display, 0xFA = JSON status query, 0xFB = JSON config query)
+//   [4..7] offset (u32 BE, byte offset into display buffer)
+//   [8..9] len (u16 BE, payload bytes following header)
+//   [10..13] optional timecode when (flags1 & 0x10) != 0
+
+static constexpr uint16_t DDP_PORT_DEFAULT = 4048;
+static constexpr size_t DDP_HEADER_LEN = 10;
+static constexpr size_t DDP_HEADER_TIMECODE_LEN = 14;
+static constexpr size_t DDP_MAX_DATAGRAM = 1472;
+static constexpr uint8_t DDP_VER_MASK = 0xC0;
+static constexpr uint8_t DDP_VER1 = 0x40;
+static constexpr uint8_t DDP_FLAG_PUSH = 0x01;
+static constexpr uint8_t DDP_FLAG_QUERY = 0x02;
+static constexpr uint8_t DDP_FLAG_REPLY = 0x04;
+static constexpr uint8_t DDP_FLAG_STORAGE = 0x08;
+static constexpr uint8_t DDP_FLAG_TIMECODE = 0x10;
+static constexpr uint8_t DDP_REPLY_FLAGS1 = DDP_VER1 | DDP_FLAG_REPLY | DDP_FLAG_PUSH;  // 0x45
+static constexpr uint8_t DDP_ID_STATUS = 0xFA;
+static constexpr uint8_t DDP_ID_CONFIG = 0xFB;
+static constexpr size_t DDP_H6072_MAX_BYTES = 400;  // 132 x RGB (396 B) + optional u16le ww, cw (4 B)
+static constexpr size_t DDP_H60B0_MAX_BYTES = 31;   // 8 x RGB ring (24 B) + ripple RGB (3 B) + optional 4 white B
+static constexpr size_t DDP_MAX_BUF = DDP_H6072_MAX_BYTES;
+static constexpr uint16_t DDP_H6072_PIXELS = 132;
+static constexpr uint16_t DDP_H60B0_PIXELS = 9;
+
+inline bool ddp_data_type_supported(uint8_t dt) { return dt == 0x00 || dt == 0x01 || dt == 0x0B; }
+
+inline size_t ddp_max_bytes_for_profile(const Profile &profile) {
+  return strcmp(profile.sku, PROFILE_H60B0.sku) == 0 ? DDP_H60B0_MAX_BYTES : DDP_H6072_MAX_BYTES;
+}
+
+inline uint16_t ddp_pixels_for_profile(const Profile &profile) {
+  return strcmp(profile.sku, PROFILE_H60B0.sku) == 0 ? DDP_H60B0_PIXELS : DDP_H6072_PIXELS;
+}
+
+/// Stateful DDP v1 packet parser and bounded multi-packet frame assembler.
+class DdpReceiver {
+ public:
+  enum class Result : uint8_t { NONE, BUFFERED, PUSH, QUERY_REPLY, INVALID };
+
+  explicit DdpReceiver(const Profile *profile = &PROFILE_H6072) { this->configure(profile); }
+
+  void configure(const Profile *profile) {
+    this->profile_ = profile != nullptr ? profile : &PROFILE_H6072;
+    this->max_bytes_ = ddp_max_bytes_for_profile(*this->profile_);
+    this->reset();
+  }
+
+  void reset() {
+    memset(this->buf_, 0, sizeof(this->buf_));
+    this->assembled_len_ = 0;
+    this->frame_committed_ = false;
+  }
+
+  /// Processes one UDP datagram. On `QUERY_REPLY`, populates `reply_out` with a complete DDP reply
+  /// packet (header + JSON). On `PUSH`, the assembled frame is readable via `frame_data()`/`frame_len()`.
+  Result feed(const uint8_t *pkt, size_t pkt_len, std::vector<uint8_t> &reply_out) {
+    reply_out.clear();
+    this->rx++;
+    if (pkt == nullptr || pkt_len < DDP_HEADER_LEN) {
+      this->bad++;
+      return Result::INVALID;
+    }
+    uint8_t flags1 = pkt[0];
+    if ((flags1 & DDP_VER_MASK) != DDP_VER1) {
+      this->bad++;
+      return Result::INVALID;
+    }
+    size_t hdr_len = (flags1 & DDP_FLAG_TIMECODE) != 0 ? DDP_HEADER_TIMECODE_LEN : DDP_HEADER_LEN;
+    if (pkt_len < hdr_len) {
+      this->bad++;
+      return Result::INVALID;
+    }
+    uint8_t data_type = pkt[2];
+    uint8_t id = pkt[3];
+    uint32_t offset = (static_cast<uint32_t>(pkt[4]) << 24) | (static_cast<uint32_t>(pkt[5]) << 16) |
+                      (static_cast<uint32_t>(pkt[6]) << 8) | static_cast<uint32_t>(pkt[7]);
+    uint16_t payload_len = static_cast<uint16_t>((static_cast<uint16_t>(pkt[8]) << 8) | pkt[9]);
+    if (pkt_len < hdr_len + static_cast<size_t>(payload_len)) {
+      this->bad++;
+      return Result::INVALID;
+    }
+
+    // Handle QUERY packets (0xFA status, 0xFB config) before display data type checks.
+    if ((flags1 & DDP_FLAG_QUERY) != 0) {
+      if (id == DDP_ID_STATUS || id == DDP_ID_CONFIG) {
+        if (this->build_query_reply_(id, reply_out)) {
+          this->query++;
+          return Result::QUERY_REPLY;
+        }
+      }
+      return Result::NONE;
+    }
+
+    // Ignore unsolicited DDP replies.
+    if ((flags1 & DDP_FLAG_REPLY) != 0)
+      return Result::NONE;
+
+    if (!ddp_data_type_supported(data_type)) {
+      this->bad++;
+      return Result::INVALID;
+    }
+
+    // Ignore non-display JSON control IDs (0xF6..0xFE) when QUERY is not set.
+    if (id >= 0xF6 && id <= 0xFE)
+      return Result::NONE;
+
+    if (this->frame_committed_) {
+      memset(this->buf_, 0, this->max_bytes_);
+      this->assembled_len_ = 0;
+      this->frame_committed_ = false;
+    }
+
+    if (payload_len > 0 && offset < this->max_bytes_) {
+      size_t off = static_cast<size_t>(offset);
+      size_t avail = this->max_bytes_ - off;
+      size_t copy_n = payload_len < avail ? static_cast<size_t>(payload_len) : avail;
+      memcpy(this->buf_ + off, pkt + hdr_len, copy_n);
+      size_t end = off + copy_n;
+      if (end > this->assembled_len_)
+        this->assembled_len_ = end;
+    }
+
+    if ((flags1 & DDP_FLAG_PUSH) != 0) {
+      this->frame_committed_ = true;
+      this->push++;
+      return Result::PUSH;
+    }
+    return Result::BUFFERED;
+  }
+
+  const uint8_t *frame_data() const { return this->buf_; }
+  size_t frame_len() const { return this->assembled_len_; }
+  size_t max_bytes() const { return this->max_bytes_; }
+
+  uint32_t rx{0};
+  uint32_t push{0};
+  uint32_t bad{0};
+  uint32_t query{0};
+
+ private:
+  bool build_query_reply_(uint8_t req_id, std::vector<uint8_t> &out) const {
+    char jbuf[192];
+    uint16_t px = ddp_pixels_for_profile(*this->profile_);
+    int n = 0;
+    if (req_id == DDP_ID_STATUS) {
+      n = snprintf(jbuf, sizeof(jbuf),
+                   "{\"status\":{\"man\":\"Librevee\",\"mod\":\"%s\",\"ver\":\"1.0\",\"pixels\":%u}}",
+                   this->profile_->sku, static_cast<unsigned>(px));
+    } else if (req_id == DDP_ID_CONFIG) {
+      n = snprintf(jbuf, sizeof(jbuf),
+                   "{\"config\":{\"man\":\"Librevee\",\"mod\":\"%s\","
+                   "\"ports\":[{\"port\":0,\"ts\":0,\"l\":%u,\"ss\":0}]}}",
+                   this->profile_->sku, static_cast<unsigned>(px));
+    } else {
+      return false;
+    }
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(jbuf))
+      return false;
+    size_t jlen = static_cast<size_t>(n);
+    out.resize(DDP_HEADER_LEN + jlen);
+    out[0] = DDP_REPLY_FLAGS1;  // 0x45: ver1 | reply | push
+    out[1] = 0x00;
+    out[2] = 0x00;
+    out[3] = req_id;
+    out[4] = 0x00;
+    out[5] = 0x00;
+    out[6] = 0x00;
+    out[7] = 0x00;
+    out[8] = static_cast<uint8_t>(jlen >> 8);
+    out[9] = static_cast<uint8_t>(jlen & 0xFF);
+    memcpy(out.data() + DDP_HEADER_LEN, jbuf, jlen);
+    return true;
+  }
+
+  const Profile *profile_{&PROFILE_H6072};
+  size_t max_bytes_{DDP_H6072_MAX_BYTES};
+  uint8_t buf_[DDP_MAX_BUF]{};
+  size_t assembled_len_{0};
+  bool frame_committed_{false};
+};
+
+/// Converts an assembled DDP buffer into an H6072 Patch 2 132-LED + dual-white stream frame.
+/// Maps up to 132 RGB pixels (reversing index `i -> 131 - i` when `reverse == true` so DDP pixel 0
+/// is the top of the bar matching HA). Optional bytes 396..399 are decoded as u16le `ww`, `cw`
+/// clamped to `0..2399` when `len >= 400`, else `0`.
+inline bool ddp_to_h6072_stream(const uint8_t *buf, size_t len, bool reverse, uint16_t lease_ms,
+                                H6072StreamFrame &out_frame) {
+  (void) lease_ms;
+  out_frame = H6072StreamFrame{};
+  if (buf == nullptr || len == 0)
+    return false;
+  size_t rgb_bytes = len < H6072_RGB_BYTES ? len : H6072_RGB_BYTES;
+  size_t num_px = rgb_bytes / 3;
+  for (size_t i = 0; i < num_px; i++) {
+    size_t dst = reverse ? (H6072_NUM_PIXELS - 1 - i) : i;
+    out_frame.pixels[dst * 3 + 0] = buf[i * 3 + 0];
+    out_frame.pixels[dst * 3 + 1] = buf[i * 3 + 1];
+    out_frame.pixels[dst * 3 + 2] = buf[i * 3 + 2];
+  }
+  if (len >= DDP_H6072_MAX_BYTES) {
+    uint16_t ww = static_cast<uint16_t>(buf[396] | (static_cast<uint16_t>(buf[397]) << 8));
+    uint16_t cw = static_cast<uint16_t>(buf[398] | (static_cast<uint16_t>(buf[399]) << 8));
+    out_frame.ww = ww > H6072_WHITE_CH_CAP ? H6072_WHITE_CH_CAP : ww;
+    out_frame.cw = cw > H6072_WHITE_CH_CAP ? H6072_WHITE_CH_CAP : cw;
+  }
+  return true;
+}
+
+/// Converts an assembled DDP buffer into an H60B0 Patch 2 v2 3-zone hybrid stream frame.
+/// Bytes `0..23` -> 8-LED side ring RGB, bytes `24..26` -> `ripple_r/g/b`, optional bytes `27..30`
+/// -> `ripple_ww, ripple_cw, bottom_ww, bottom_cw` (default 0 when `len <= 27`).
+inline bool ddp_to_h60b0_stream_v2(const uint8_t *buf, size_t len, uint16_t lease_ms, H60B0StreamFrameV2 &out_frame) {
+  (void) lease_ms;
+  out_frame = H60B0StreamFrameV2{};
+  if (buf == nullptr || len == 0)
+    return false;
+  size_t ring_n = len < H60B0_RING_BYTES ? len : H60B0_RING_BYTES;
+  memcpy(out_frame.ring, buf, ring_n);
+  if (len > 24)
+    out_frame.ripple_r = buf[24];
+  if (len > 25)
+    out_frame.ripple_g = buf[25];
+  if (len > 26)
+    out_frame.ripple_b = buf[26];
+  if (len > 27)
+    out_frame.ripple_ww = buf[27];
+  if (len > 28)
+    out_frame.ripple_cw = buf[28];
+  if (len > 29)
+    out_frame.bottom_ww = buf[29];
+  if (len > 30)
+    out_frame.bottom_cw = buf[30];
+  return true;
+}
+
+/// Stock-controller fallback: downsamples assembled DDP RGB pixels into a valid Razer `B0` packet
+/// (`<= 16` points on H6072, `<= 9` points on H60B0). Trailing optional white bytes are ignored.
+inline bool ddp_to_razer_b0(const uint8_t *buf, size_t len, const Profile &profile, bool reverse,
+                            std::vector<uint8_t> &out_pkt) {
+  out_pkt.clear();
+  if (buf == nullptr || len < 3)
+    return false;
+  size_t max_rgb_px = ddp_pixels_for_profile(profile);
+  size_t src_px = len / 3;
+  if (src_px > max_rgb_px)
+    src_px = max_rgb_px;
+  if (src_px == 0)
+    return false;
+
+  size_t max_pts = profile.razer_max_points;
+  size_t out_pts = src_px <= max_pts ? src_px : max_pts;
+  uint8_t gradient = src_px > max_pts ? 1 : 0;
+  size_t data_len = 2 + 3 * out_pts;
+  size_t total_len = 5 + data_len;
+
+  out_pkt.resize(total_len);
+  out_pkt[0] = 0xBB;
+  out_pkt[1] = static_cast<uint8_t>(data_len >> 8);
+  out_pkt[2] = static_cast<uint8_t>(data_len & 0xFF);
+  out_pkt[3] = RAZER_B0;
+  out_pkt[4] = gradient;
+  out_pkt[5] = static_cast<uint8_t>(out_pts);
+
+  if (src_px <= max_pts) {
+    for (size_t k = 0; k < out_pts; k++) {
+      size_t idx = reverse ? (src_px - 1 - k) : k;
+      out_pkt[6 + k * 3 + 0] = buf[idx * 3 + 0];
+      out_pkt[6 + k * 3 + 1] = buf[idx * 3 + 1];
+      out_pkt[6 + k * 3 + 2] = buf[idx * 3 + 2];
+    }
+  } else {
+    for (size_t k = 0; k < out_pts; k++) {
+      size_t start = (k * src_px) / out_pts;
+      size_t end = ((k + 1) * src_px) / out_pts;
+      size_t cnt = end - start;
+      uint32_t sr = 0, sg = 0, sb = 0;
+      for (size_t i = start; i < end; i++) {
+        size_t idx = reverse ? (src_px - 1 - i) : i;
+        sr += buf[idx * 3 + 0];
+        sg += buf[idx * 3 + 1];
+        sb += buf[idx * 3 + 2];
+      }
+      out_pkt[6 + k * 3 + 0] = static_cast<uint8_t>((sr + cnt / 2) / cnt);
+      out_pkt[6 + k * 3 + 1] = static_cast<uint8_t>((sg + cnt / 2) / cnt);
+      out_pkt[6 + k * 3 + 2] = static_cast<uint8_t>((sb + cnt / 2) / cnt);
+    }
+  }
+
+  uint8_t x = 0;
+  for (size_t i = 0; i + 1 < total_len; i++)
+    x ^= out_pkt[i];
+  out_pkt[total_len - 1] = x;
+  return true;
+}
+
 }  // namespace core
 }  // namespace librevee_lamp
 }  // namespace esphome

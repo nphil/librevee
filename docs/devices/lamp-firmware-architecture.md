@@ -20,6 +20,7 @@ Each lamp contains **two independent computers** connected over an internal 3.3 
 │  LibreveeLamp (lamp.py)                                                      │
 │   ├── frames.py           20-byte Govee frames, scenes, native effects       │
 │   ├── stream_engine.py    35 fps (H6072 132-LED) / 50 fps (H60B0 3-zone)     │
+│   ├── stream_sync.py      Cross-room sync (mirror/wave/complement) & mic     │
 │   ├── preview.py          Temporary preview + backend revert timer           │
 │   ├── ai/ & palettes/     AI Look Builder + WLED / Color Hunt / LIFX         │
 │   └── Transport layer:                                                       │
@@ -29,15 +30,15 @@ Each lamp contains **two independent computers** connected over an internal 3.3 
 │                                  (also standalone stock-lamp LAN control)    │
 └───────────────────────────────┬──────────────────────────────────────────────┘
                                 │ Wi-Fi (LAN only, zero cloud)
-                                │ Encrypted TCP :6053 + optional UDP :4003
+                                │ Encrypted TCP :6053 · UDP :4003 · Direct DDP UDP :4048
                                 ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Chip 1 — Wi-Fi Module (Realtek AmebaZ2: RTL8720CF on H6072 / CM on H60B0)    │
 │ Firmware: 100% open-source ESPHome + LibreTiny (components/librevee_lamp/)   │
 │                                                                              │
 │  ├── librevee_lamp.cpp    ESPHome adapter, encrypted lamp_* API actions,     │
-│  │                        LwIP fast-select UDP wake (4–7 ms median)          │
-│  ├── lamp_core.h          Portable C++ UART codec, LAN JSON parser,          │
+│  │                        LwIP fast-select UDP wake (4–7 ms) + DDP :4048     │
+│  ├── lamp_core.h          Portable C++ UART codec, LAN JSON + DDP parser,    │
 │  │                        E3 PatchGate, E0 planners, E4 BaudManager          │
 │  ├── boot_guard.cpp       A/B OTA rollback (preserve_fallback_on_ota: true)  │
 │  └── flash_backup.cpp     Read-only HTTP full-chip flash dumper (:8099)      │
@@ -110,7 +111,7 @@ Both controllers share a nearly identical 128 KiB mask ROM (`131,069 / 131,072` 
 | **LED / PWM outputs** | `PB6` 6 MHz SPI (132 RGB) · `PC2`/`PC3` 20 kHz WW/CW (`0..2399`) | `PD6` SPI (8 RGB ring) · `PC6` SPI (ripple RGB) + `PB7`/`PB6` 15 kHz WW/CW (`0..1700`) · `PD1`/`PD0` 15 kHz bottom WW/CW (`0..2399`) |
 | **Power-rail GPIOs** | `PC1`, `PD4` | `PC5`, `PD5`, `PC7` (LED rails), `PC0` (motor rail) |
 | **Extra peripherals** | `PD7` RF remote (100 µs Timer0) · 8 kHz I²S mic | `PC4` PWM4 ripple motor (`15–180 Hz`) · `PB1`/`PB5` buttons (14 gestures) · 8 kHz I²S mic |
-| **Patcher & size** | [`tools/controller_patch_h6072.py`](../../tools/controller_patch_h6072.py) (`+1,816 B`) | [`tools/controller_patch.py`](../../tools/controller_patch.py) (`+2,880 B`) |
+| **Patcher & size** | [`tools/controller_patch_h6072.py`](../../tools/controller_patch_h6072.py) (`+1,912 B`) | [`tools/controller_patch.py`](../../tools/controller_patch.py) (`+2,880 B`) |
 | **BLE OTA uploader** | [`tools/controller_ota_h6072.py`](../../tools/controller_ota_h6072.py) | [`tools/controller_ota_h60b0.py`](../../tools/controller_ota_h60b0.py) |
 
 ---
@@ -137,11 +138,22 @@ All traffic between the Realtek Wi-Fi chip and the Freqchip lighting controller 
 |---|---|---|---|
 | **`E3`** | Both | Probe → reply `[02, 03, 1F, E8, 03, 84]` (`max_lease=1000 ms`, `132 px`) | Probe → reply `[02, 04, 7F, E8, 03, 08]` (`max_lease=1000 ms`, `8 px`) |
 | **`E0`** | Wi-Fi → Ctrl | **404 bytes:** `seq:u16`, `lease_ms:u16`, `pixels[396]` (132×RGB, bottom-to-top mapped by HA), `ww:u16`, `cw:u16` (`0..2399`, PSU-capped). `lease_ms=0` stops stream. | **35 bytes:** `seq:u16`, `lease_ms:u16`, `ring[24]` (8×RGB), `ripple_rgb[3]`, `ripple_cw:u8`, `ripple_ww:u8`, `bottom_cw:u8`, `bottom_ww:u8`. Drives all 3 zones simultaneously (PSU-capped). |
-| **`E1` / `E2`** | Ctrl ↔ Wi-Fi | `E2 01`/`00` enables/disables opt-in mic (always off at boot). Controller sends `E1 <level> <beat> <peak>` at ≤ 10 Hz. | Same, plus **cold-starts** the `8 kHz` I²S codec and audio analyser independently of music scenes (works even when lamp is off). |
+| **`E1` / `E2`** | Ctrl ↔ Wi-Fi | `E2 01`/`00` enables/disables opt-in mic (always off at boot). Auto-calls `AUDIO_INIT` if needed, flushes stale ring-buffer backlog on cold-start (works while lamp is off), drains up to 4×128 samples/tick (full 8 kHz rate), and emits `E1 <level> <beat> <peak>` at ≤ 10 Hz. | Same, plus **cold-starts** the `8 kHz` I²S codec and audio analyser independently of music scenes (works even when lamp is off). |
 | **`E4`** | Both | On-demand UART0 fast baud: Wi-Fi negotiates `460800` only while `E0` streams, auto-reverts to `115200` after `500 ms` idle, `1500 ms` Wi-Fi silence, or `2000 ms` controller timeout. | Same fail-safe `115200 ↔ 460800` state machine. |
 | **`E5`** | Ctrl → Wi-Fi | Pushes decoded `PD7` RF remote key presses (triggers HA `librevee_rf_remote` event and hands control back from active streams/previews). | Pushes 2-byte `[button_id, gesture]` for all 14 `PB1`/`PB5` gestures (triggers HA `librevee_button` event and hands control back). |
 | **`E6`** | Wi-Fi → Ctrl | *(not applicable)* | Ripple motor control (`PC4`/`PWM4` + `PC0` rail): `mode` (`0`=stock, `1`=forward, `2`=reverse, `3`=pendulum), `freq_hz` (`0` or `15–180 Hz`), `osc_period_s` (`3–60 s`, safe `150 ms` stop before flip). |
 | **`E7`** | Wi-Fi → Ctrl | *(not applicable)* | Opt-in combined 3-zone PSU budget (`100–150%`, resets to `100%` on every boot; per-zone ceilings stay strictly `<= 100%`). |
+
+### Direct DDP Receiver (`UDP :4048`, External Screen-Sync & Audio-Sync)
+
+When `ddp: true` is configured on `librevee_lamp:`, the Wi-Fi chip opens a LwIP fast-select UDP socket on port `4048` (`ddp_port`) speaking **Distributed Display Protocol (DDP v1)** for **Hyperion, SignalRGB, LedFX, xLights, and WLED sync**:
+
+- **Auto-discovery (`DDP_FLAG_QUERY`):** Answers `id 0xFA` (status) and `id 0xFB` (config) with compact JSON reporting manufacturer `"Librevee"`, SKU (`H6072`/`H60B0`), and pixel count (`132` on H6072, `9` on H60B0).
+- **Pixel mapping:**
+  - **H6072 Lyra (patched):** 132 RGB pixels (`396 B`, top-to-bottom reversed when `ddp_reverse: true`, plus optional `4 B` `ww`/`cw` u16le if `400 B` sent) → direct `E0` + automatic `E4` `460800` baud.
+  - **H60B0 Uplighter (patched):** 8-LED side ring (`0..23`) + `PC6` ripple RGB (`24..26`, 9 standard RGB pixels = `27 B`) + optional `4 B` (`27..30`: `ripple_ww`, `ripple_cw`, `bottom_ww`, `bottom_cw` = `31 B`) → direct 35-byte `E0` + `E4` `460800` baud.
+  - **Stock controllers:** Automatically downsamples RGB to Razer `B0` (`<= 16` pts H6072, `<= 9` pts H60B0) once `E3` probing concludes.
+- **Safety:** Strictly enforces `stream_ready_()` (`writes_ready_() && light_.on`) so stray LAN UDP packets never turn on an off lamp, and never fires stock Razer fallback while `E3` probing is in flight.
 
 ---
 
@@ -196,7 +208,7 @@ Use this table to jump straight to the right file for any task:
 |---|---|---|
 | **Home Assistant lamp state, commands, services** | `custom_components/librevee/lamp.py`, `frames.py`, `models.py`, `services.yaml` | [`docs/lamps.md`](../lamps.md) |
 | **Encrypted ESPHome transport & UDP bypass** | `custom_components/librevee/esphome_transport.py`, `lan.py`, `config_flow.py` | [`docs/lamps.md`](../lamps.md) · [`docs/devices/esphome-lamps.md`](esphome-lamps.md) |
-| **35 fps H6072 / 50 fps H60B0 live animation engine** | `custom_components/librevee/stream_engine.py`, `effects/ws_api.py`, `preview.py` | [`docs/devices/effect-format.md`](effect-format.md) |
+| **35 fps H6072 / 50 fps H60B0 live animation & cross-room sync** | `custom_components/librevee/stream_engine.py`, `stream_sync.py`, `effects/ws_api.py`, `preview.py` | [`docs/lamps.md`](../lamps.md) · [`docs/devices/effect-format.md`](effect-format.md) |
 | **AI Look Builder & Palettes** | `custom_components/librevee/ai/`, `palettes/` | [`docs/ai-effects.md`](../ai-effects.md) · [`docs/palette-sources.md`](../palette-sources.md) |
 | **Lucent Light Card UI** | `custom_components/librevee/www/librevee-light-card.js` | [`docs/lamps.md`](../lamps.md) |
 | **Wi-Fi ESPHome C++ protocol core & adapter** | `components/librevee_lamp/lamp_core.h`, `librevee_lamp.cpp`, `boot_guard.cpp`, `flash_backup.cpp` | [`docs/devices/esphome-lamps.md`](esphome-lamps.md) |

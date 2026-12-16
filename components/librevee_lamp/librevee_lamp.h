@@ -71,6 +71,9 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_log_payloads(bool v) { this->log_payloads_ = v; }
   void set_lan_api_mode(core::LanApiMode mode) { this->lan_api_mode_ = mode; }
   void set_lan_api(bool v) { this->lan_api_mode_ = v ? core::LanApiMode::FULL : core::LanApiMode::DISABLED; }
+  void set_ddp_enabled(bool v) { this->ddp_enabled_ = v; }
+  void set_ddp_port(uint16_t v) { this->ddp_port_ = v; }
+  void set_ddp_reverse(bool v) { this->ddp_reverse_ = v; }
   void set_razer_lease_ms(uint32_t v) { this->razer_lease_ms_ = v; }
   void set_flash_backup(const std::string &token, uint16_t port, uint32_t window_ms) {
     this->flash_.configure(token, port, window_ms);
@@ -171,6 +174,13 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void lan_service_(socket::Socket *sock);
   void lan_handle_(const uint8_t *data, size_t len, const struct sockaddr_in &from);
   void lan_reply_(const char *text, size_t len, const struct sockaddr_in &from);
+
+  // DDP direct streaming receiver (UDP 4048)
+  void ddp_loop_(uint32_t now);
+  bool ddp_open_socket_();
+  void ddp_service_();
+  void ddp_handle_push_();
+
   bool writes_ready_() const;
   bool status_ready_() const;
   bool identity_ok_() const;
@@ -214,6 +224,9 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   std::string wifi_soft_{"9.00.01"};
   bool log_payloads_{false};
   core::LanApiMode lan_api_mode_{core::LanApiMode::DISABLED};
+  bool ddp_enabled_{false};
+  uint16_t ddp_port_{core::DDP_PORT_DEFAULT};
+  bool ddp_reverse_{true};
   bool probe_patched_{false};
   bool razer_direct_{true};
   uint32_t stream_lease_ms_{core::StreamPlanner::DEFAULT_LEASE_MS};
@@ -305,6 +318,12 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   bool multicast_joined_{false};
   uint32_t lan_retry_ms_{0};
   uint8_t lan_buf_[core::LanParser::MAX_DOCUMENT + 1];
+
+  // DDP receiver
+  core::DdpReceiver ddp_;
+  std::unique_ptr<socket::Socket> ddp_sock_;
+  uint32_t ddp_retry_ms_{0};
+  uint8_t ddp_buf_[core::DDP_MAX_DATAGRAM];
 
   // Publishing
   std::string last_version_;

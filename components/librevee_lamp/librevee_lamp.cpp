@@ -30,6 +30,7 @@ static constexpr size_t TX_QUEUE_MAX_ITEMS = 16;
 static constexpr size_t TX_QUEUE_MAX_BYTES = 4096;
 static constexpr size_t UART_BYTES_PER_LOOP = 512;
 static constexpr int LAN_DATAGRAMS_PER_LOOP = 4;
+static constexpr int DDP_DATAGRAMS_PER_LOOP = 6;
 
 // --- setup / loop ---------------------------------------------------------------------------
 
@@ -44,6 +45,7 @@ void LibreveeLamp::setup() {
   this->h6072_planner_.set_min_interval_ms(
       core::H6072StreamPlanner::min_interval_for_baud(core::BaudManager::BASE_BAUD));
   this->baud_.configure(this->fast_baud_);
+  this->ddp_.configure(this->profile_);
   if (this->link_ok_bs_ != nullptr)
     this->link_ok_bs_->publish_state(false);
   if (this->flash_ts_ != nullptr && this->flash_.configured())
@@ -80,6 +82,15 @@ void LibreveeLamp::dump_config() {
                 this->wifi_hard_.c_str(), this->wifi_soft_.c_str(), this->state_poll_ms_, lan_str,
                 YESNO(this->probe_patched_), YESNO(this->razer_direct_), this->stream_lease_ms_, this->fast_baud_,
                 this->flash_.configured() ? "configured" : "off", this->log_payloads_ ? "ON (private)" : "off");
+  if (this->ddp_enabled_) {
+    ESP_LOGCONFIG(TAG,
+                  "  DDP receiver: YES (UDP %u, reverse=%s, rx=%" PRIu32 " push=%" PRIu32 " bad=%" PRIu32
+                  " query=%" PRIu32 ")",
+                  this->ddp_port_, YESNO(this->ddp_reverse_), this->ddp_.rx, this->ddp_.push, this->ddp_.bad,
+                  this->ddp_.query);
+  } else {
+    ESP_LOGCONFIG(TAG, "  DDP receiver: off");
+  }
 }
 
 void LibreveeLamp::loop() {
@@ -91,6 +102,8 @@ void LibreveeLamp::loop() {
   this->run_handshake_(now);
   this->check_razer_lease_(now);
   this->update_link_(now);
+  if (this->ddp_enabled_)
+    this->ddp_loop_(now);
   this->run_patch_(now);
   this->run_zone_refresh_(now);
   if (this->lan_api_mode_ != core::LanApiMode::DISABLED)
@@ -710,6 +723,122 @@ void LibreveeLamp::lan_handle_(const uint8_t *data, size_t len, const struct soc
   }
 }
 
+// --- DDP direct streaming receiver (UDP 4048) -----------------------------------------------------
+
+bool LibreveeLamp::ddp_open_socket_() {
+  auto s = socket::socket_loop_monitored(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+  if (s == nullptr)
+    return false;
+  int enable = 1;
+  s->setsockopt(SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
+  struct sockaddr_storage addr;
+  socklen_t len =
+      socket::set_sockaddr(reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr), "0.0.0.0", this->ddp_port_);
+  if (len == 0 || s->setblocking(false) != 0 || s->bind(reinterpret_cast<struct sockaddr *>(&addr), len) != 0) {
+    ESP_LOGE(TAG, "Cannot bind DDP UDP %u (errno %d)", this->ddp_port_, errno);
+    return false;
+  }
+  this->ddp_sock_ = std::move(s);
+  return true;
+}
+
+void LibreveeLamp::ddp_loop_(uint32_t now) {
+  if (!this->network_up_)
+    return;
+  if (this->ddp_sock_ == nullptr) {
+    if (this->ddp_retry_ms_ != 0 && now - this->ddp_retry_ms_ < 10000)
+      return;
+    this->ddp_retry_ms_ = now == 0 ? 1 : now;
+    if (!this->ddp_open_socket_())
+      return;
+    ESP_LOGI(TAG, "DDP receiver listening on UDP %u (%s, reverse=%s)", this->ddp_port_, this->profile_->sku,
+             YESNO(this->ddp_reverse_));
+  }
+  this->ddp_service_();
+}
+
+void LibreveeLamp::ddp_service_() {
+  std::vector<uint8_t> reply;
+  for (int i = 0; i < DDP_DATAGRAMS_PER_LOOP; i++) {
+    struct sockaddr_storage from;
+    socklen_t from_len = sizeof(from);
+    ssize_t n = this->ddp_sock_->recvfrom(this->ddp_buf_, sizeof(this->ddp_buf_),
+                                          reinterpret_cast<struct sockaddr *>(&from), &from_len);
+    if (n <= 0)
+      return;
+    if (from.ss_family != AF_INET) {
+      this->ddp_.rx++;
+      this->ddp_.bad++;
+      continue;
+    }
+    reply.clear();
+    core::DdpReceiver::Result res = this->ddp_.feed(this->ddp_buf_, static_cast<size_t>(n), reply);
+    if (res == core::DdpReceiver::Result::QUERY_REPLY && !reply.empty()) {
+      this->ddp_sock_->sendto(reply.data(), reply.size(), 0, reinterpret_cast<struct sockaddr *>(&from), from_len);
+    } else if (res == core::DdpReceiver::Result::PUSH) {
+      this->ddp_handle_push_();
+    }
+  }
+}
+
+void LibreveeLamp::ddp_handle_push_() {
+  // Never wake or turn on an off lamp from stray UDP packets.
+  if (!this->stream_ready_())
+    return;
+  const uint8_t *buf = this->ddp_.frame_data();
+  size_t len = this->ddp_.frame_len();
+  if (len == 0)
+    return;
+  if (this->gate_.patched()) {
+    // If a stock Razer lease was somehow armed earlier, exit it before submitting E0 so
+    // check_razer_lease_() can never fire a delayed B1 00 exit mid-stream.
+    if (this->razer_active_ && this->gate_.stream_ok()) {
+      this->razer_active_ = false;
+      static const uint8_t EXIT[] = {0xBB, 0x00, 0x01, 0xB1, 0x00, 0x0B};
+      this->queue_(core::TX_RAZER, std::vector<uint8_t>(EXIT, EXIT + sizeof(EXIT)));
+    }
+    if (this->is_h6072_stream_()) {
+      core::H6072StreamFrame f;
+      if (core::ddp_to_h6072_stream(buf, len, this->ddp_reverse_, this->stream_lease_ms_, f))
+        this->submit_h6072_stream_(f);
+    } else if (this->is_h60b0_v2_stream_()) {
+      core::H60B0StreamFrameV2 f;
+      if (core::ddp_to_h60b0_stream_v2(buf, len, this->stream_lease_ms_, f))
+        this->submit_h60b0_stream_v2_(f);
+    } else if (this->gate_.stream_ok()) {
+      core::H60B0StreamFrameV2 v2;
+      if (core::ddp_to_h60b0_stream_v2(buf, len, this->stream_lease_ms_, v2)) {
+        core::StreamFrame f;
+        memcpy(f.ring, v2.ring, sizeof(f.ring));
+        f.ripple_a = v2.ripple_ww;
+        f.ripple_b = v2.ripple_cw;
+        f.warm = v2.bottom_ww;
+        f.cold = v2.bottom_cw;
+        this->submit_stream_(f);
+      }
+    }
+    return;
+  }
+  // When E3 probing is enabled, wait until the probe completes (patched or stock) before falling
+  // back to stock Razer so continuous DDP traffic at boot never arms razer_active_ prematurely.
+  if (this->probe_patched_ &&
+      (this->gate_.state() == core::PatchGate::State::UNKNOWN ||
+       this->gate_.state() == core::PatchGate::State::PROBING)) {
+    return;
+  }
+  // Stock controller fallback: downsample RGB pixels to a Razer B0 frame.
+  std::vector<uint8_t> pkt;
+  if (!core::ddp_to_razer_b0(buf, len, *this->profile_, this->ddp_reverse_, pkt))
+    return;
+  if (!this->razer_active_) {
+    static const uint8_t ENTER[] = {0xBB, 0x00, 0x01, 0xB1, 0x01, 0x0A};
+    this->queue_(core::TX_RAZER, std::vector<uint8_t>(ENTER, ENTER + sizeof(ENTER)));
+    this->razer_active_ = true;
+  }
+  this->last_razer_ms_ = millis();
+  this->queue_(core::TX_RAZER, std::move(pkt), /*latest_wins=*/true);
+}
+
 // --- presentation ---------------------------------------------------------------------------------
 
 void LibreveeLamp::publish_identity_() {
@@ -911,18 +1040,23 @@ void LibreveeLamp::publish_stats_(uint32_t now) {
   if (this->stats_ts_ == nullptr || now - this->last_stats_ms_ < 10000)
     return;
   this->last_stats_ms_ = now;
-  char text[232];
-  snprintf(text, sizeof(text),
-           "rx %" PRIu32 " badsum %" PRIu32 " badlen %" PRIu32 " tmo %" PRIu32 " junk %" PRIu32 " unk %" PRIu32
-           " (0x%02X) ign %" PRIu32 " bad %" PRIu32 " | tx %" PRIu32 " drop %" PRIu32 " | lan %" PRIu32 " bad %" PRIu32
-           " wr %" PRIu32 " rej %" PRIu32 " nr %" PRIu32 " | wake %" PRIu32 " | api rej %" PRIu32 " zone rej %" PRIu32
-           " mismatch %" PRIu32,
-           this->parser_.frames_ok, this->parser_.bad_checksum, this->parser_.bad_length, this->parser_.timeouts,
-           this->parser_.garbage_bytes, this->stats_.rx_unknown, this->stats_.last_unknown_cmd, this->stats_.rx_ignored,
-           this->stats_.rx_malformed, this->stats_.tx_frames, this->stats_.tx_dropped, this->stats_.lan_rx,
-           this->stats_.lan_bad, this->stats_.lan_writes, this->stats_.lan_rejected, this->stats_.lan_not_ready,
-           this->stats_.wake_requests, this->stats_.api_rejected, this->stats_.zone_rejected,
-           this->stats_.zone_mismatch);
+  char text[264];
+  int n = snprintf(text, sizeof(text),
+                   "rx %" PRIu32 " badsum %" PRIu32 " badlen %" PRIu32 " tmo %" PRIu32 " junk %" PRIu32 " unk %" PRIu32
+                   " (0x%02X) ign %" PRIu32 " bad %" PRIu32 " | tx %" PRIu32 " drop %" PRIu32 " | lan %" PRIu32
+                   " bad %" PRIu32 " wr %" PRIu32 " rej %" PRIu32 " nr %" PRIu32 " | wake %" PRIu32 " | api rej %" PRIu32
+                   " zone rej %" PRIu32 " mismatch %" PRIu32,
+                   this->parser_.frames_ok, this->parser_.bad_checksum, this->parser_.bad_length,
+                   this->parser_.timeouts, this->parser_.garbage_bytes, this->stats_.rx_unknown,
+                   this->stats_.last_unknown_cmd, this->stats_.rx_ignored, this->stats_.rx_malformed,
+                   this->stats_.tx_frames, this->stats_.tx_dropped, this->stats_.lan_rx, this->stats_.lan_bad,
+                   this->stats_.lan_writes, this->stats_.lan_rejected, this->stats_.lan_not_ready,
+                   this->stats_.wake_requests, this->stats_.api_rejected, this->stats_.zone_rejected,
+                   this->stats_.zone_mismatch);
+  if (this->ddp_enabled_ && n > 0 && static_cast<size_t>(n) < sizeof(text)) {
+    snprintf(text + n, sizeof(text) - static_cast<size_t>(n), " | ddp %" PRIu32 "/%" PRIu32, this->ddp_.push,
+             this->ddp_.bad);
+  }
   if (this->last_stats_ != text) {
     this->last_stats_ = text;
     this->stats_ts_->publish_state(text);

@@ -61,6 +61,9 @@ CONF_PERCENT = "percent"
 MODELS = ("h6072", "h60b0")
 CONF_LOG_PAYLOADS = "log_payloads"
 CONF_LAN_API = "lan_api"
+CONF_DDP = "ddp"
+CONF_DDP_PORT = "ddp_port"
+CONF_DDP_REVERSE = "ddp_reverse"
 CONF_RAZER_IDLE_TIMEOUT = "razer_idle_timeout"
 CONF_FLASH_BACKUP = "flash_backup"
 CONF_WINDOW = "window"
@@ -178,6 +181,8 @@ def _poll_interval(value):
 def _consume_sockets(config):
     if config[CONF_LAN_API] != "off":
         socket.consume_sockets(2, "librevee_lamp", socket.SocketType.UDP)(config)
+    if config[CONF_DDP]:
+        socket.consume_sockets(1, "librevee_lamp_ddp", socket.SocketType.UDP)(config)
     if CONF_FLASH_BACKUP in config:
         socket.consume_sockets(1, "librevee_lamp_backup", socket.SocketType.TCP_LISTEN)(config)
         socket.consume_sockets(1, "librevee_lamp_backup_client", socket.SocketType.TCP)(config)
@@ -193,6 +198,10 @@ def _check_options(config):
         raise cv.Invalid(
             f"{CONF_LAN_API} needs {CONF_BOOT_HANDSHAKE}: the controller identity and state "
             "are read through it before any write is accepted"
+        )
+    if config[CONF_LAN_API] != "off" and config[CONF_DDP_PORT] in (4001, 4003):
+        raise cv.Invalid(
+            f"{CONF_DDP_PORT} ({config[CONF_DDP_PORT]}) collides with {CONF_LAN_API} UDP ports 4001/4003"
         )
     if CONF_BOOT_GUARD in config and not CORE.is_rtl87xx:
         raise cv.Invalid(f"{CONF_BOOT_GUARD} needs an AmebaZ2 board (rtl87xx: RTL8720CF / RTL8720CM)")
@@ -243,6 +252,12 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_LOG_PAYLOADS, default=False): cv.boolean,
             # Stage 2. Off by default. Accepts off/false, stream_only, or full/true.
             cv.Optional(CONF_LAN_API, default="off"): _validate_lan_api,
+            # Direct DDP (Distributed Display Protocol, UDP :4048) receiver for WLED, Hyperion,
+            # SignalRGB, LedFX and xLights streaming without going through Home Assistant.
+            cv.Optional(CONF_DDP, default=False): cv.boolean,
+            cv.Optional(CONF_DDP_PORT, default=4048): cv.int_range(min=1024, max=65535),
+            # Defaults to true on H6072 (pixel 0 = top of bar) and false on H60B0.
+            cv.Optional(CONF_DDP_REVERSE): cv.boolean,
             cv.Optional(CONF_RAZER_IDLE_TIMEOUT, default="10s"): cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(min=TimePeriod(seconds=2), max=TimePeriod(minutes=2)),
@@ -304,6 +319,10 @@ async def to_code(config):
     cg.add(var.set_wifi_soft(config[CONF_WIFI_VERSION_SOFT]))
     cg.add(var.set_log_payloads(config[CONF_LOG_PAYLOADS]))
     cg.add(var.set_lan_api_mode(LAN_API_MODES[config[CONF_LAN_API]]))
+    ddp_reverse = config.get(CONF_DDP_REVERSE, config[CONF_MODEL] == "h6072")
+    cg.add(var.set_ddp_enabled(config[CONF_DDP]))
+    cg.add(var.set_ddp_port(config[CONF_DDP_PORT]))
+    cg.add(var.set_ddp_reverse(ddp_reverse))
     cg.add(var.set_razer_lease_ms(config[CONF_RAZER_IDLE_TIMEOUT]))
     cg.add(var.set_probe_patched_controller(config[CONF_PROBE_PATCHED_CONTROLLER]))
     cg.add(var.set_razer_direct(config[CONF_RAZER_DIRECT]))
