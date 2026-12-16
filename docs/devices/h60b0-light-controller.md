@@ -1,6 +1,6 @@
 # H60B0 Uplighter light controller
 
-**Observed** (static image, no device interaction): the 338,444-byte `GoveeHomeHard_H60B0_3.05.01_1.00.15` is the Freqchip light-controller application, not the Realtek Wi-Fi image. Function addresses below use the image's `0x01000000` memory base; offsets are from the start of this file. **Inferred:** the low-risk replacement path is to retain this controller and translate local commands through its UART, preserving its effects, power switching and motor sequencing.
+**Observed** (static analysis of the 338,444-byte `GoveeHomeHard_H60B0_3.05.01_1.00.15` Freqchip light-controller application plus full 1 MiB flash + 128 KiB ROM backup): function addresses below use the image's `0x01000000` memory base; offsets are from the start of this file. **Status update (2026-12-16):** Custom **`BootGuard + Patch 2 (v2)`** controller firmware built on this analysis ([`tools/controller_patch.py`](../../tools/controller_patch.py)) is now **live-verified on H60B0 hardware** (`v3` on Bank B, `0xD1000 = 0xFC`, golden stock `1.00.15` `v2` untouched on Bank A; see [`custom-controller-firmware.md`](custom-controller-firmware.md#17-h60b0-uplighter-bootguard--patch-2-v2-live-verified-2026-12-16) and [`lamp-firmware-architecture.md`](lamp-firmware-architecture.md)).
 
 ## 1. Image, chip and startup
 

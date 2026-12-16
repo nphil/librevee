@@ -4,6 +4,7 @@ Start with the [lighting handoff](../HANDOFF.md) for release status, evidence an
 
 | Document | Covers |
 | --- | --- |
+| [**Full Lamp Firmware & Platform Architecture**](lamp-firmware-architecture.md) | **Start here:** unified 4-chip architecture (H6072 & H60B0 Wi-Fi + lighting controllers), verified flash maps, `E0`–`E7` protocol, dual-layer A/B rollback, wireless flashing, and complete code/test map |
 | [`h6072-wifi.md`](h6072-wifi.md) | H6072 Lyra, Wi-Fi chip (RTL8720CF): UART link to the light controller, pins, LAN API, cloud, Bluetooth, update path, what an ESPHome component needs |
 | [`h60b0-wifi.md`](h60b0-wifi.md) | H60B0 Uplighter, Wi-Fi chip (RTL8720CM, Matter 1.3): the same, plus the Matter data and the flash map |
 | [`h6072-light-controller.md`](h6072-light-controller.md) | H6072 Lyra light controller (Freqchip FR801xH BLE SoC, 512 KiB flash): 132 RGB LEDs on PB6, 8-segment cap, 20 kHz dual white PWM on PC2/PC3, 2000–9000 K mixer, RF receiver on PD7, PD0/PD1 UART, plain BLE & OTA |
