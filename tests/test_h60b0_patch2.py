@@ -294,15 +294,17 @@ class PureH60B0StreamTest(unittest.TestCase):
         half = full.with_brightness(50)
         ring_f, rip_f, rww_f, rcw_f, bww_f, bcw_f = render_h60b0_stream_frame(full, 0.0)
         ring_h, rip_h, rww_h, rcw_h, bww_h, bcw_h = render_h60b0_stream_frame(half, 0.0)
-        self.assertEqual(tuple(ring_f[:3]), (200, 100, 40))
-        self.assertEqual(tuple(ring_h[:3]), (100, 50, 20))
-        self.assertEqual(rip_f, (100, 200, 50))
-        self.assertEqual(rip_h, (50, 100, 25))
-        self.assertEqual(bww_f, 255)
-        self.assertAlmostEqual(bww_h, 128, delta=1)
-        self.assertAlmostEqual(rww_h, round(rww_f * 0.5), delta=1)
-        self.assertAlmostEqual(rcw_h, round(rcw_f * 0.5), delta=1)
-        self.assertAlmostEqual(bcw_h, round(bcw_f * 0.5), delta=1)
+        # Controller caps by hand: ring (200,100,40) -> (88,44,17) per pixel; ripple (100,200,50) -> (58,116,29);
+        # bottom pair 255+128 -> 169+85; ripple zone 1021 > 512 scales it; PSU total 1524 > 1024 scales all
+        # by 1024/1524: ring (59,29,11), ripple (19,38,9), bottom 113/57. Brightness then scales linearly.
+        self.assertEqual(tuple(ring_f[:3]), (59, 29, 11))
+        self.assertEqual(tuple(ring_h[:3]), (30, 15, 6))
+        self.assertEqual(rip_f, (19, 38, 9))
+        self.assertEqual(rip_h, (10, 19, 5))
+        self.assertEqual((bww_f, bcw_f), (113, 57))
+        self.assertEqual((bww_h, bcw_h), (57, 29))
+        self.assertEqual((rww_f, rcw_f), (68, 16))
+        self.assertEqual((rww_h, rcw_h), (34, 8))
 
         # Preview for H60B0 (num_pixels=8) includes 8 ring colors, ripple hex list, and 4 white blend keys
         prev_still = render_stream_preview_frames(full, num_pixels=8)
@@ -787,13 +789,16 @@ class H60B0Patch2IntegrationTest(PlatformTestCase):
             ring = base64.b64decode(frame["pixels_b64"])
             self.assertEqual(len(ring), 24)
             # CRITICAL: H60B0 ring is NOT reversed (pixel 0 = red, pixel 7 = blue!)
-            self.assertEqual(tuple(ring[:3]), (255, 0, 0))
-            self.assertEqual(tuple(ring[-3:]), (0, 0, 255))
-            self.assertEqual((frame["ripple_r"], frame["ripple_g"], frame["ripple_b"]), (0, 255, 100))
-            self.assertEqual(frame["ripple_ww"], round(0.30 * 255))
+            # Firmware caps (ring 150, ripple 204, zone 512, then the 1024 PSU budget; E7 off) scale the
+            # frame by 1024/1276 (ring 509 + ripple RGB 394 + ripple white 116 + bottom 257 units):
+            # ring 150 -> 120, ripple (0,255,100) -> (0,90,35), whites 76/102/26 -> 46/81/20.
+            self.assertEqual(tuple(ring[:3]), (120, 0, 0))
+            self.assertEqual(tuple(ring[-3:]), (0, 0, 120))
+            self.assertEqual((frame["ripple_r"], frame["ripple_g"], frame["ripple_b"]), (0, 90, 35))
+            self.assertEqual(frame["ripple_ww"], 46)
             self.assertEqual(frame["ripple_cw"], 0)
-            self.assertEqual(frame["bottom_ww"], round(0.40 * 255))
-            self.assertEqual(frame["bottom_cw"], round(0.10 * 255))
+            self.assertEqual(frame["bottom_ww"], 81)
+            self.assertEqual(frame["bottom_cw"], 20)
 
             # Adjusting motor via set_motor does NOT stop the active stream!
             await lamp.async_set_motor("reverse", speed_hz=45)

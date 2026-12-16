@@ -208,6 +208,18 @@ class EngineTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine.photo_palette(b"not an image")
 
+    def test_photo_palette_refuses_oversized_input_before_decoding(self) -> None:
+        from unittest.mock import patch
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 40), (200, 30, 40)).save(buf, "PNG")
+        with patch.object(engine, "PHOTO_MAX_BYTES", 10), self.assertRaisesRegex(ValueError, "too large"):
+            engine.photo_palette(buf.getvalue())
+        with patch.object(engine, "PHOTO_MAX_PIXELS", 100), self.assertRaisesRegex(ValueError, "too many pixels"):
+            engine.photo_palette(buf.getvalue())
+
 
 class ThemesTest(unittest.TestCase):
     def test_windows(self) -> None:

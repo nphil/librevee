@@ -7,6 +7,7 @@ import base64
 from dataclasses import dataclass
 import json
 import socket
+import time
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -180,6 +181,7 @@ class TestEsphomeLampTransport(LampTestCase):
         *,
         udp_stream: bool = True,
         udp_port: int = 4003,
+        min_interval: float | None = 0.01,  # None: the transport's own default pacing
     ) -> tuple[LibreveeLamp, _FakeApiClient]:
         looks = LooksStore(self.hass)
         await looks.async_load()
@@ -199,7 +201,7 @@ class TestEsphomeLampTransport(LampTestCase):
             },
             auto_fetch_scenes=False,
             esphome_kwargs={
-                "min_interval": 0.01,
+                **({} if min_interval is None else {"min_interval": min_interval}),
                 "udp_port": udp_port,
                 "client_factory": self._client_factory,
                 "reconnect_factory": _FakeReconnect,
@@ -309,6 +311,80 @@ class TestEsphomeLampTransport(LampTestCase):
             await lamp.async_turn_off()
             await lamp.drain(2.0)
             self.assertEqual(client.calls, [("lamp_turn", {"power": False})])
+        finally:
+            await lamp.async_stop()
+
+    async def test_commands_queued_while_the_lamp_is_away_expire_and_state_resyncs(self) -> None:
+        lamp, client = await self._make_esphome_lamp()
+        try:
+            client.push_state(5, False)
+            self.assertFalse(lamp.connected)
+            client.calls.clear()
+            with patch("custom_components.librevee.esphome_transport.QUEUE_TTL_S", 0.2):
+                await lamp.async_turn_on(brightness_pct=75, rgb=(10, 20, 30))
+                self.assertIs(lamp.state.power, True)  # optimistic, until the lamp says otherwise
+                await asyncio.sleep(0.4)
+                client.push_state(5, True)  # the lamp is back
+                await lamp.drain(2.0)
+            names = [name for name, _ in client.calls]
+            self.assertNotIn("lamp_turn", names)
+            self.assertNotIn("lamp_brightness", names)
+            self.assertNotIn("lamp_colorwc", names)
+            self.assertIn("lamp_request_state", names)  # it asked the lamp instead
+            client.push_state(1, json.dumps({"onOff": 0, "brightness": 40, "color": {"r": 255, "g": 200, "b": 100}, "colorTemInKelvin": 0}))
+            self.assertIs(lamp.state.power, False)
+            self.assertEqual(lamp.state.brightness, 40)
+        finally:
+            await lamp.async_stop()
+
+    async def test_a_started_batch_is_never_expired(self) -> None:
+        lamp, client = await self._make_esphome_lamp(min_interval=0.3)
+        try:
+            client.calls.clear()
+            with patch("custom_components.librevee.esphome_transport.QUEUE_TTL_S", 0.5):
+                await lamp.async_send_frames([fr.gradient(bool(i % 2)) for i in range(30)])
+                await lamp.drain(4.0)
+            self.assertEqual(sum(len(c["commands"]) for n, c in client.calls if n == "lamp_pt_real"), 30)
+        finally:
+            await lamp.async_stop()
+
+    async def test_a_refused_action_reaches_the_caller_and_warns_once(self) -> None:
+        from homeassistant.exceptions import HomeAssistantError
+
+        lamp, client = await self._make_esphome_lamp()
+        try:
+
+            async def refuse(service: Any, data: dict[str, Any]) -> None:
+                raise OSError("link reset")
+
+            client.execute_service = refuse
+            with self.assertLogs("custom_components.librevee.esphome_transport", "WARNING") as logs:
+                for _ in range(2):
+                    with self.assertRaisesRegex(HomeAssistantError, "did not take the command"):
+                        await lamp.async_turn_on(brightness_pct=50)
+            self.assertEqual(len([r for r in logs.records if "action lamp_" in r.getMessage()]), 1)
+        finally:
+            await lamp.async_stop()
+
+    async def test_light_on_with_brightness_and_colour_is_out_within_the_budget(self) -> None:
+        """Measured: three commands used to leave 0/150/300 ms apart; now 0/40/80 ms."""
+        lamp, client = await self._make_esphome_lamp(min_interval=None)
+        try:
+            sent: list[float] = []
+            real = client.execute_service
+
+            async def stamped(service: Any, data: dict[str, Any]) -> None:
+                sent.append(time.monotonic())
+                await real(service, data)
+
+            client.execute_service = stamped
+            client.calls.clear()
+            await asyncio.sleep(0.2)  # let the transport's idle clock settle
+            start = time.monotonic()
+            await lamp.async_turn_on(brightness_pct=75, rgb=(10, 20, 30))
+            self.assertEqual([n for n, _ in client.calls], ["lamp_turn", "lamp_brightness", "lamp_colorwc"])
+            self.assertLess(sent[0] - start, 0.1)  # no dead time before the first command
+            self.assertLess(sent[-1] - start, 0.25)  # was about 0.30 s
         finally:
             await lamp.async_stop()
 

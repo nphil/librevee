@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 
 from ..ai import DATA_KEY as AI_KEY, AiError
-from ..ai.ws_api import _fail, _lamp
+from ..ai.ws_api import _authorized_lamp, _fail
 from ..effects import encoder
 from ..stream_engine import HD_MOTIONS
 from . import DATA_KEY, SOURCES
@@ -78,7 +78,7 @@ async def ws_search(hass: HomeAssistant, connection: websocket_api.ActiveConnect
 @websocket_api.async_response
 async def ws_apply(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
         result = await hass.data[DATA_KEY].async_apply(lamp, hass.data[AI_KEY], msg)
     except AiError as err:
         _fail(connection, msg["id"], err)

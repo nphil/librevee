@@ -32,7 +32,12 @@ from custom_components.librevee.const import (
     SIGNAL_DEVICE_NEW,
     SIGNAL_DEVICE_UPDATE,
 )
-from custom_components.librevee.hub import LibreveeHub, LibreveeOtaView
+from custom_components.librevee.hub import (
+    MAX_OTA_BODY_BYTES,
+    LibreveeHub,
+    LibreveeOtaView,
+    _SessionRefused,
+)
 from custom_components.librevee.light import LibreveeNightLight
 from custom_components.librevee.protocol import (
     MQTT_CONNACK,
@@ -56,6 +61,20 @@ from tests.test_protocol import (
     build_qcloud_connect_packet,
     build_subscribe_packet,
 )
+
+
+def _ota_request(hass: Any, body: bytes, content_length: int | None = None) -> Any:
+    """A POST /ota request whose body streams in 4 KiB pieces, as aiohttp delivers it."""
+
+    async def iter_chunked(size: int) -> Any:
+        for i in range(0, len(body), size):
+            yield body[i : i + size]
+
+    req = MagicMock(spec=web.Request)
+    req.app = {"hass": hass}
+    req.content_length = content_length
+    req.content = SimpleNamespace(iter_chunked=iter_chunked)
+    return req
 
 
 class _FakeHttp:
@@ -402,16 +421,15 @@ class TestLibreveeHubEndToEnd(unittest.IsolatedAsyncioTestCase):
         await hub.async_start()
         try:
             view = LibreveeOtaView()
-            req = MagicMock(spec=web.Request)
-            req.app = {"hass": hass}
-            req.text = AsyncMock(
-                return_value=json.dumps(
+            req = _ota_request(
+                hass,
+                json.dumps(
                     {
                         "sku": "H7131",
                         "wifiVersionHard": "1.02.00",
                         "wifiVersionSoft": "1.00.30",
                     }
-                )
+                ).encode(),
             )
             resp = await view.post(req)
             self.assertEqual(resp.status, 200)
@@ -454,6 +472,25 @@ class TestLibreveeHubEndToEnd(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(hub.get_staged_ota_bytes("H7131_TEST.bin"))
                 resp3 = await view.post(req)
                 self.assertFalse(json.loads(resp3.text)["checkVersion"]["needUpdate"])
+        finally:
+            await hub.async_stop()
+
+    async def test_ota_view_refuses_a_body_bigger_than_the_cap(self) -> None:
+        hass = _FakeHass()
+        hub = LibreveeHub(hass, enable_mqtt_hub=False, enable_ota_endpoint=True)  # type: ignore[arg-type]
+        await hub.async_start()
+        try:
+            view = LibreveeOtaView()
+            big = b'{"sku":"' + b"A" * (MAX_OTA_BODY_BYTES + 10) + b'"}'
+            # honest Content-Length: refused before any body is read
+            resp = await view.post(_ota_request(hass, big, content_length=len(big)))
+            self.assertEqual(resp.status, 413)
+            # no Content-Length (chunked): refused once the stream passes the cap
+            resp = await view.post(_ota_request(hass, big))
+            self.assertEqual(resp.status, 413)
+            # a normal check still works afterwards
+            ok = await view.post(_ota_request(hass, b'{"sku":"H7131"}'))
+            self.assertEqual(ok.status, 200)
         finally:
             await hub.async_stop()
 
@@ -541,6 +578,60 @@ class TestLibreveeHubEndToEnd(unittest.IsolatedAsyncioTestCase):
                 resources.updated[0],
                 ("id_1", {"url": f"{CARD_URL}?v=0.2.0"}),
             )
+
+
+class TestBrokerSessions(unittest.TestCase):
+    """The broker has no passwords: an established heater session must not be taken over."""
+
+    DEVICE = "A5:3F:60:74:F4:2E:4D:C2"
+
+    def setUp(self) -> None:
+        self.hub = LibreveeHub(_FakeHass(), enable_mqtt_hub=False)  # type: ignore[arg-type]
+        patcher = patch("custom_components.librevee.hub.async_dispatcher_send")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _writer(self) -> MagicMock:
+        writer = MagicMock()
+        writer.is_closing.return_value = False
+        return writer
+
+    def _status(self, writer: MagicMock, ip: str, device: str | None = None) -> str | None:
+        payload = json.dumps({"device": device or self.DEVICE, "sku": "H7131", "state": {"onOff": 1}})
+        return self.hub._handle_ga_publish(
+            payload_bytes=payload.encode(),
+            writer=writer,
+            peer_ip=ip,
+            client_id="c",
+            topic_hash="h",
+            gd_topic="GD/h",
+            ga_topic="GA/h",
+            current_device_id=None,
+        )
+
+    def test_another_address_cannot_take_a_live_session(self) -> None:
+        heater, intruder = self._writer(), self._writer()
+        self._status(heater, "192.0.2.10")
+        with self.assertRaises(_SessionRefused):
+            self._status(intruder, "192.0.2.99")
+        heater.close.assert_not_called()
+        self.assertIs(self.hub.devices[self.DEVICE].writer, heater)
+        self.assertEqual(self.hub.devices[self.DEVICE].device_ip, "192.0.2.10")
+
+    def test_same_address_reconnects_and_a_silent_session_can_move(self) -> None:
+        first, second, third = self._writer(), self._writer(), self._writer()
+        self._status(first, "192.0.2.10")
+        self._status(second, "192.0.2.10")  # the heater came back: the old socket is dropped
+        first.close.assert_called_once()
+        self.hub.devices[self.DEVICE].last_seen -= 1000  # silent for longer than the client timeout
+        self._status(third, "192.0.2.20")  # it has a new address
+        self.assertIs(self.hub.devices[self.DEVICE].writer, third)
+
+    def test_unknown_device_ids_are_capped(self) -> None:
+        writer = self._writer()
+        for i in range(40):
+            self._status(writer, "192.0.2.50", device=f"dev-{i}")
+        self.assertEqual(len(self.hub.devices), 16)
 
 
 if __name__ == "__main__":

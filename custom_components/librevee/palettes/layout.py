@@ -152,9 +152,23 @@ def palette_to_stream_spec(
     if reverse:
         work = [(1.0 - p, c) for p, c in reversed(work)]
 
-    if rotate:
+    if rotate and (rotate % 8):
         shift = (rotate % 8) / 8.0
-        work = sorted((((p + shift) % 1.0, c) for p, c in work), key=lambda item: item[0])
+        # Wrap the colour curve round the bar: each stop moves on by `shift`; the stretch that leaves
+        # the far end re-enters at the near end (so the ramp survives and the seam is where the
+        # palette's own ends meet). Room is kept for the two edge stops.
+        if len(work) > STREAM_MAX_STOPS - 2:
+            work = [(i / (STREAM_MAX_STOPS - 3), sample(work, i / (STREAM_MAX_STOPS - 3))) for i in range(STREAM_MAX_STOPS - 2)]
+        moved = sorted(
+            ((((p + shift) % 1.0) if p + shift > 1.0 else p + shift, p + shift > 1.0, c) for p, c in work),
+            key=lambda item: (item[0], 0 if item[1] else 1),
+        )
+        edge = sample(work, 1.0 - shift)
+        work = [(p, c) for p, _, c in moved]
+        if work[0][0] > 0.0:
+            work.insert(0, (0.0, edge))
+        if work[-1][0] < 1.0:
+            work.append((1.0, edge))
 
     formatted_stops: list[dict[str, Any]] = []
     for pos, rgb in work:

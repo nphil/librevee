@@ -6,8 +6,10 @@ from typing import Any
 
 import voluptuous as vol
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 
 from ..const import (
@@ -32,15 +34,53 @@ def _manager(hass: HomeAssistant) -> AiManager:
     return hass.data[DATA_KEY]
 
 
-def _lamp(hass: HomeAssistant, entity_id: str) -> LibreveeLamp:
+def _lamp_of(hass: HomeAssistant, entity_id: str) -> LibreveeLamp:
     entry = er.async_get(hass).async_get(entity_id)
     config_entry = hass.config_entries.async_get_entry(entry.config_entry_id) if entry else None
     lamp = getattr(config_entry, "runtime_data", None) if config_entry else None
     if entry is None or entry.platform != DOMAIN or not isinstance(lamp, LibreveeLamp):
         raise AiError("not_found", f"{entity_id} is not a Librevee lamp light")
+    return lamp
+
+
+def _lamp(hass: HomeAssistant, entity_id: str) -> LibreveeLamp:
+    lamp = _lamp_of(hass, entity_id)
     if lamp.model.basic:
         raise AiError("unsupported_lamp", f"{lamp.sku} is an untested model: only power, brightness and colour work")
     return lamp
+
+
+def _authorize(connection: websocket_api.ActiveConnection, lamp: LibreveeLamp, entity_id: str, policy: str) -> None:
+    """The calling user needs `policy` on the lamp's light entity, as for the light's own services."""
+    target = lamp.primary_entity_id or entity_id
+    if not connection.user.permissions.check_entity(target, policy):
+        raise Unauthorized(entity_id=target, permission=policy)
+
+
+def _authorized_lamp(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    entity_id: str,
+    policy: str = POLICY_CONTROL,
+) -> LibreveeLamp:
+    lamp = _lamp(hass, entity_id)
+    _authorize(connection, lamp, entity_id, policy)
+    return lamp
+
+
+def authorize_entities(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    entity_ids: list[str],
+    policy: str = POLICY_CONTROL,
+) -> None:
+    """Check `policy` on every named lamp (any model); names that are no lamp are left to the caller's own error."""
+    for entity_id in entity_ids:
+        try:
+            lamp = _lamp_of(hass, entity_id)
+        except AiError:
+            continue
+        _authorize(connection, lamp, entity_id, policy)
 
 
 def _fail(connection: websocket_api.ActiveConnection, msg_id: int, err: AiError) -> None:
@@ -65,7 +105,7 @@ def ws_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
 @websocket_api.async_response
 async def ws_themes(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"], POLICY_READ)
         themes = await _manager(hass).async_themes(lamp)
     except AiError as err:
         _fail(connection, msg["id"], err)
@@ -97,7 +137,7 @@ async def ws_themes(hass: HomeAssistant, connection: websocket_api.ActiveConnect
 async def ws_generate(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
         ids = [msg["entity_id"], *(e for e in msg["entity_ids"] if e != msg["entity_id"])]
-        lamps = {entity_id: _lamp(hass, entity_id) for entity_id in ids}
+        lamps = {entity_id: _authorized_lamp(hass, connection, entity_id) for entity_id in ids}
         result = await _manager(hass).async_generate(lamps, msg)
     except AiError as err:
         _fail(connection, msg["id"], err)
@@ -118,7 +158,7 @@ async def ws_generate(hass: HomeAssistant, connection: websocket_api.ActiveConne
 async def ws_apply(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
         ids = [msg["entity_id"], *(e for e in msg["entity_ids"] if e != msg["entity_id"])]
-        lamps = {entity_id: _lamp(hass, entity_id) for entity_id in ids}
+        lamps = {entity_id: _authorized_lamp(hass, connection, entity_id) for entity_id in ids}
         result = await _manager(hass).async_apply_spec(lamps, msg)
     except AiError as err:
         _fail(connection, msg["id"], err)
@@ -138,7 +178,8 @@ async def ws_apply(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
 @websocket_api.async_response
 async def ws_save(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
-        result = await _manager(hass).async_save_spec(_lamp(hass, msg["entity_id"]), msg["name"], msg["spec"], msg["kind"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
+        result = await _manager(hass).async_save_spec(lamp, msg["name"], msg["spec"], msg["kind"])
     except AiError as err:
         _fail(connection, msg["id"], err)
         return
@@ -151,6 +192,9 @@ async def ws_save(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
 @websocket_api.async_response
 async def ws_revert(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
+        undo = _manager(hass)._undo.get(msg["undo_token"])
+        for lamp, *_rest in undo.lamps if undo is not None else ():
+            _authorize(connection, lamp, "", POLICY_CONTROL)
         await _manager(hass).async_revert(msg["undo_token"])
     except AiError as err:
         _fail(connection, msg["id"], err)

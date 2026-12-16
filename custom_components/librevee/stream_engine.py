@@ -13,6 +13,7 @@ import asyncio
 import colorsys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import logging
 import math
 from typing import TYPE_CHECKING, Any
@@ -389,6 +390,14 @@ def _sample_stops(stops: tuple[StreamStop, ...], u: float, smooth: bool) -> tupl
     return float(c[0]), float(c[1]), float(c[2])
 
 
+def _step_u(stops: tuple[StreamStop, ...], band_pos: int, bands: int, smooth: bool) -> float:
+    """Where `step` samples band `band_pos`: on its own stop when there is one band per stop, so
+    unevenly spaced stops still show exactly the requested colours; else evenly across the ramp."""
+    if bands == len(stops):
+        return stops[band_pos].pos
+    return band_pos / max(1, bands - 1) if smooth else (band_pos + 0.5) / bands
+
+
 def _is_looped(stops: tuple[StreamStop, ...]) -> bool:
     if len(stops) < 2:
         return True
@@ -447,7 +456,149 @@ def shift_spec_hue(spec: StreamSpec, hue_shift_deg: float) -> StreamSpec:
     return replace(spec, stops=shifted_stops, ripple_color=shifted_ripple)
 
 
+# -- Controller limits, mirrored so the brightness slider stays honest -------------------------
+# Every E0 frame is clamped twice with the same integer maths: by the ESPHome builder
+# (`build_h6072_stream_payload` / `build_h60b0_stream_v2_payload` in `components/librevee_lamp/lamp_core.h`)
+# and by the controller patch (`tools/controller_patch_h6072.py`, `tools/controller_patch.py` `Lcmd_e0`).
+# Scaling brightness BEFORE those clamps made the slider dead wherever a clamp bit (an H60B0 white ring
+# pixel reaches its cap at 20% brightness). The lamp path therefore renders at 100%, applies the clamps
+# exactly as the firmware does, and only then scales by brightness: 100% is byte-identical to what the
+# controller produces, and every lower setting is linear below it (so the firmware clamps never act again).
+H6072_RGB_PIXEL_CAP = 490  # per-pixel R+G+B
+H6072_WHITE_SUM_CAP = 3118  # warm + cold PWM (each channel is capped at WHITE_CH_CAP)
+H6072_PSU_CAP_UNITS = 1024  # rgb load (rgb_total / (132 * 490)) + white load (sum / 3118), in 1/1024
+H60B0_RING_PIXEL_CAP = 150  # per ring pixel R+G+B (stock Board[1] ch[0] limiter)
+H60B0_RING_TOTAL_MAX = H60B0_NUM_PIXELS * H60B0_RING_PIXEL_CAP
+H60B0_RIPPLE_RGB_CAP = 204  # ripple R+G+B (stock Board[1] ch[1] limiter)
+H60B0_WHITE_PAIR_MAX = 255  # warm + cold of the ripple pair and of the bottom pair
+H60B0_ZONE_UNIT_MAX = 512  # hybrid ripple RGB + white, in 1/512 units
+H60B0_PSU_CAP_UNITS = 1024  # ring + ripple RGB + ripple white + bottom, 512-unit zones; 100% budget
+H60B0_BUDGET_MIN_PCT = 100
+H60B0_BUDGET_MAX_PCT = 150  # opt-in `E7` power budget
+
+
+@lru_cache(maxsize=128)
+def _brightness_lut(pct: int) -> bytes:
+    f = pct / 100.0
+    return bytes(int(v * f + 0.5) for v in range(256))
+
+
+def _cap_pixel_sums(px: bytes, cap: int) -> tuple[bytearray, int]:
+    """Scale each RGB pixel whose channel sum exceeds `cap` down by ratio (integer floor, as the firmware)."""
+    out = bytearray(px)
+    for i in range(0, len(px), 3):
+        r = px[i]
+        g = px[i + 1]
+        b = px[i + 2]
+        s = r + g + b
+        if s > cap:
+            out[i] = r * cap // s
+            out[i + 1] = g * cap // s
+            out[i + 2] = b * cap // s
+    return out, sum(out)
+
+
+def _limit_pair(a: int, b: int) -> tuple[int, int]:
+    s = a + b
+    if s > H60B0_WHITE_PAIR_MAX:
+        return a * H60B0_WHITE_PAIR_MAX // s, b * H60B0_WHITE_PAIR_MAX // s
+    return a, b
+
+
+def h6072_controller_limits(pixels: bytes, ww: int, cw: int) -> tuple[bytes, int, int]:
+    """The H6072 frame exactly as the controller outputs it: white caps, per-pixel cap, combined PSU cap."""
+    w_warm = min(ww, WHITE_CH_CAP)
+    w_cold = min(cw, WHITE_CH_CAP)
+    w_sum = w_warm + w_cold
+    if w_sum > H6072_WHITE_SUM_CAP:
+        w_warm = w_warm * H6072_WHITE_SUM_CAP // w_sum
+        w_cold = w_cold * H6072_WHITE_SUM_CAP // w_sum
+    out, rgb_total = _cap_pixel_sums(pixels, H6072_RGB_PIXEL_CAP)
+    rgb_max = max(1, len(pixels) // 3) * H6072_RGB_PIXEL_CAP
+    total = (rgb_total << 10) // rgb_max + ((w_warm + w_cold) << 10) // H6072_WHITE_SUM_CAP
+    if total > H6072_PSU_CAP_UNITS:
+        w_warm = (w_warm << 10) // total
+        w_cold = (w_cold << 10) // total
+        out = out.translate(bytes((v << 10) // total for v in range(256)))
+    return bytes(out), w_warm, w_cold
+
+
+def h60b0_controller_limits(
+    ring: bytes, ripple: Rgb, rww: int, rcw: int, bww: int, bcw: int, budget_pct: int = H60B0_BUDGET_MIN_PCT
+) -> tuple[bytes, Rgb, int, int, int, int]:
+    """The H60B0 frame exactly as the controller outputs it (zone caps, 512-unit zones, PSU budget)."""
+    ring_c, ring_sum = _cap_pixel_sums(ring, H60B0_RING_PIXEL_CAP)
+    rr, rg, rb = ripple
+    rip_sum = rr + rg + rb
+    if rip_sum > H60B0_RIPPLE_RGB_CAP:
+        rr = rr * H60B0_RIPPLE_RGB_CAP // rip_sum
+        rg = rg * H60B0_RIPPLE_RGB_CAP // rip_sum
+        rb = rb * H60B0_RIPPLE_RGB_CAP // rip_sum
+        rip_sum = rr + rg + rb
+    rww, rcw = _limit_pair(rww, rcw)
+    w_rip_rgb = (rip_sum << 9) // H60B0_RIPPLE_RGB_CAP
+    w_rip_w = ((rww + rcw) << 9) // H60B0_WHITE_PAIR_MAX
+    zone = w_rip_rgb + w_rip_w
+    if zone > H60B0_ZONE_UNIT_MAX:
+        rr = (rr << 9) // zone
+        rg = (rg << 9) // zone
+        rb = (rb << 9) // zone
+        rip_sum = rr + rg + rb
+        rww = (rww << 9) // zone
+        rcw = (rcw << 9) // zone
+        w_rip_rgb = (rip_sum << 9) // H60B0_RIPPLE_RGB_CAP
+        w_rip_w = ((rww + rcw) << 9) // H60B0_WHITE_PAIR_MAX
+    bww, bcw = _limit_pair(bww, bcw)
+    pct = max(H60B0_BUDGET_MIN_PCT, min(H60B0_BUDGET_MAX_PCT, int(budget_pct)))
+    psu = (pct << 10) // 100
+    w_ring = (ring_sum << 9) // H60B0_RING_TOTAL_MAX
+    w_bottom = ((bww + bcw) << 9) // H60B0_WHITE_PAIR_MAX
+    total = w_ring + w_rip_rgb + w_rip_w + w_bottom
+    if total > psu:
+        ring_c = ring_c.translate(bytes(v * psu // total for v in range(256)))
+        rr, rg, rb = rr * psu // total, rg * psu // total, rb * psu // total
+        rww, rcw = rww * psu // total, rcw * psu // total
+        bww, bcw = bww * psu // total, bcw * psu // total
+    return bytes(ring_c), (rr, rg, rb), rww, rcw, bww, bcw
+
+
 def render_stream_frame(
+    spec: StreamSpec,
+    t_s: float,
+    *,
+    mic_level: int = 0,
+    mic_peak: int = 0,
+    mic_beat: bool = False,
+    num_pixels: int = DEFAULT_NUM_PIXELS,
+    phase_offset: float = 0.0,
+    hue_shift_deg: float = 0.0,
+    limits: bool = True,
+) -> tuple[bytes, int, int]:
+    """Render one frame: `(pixels_rgb_bytes (num_pixels*3), ww_0_2399, cw_0_2399)`.
+
+    `limits=True` (the lamp path) returns the bytes the controller would output at 100%, scaled linearly
+    by `spec.brightness`. `limits=False` (card preview) returns the intended colours, brightness applied
+    before any clamp.
+    """
+    if not limits:
+        return _render_stream_raw(
+            spec, t_s, mic_level=mic_level, mic_peak=mic_peak, mic_beat=mic_beat,
+            num_pixels=num_pixels, phase_offset=phase_offset, hue_shift_deg=hue_shift_deg,
+        )
+    pct = spec.brightness
+    pixels, ww, cw = _render_stream_raw(
+        spec if pct >= 100 else replace(spec, brightness=100), t_s, mic_level=mic_level, mic_peak=mic_peak,
+        mic_beat=mic_beat, num_pixels=num_pixels, phase_offset=phase_offset, hue_shift_deg=hue_shift_deg,
+    )
+    pixels, ww, cw = h6072_controller_limits(pixels, ww, cw)
+    if pct < 100:
+        f = pct / 100.0
+        pixels = pixels.translate(_brightness_lut(pct))
+        ww, cw = int(ww * f + 0.5), int(cw * f + 0.5)
+    return pixels, ww, cw
+
+
+def _render_stream_raw(
     spec: StreamSpec,
     t_s: float,
     *,
@@ -532,20 +683,26 @@ def render_stream_frame(
     elif motion == "chase":
         pulses = 3
         head_base = (t * spd * 0.45 + po) % 1.0
+        # The colour drift runs on unwrapped time: hanging it off `head_base` made the whole bar jump a
+        # quarter palette every time the pulses completed a lap.
+        colour_drift = ((t * spd * 0.45 + po) * 0.25) % 1.0
+        # Both glow lobes end in a cliff; shift them so they reach 0 exactly at their cutoff.
+        tail_edge = math.exp(-0.16 * 24.0)
+        lead_edge = math.exp(-0.02 * 60.0)
         for i in range(n):
             u = i / denom
-            r, g, b = _sample_cyclic(stops, u - head_base * 0.25, smooth, looped)
+            r, g, b = _sample_cyclic(stops, u - colour_drift, smooth, looped)
             best = 0.0
             for k in range(pulses):
                 center = (head_base + k / pulses) % 1.0
                 # Trailing distance behind pulse center
                 dist = (center - u) % 1.0
                 if dist < 0.16:
-                    glow = math.exp(-dist * 24.0)
+                    glow = (math.exp(-dist * 24.0) - tail_edge) / (1.0 - tail_edge)
                     if glow > best:
                         best = glow
                 elif dist > 0.98:
-                    glow = math.exp(-(1.0 - dist) * 60.0)
+                    glow = (math.exp(-(1.0 - dist) * 60.0) - lead_edge) / (1.0 - lead_edge)
                     if glow > best:
                         best = glow
             level = 0.10 + 0.90 * best
@@ -560,7 +717,7 @@ def render_stream_frame(
         step_idx = int(math.floor(t * spd * 1.4 + po * bands))
         for i in range(n):
             band_pos = ((i * bands) // n + step_idx) % bands
-            u = band_pos / max(1, bands - 1) if smooth else (band_pos + 0.5) / bands
+            u = _step_u(stops, band_pos, bands, smooth)
             r, g, b = _sample_stops(stops, u, smooth)
             off = i * 3
             buf[off] = _clamp_byte(r * bright)
@@ -570,32 +727,27 @@ def render_stream_frame(
     elif motion == "comet":
         # Smooth ping-pong bounce across 0..(n-1)
         cycle = (t * spd * 0.42 + po * 2.0) % 2.0
-        if cycle <= 1.0:
-            head = cycle * denom
-            direction = 1.0
-        else:
-            head = (2.0 - cycle) * denom
-            direction = -1.0
+        head = (cycle if cycle <= 1.0 else 2.0 - cycle) * denom
+        # +1 heading down the bar, -1 coming back; it flips over a short stretch at each end so the
+        # tail swings across the head instead of every pixel changing level in one frame.
+        swing = max(-1.0, min(1.0, math.sin(math.pi * cycle) * 6.0))
         tail_len = max(6.0, n * 0.18)
         for i in range(n):
             u = i / denom
             r, g, b = _sample_stops(stops, u, smooth)
-            delta = (head - i) * direction  # positive behind head
-            if abs(head - i) <= 0.85:
-                # Razor-thin 1-LED bright head
-                head_boost = 1.0 - abs(head - i) * 0.5
-                rr = r * 0.55 + 255.0 * 0.45 * head_boost
-                gg = g * 0.55 + 255.0 * 0.45 * head_boost
-                bb = b * 0.55 + 255.0 * 0.45 * head_boost
-            elif delta > 0.0:
-                tail = math.exp(-delta / tail_len)
-                level = 0.05 + 0.95 * tail
-                rr, gg, bb = r * level, g * level, b * level
-            else:
-                # Subtle ambient glow ahead
-                ahead = math.exp(delta / 2.2)
-                level = 0.05 + 0.25 * ahead
-                rr, gg, bb = r * level, g * level, b * level
+            d = head - i  # positive behind the head
+            dist = abs(d)
+            behind_w = 0.5 + 0.5 * max(-1.0, min(1.0, d * swing / 0.75))
+            behind = 0.05 + 0.95 * math.exp(-dist / tail_len)
+            ahead = 0.05 + 0.25 * math.exp(-dist / 2.2)  # subtle ambient glow ahead
+            level = ahead + (behind - ahead) * behind_w
+            rr, gg, bb = r * level, g * level, b * level
+            if dist < 1.0:
+                # 1-LED head with linear sub-pixel coverage: it glides between LEDs instead of hopping
+                cover = 1.0 - dist
+                rr += (r * 0.55 + 255.0 * 0.45 - rr) * cover
+                gg += (g * 0.55 + 255.0 * 0.45 - gg) * cover
+                bb += (b * 0.55 + 255.0 * 0.45 - bb) * cover
             off = i * 3
             buf[off] = _clamp_byte(rr * bright)
             buf[off + 1] = _clamp_byte(gg * bright)
@@ -655,14 +807,16 @@ def render_stream_frame(
     elif motion == "rain":
         # 14 independent 1-LED droplets gliding downward (0 -> n-1) with fading trails
         drop_count = 14
-        drops: list[tuple[float, float, float, float, float]] = []
+        drops: list[tuple[float, float, float, float, float, float]] = []
         for k in range(drop_count):
             rate = (0.28 + _hash_unit(k * 29 + 13) * 0.38) * spd
             phase = (t * rate + _hash_unit(k * 47 + 3) + po) % 1.0
             pos = phase * (n + 12) - 4.0
             trail_len = 5.0 + _hash_unit(k * 61 + 17) * 7.0
+            # Fades over the last 6 LEDs so the respawn at the top is not a pop
+            amp = min(1.0, (n + 8.0 - pos) / 6.0)
             dr, dg, db = _sample_stops(stops, _hash_unit(k * 71 + 2), smooth)
-            drops.append((pos, trail_len, dr, dg, db))
+            drops.append((pos, trail_len, dr, dg, db, amp))
 
         for i in range(n):
             u = i / denom
@@ -670,19 +824,16 @@ def render_stream_frame(
             rr = r * 0.10
             gg = g * 0.10
             bb = b * 0.10
-            for pos, trail_len, dr, dg, db in drops:
+            for pos, trail_len, dr, dg, db, amp in drops:
                 behind = pos - i  # positive above the falling droplet head
-                if -0.7 <= behind <= trail_len * 2.5:
-                    if behind < 0.6:
-                        glow = math.exp(-(behind * behind) / 0.45)
-                        rr += (dr * 0.75 + 255.0 * 0.25) * glow
-                        gg += (dg * 0.75 + 255.0 * 0.25) * glow
-                        bb += (db * 0.75 + 255.0 * 0.25) * glow
-                    else:
-                        glow = math.exp(-behind / trail_len) * 0.78
-                        rr += dr * glow
-                        gg += dg * glow
-                        bb += db * glow
+                if -1.0 < behind <= trail_len * 4.0:
+                    # Head: 1-LED coverage tent. Trail: fills in over the LED behind the head as the
+                    # head's weight falls away, so nothing steps as the droplet passes.
+                    head_w = 1.0 - abs(behind) if abs(behind) < 1.0 else 0.0
+                    trail = 0.78 * math.exp(-max(behind, 0.0) / trail_len) * min(1.0, max(behind, 0.0))
+                    rr += ((dr * 0.75 + 255.0 * 0.25) * head_w + dr * trail) * amp
+                    gg += ((dg * 0.75 + 255.0 * 0.25) * head_w + dg * trail) * amp
+                    bb += ((db * 0.75 + 255.0 * 0.25) * head_w + db * trail) * amp
             off = i * 3
             buf[off] = _clamp_byte(rr * bright)
             buf[off + 1] = _clamp_byte(gg * bright)
@@ -773,6 +924,44 @@ def _vivid_stop_color(stops: tuple[StreamStop, ...]) -> tuple[float, float, floa
 
 
 def render_h60b0_stream_frame(
+    spec: StreamSpec,
+    t_s: float,
+    *,
+    mic_level: int = 0,
+    mic_peak: int = 0,
+    mic_beat: bool = False,
+    phase_offset: float = 0.0,
+    hue_shift_deg: float = 0.0,
+    limits: bool = True,
+    budget_pct: int = H60B0_BUDGET_MIN_PCT,
+) -> tuple[bytes, Rgb, int, int, int, int]:
+    """One H60B0 frame `(ring_24b, ripple_rgb, ripple_ww, ripple_cw, bottom_ww, bottom_cw)`.
+
+    `limits=True` (the lamp path) returns the bytes the controller would output at 100% under the opt-in
+    power budget `budget_pct` (`E7`, 100..150), scaled linearly by `spec.brightness`. `limits=False`
+    (card preview) returns the intended colours, brightness applied before any clamp.
+    """
+    if not limits:
+        return _render_h60b0_raw(
+            spec, t_s, mic_level=mic_level, mic_peak=mic_peak, mic_beat=mic_beat,
+            phase_offset=phase_offset, hue_shift_deg=hue_shift_deg,
+        )
+    pct = spec.brightness
+    ring, rip, rww, rcw, bww, bcw = _render_h60b0_raw(
+        spec if pct >= 100 else replace(spec, brightness=100), t_s, mic_level=mic_level, mic_peak=mic_peak,
+        mic_beat=mic_beat, phase_offset=phase_offset, hue_shift_deg=hue_shift_deg,
+    )
+    ring, rip, rww, rcw, bww, bcw = h60b0_controller_limits(ring, rip, rww, rcw, bww, bcw, budget_pct)
+    if pct < 100:
+        f = pct / 100.0
+        lut = _brightness_lut(pct)
+        ring = ring.translate(lut)
+        rip = (lut[rip[0]], lut[rip[1]], lut[rip[2]])
+        rww, rcw, bww, bcw = (int(v * f + 0.5) for v in (rww, rcw, bww, bcw))
+    return ring, rip, rww, rcw, bww, bcw
+
+
+def _render_h60b0_raw(
     spec: StreamSpec,
     t_s: float,
     *,
@@ -891,19 +1080,22 @@ def render_h60b0_stream_frame(
     elif motion == "chase":
         pulses = 2
         head_base = (t * spd * 0.55 + po) % 1.0
+        colour_drift = ((t * spd * 0.55 + po) * 0.25) % 1.0  # unwrapped: see the H6072 chase
+        tail_edge = math.exp(-0.35 * 8.5)
+        lead_edge = math.exp(-0.10 * 24.0)
         for i in range(n):
             u = i / n
-            r, g, b = _sample_cyclic(stops, u - head_base * 0.25, smooth, looped)
+            r, g, b = _sample_cyclic(stops, u - colour_drift, smooth, looped)
             best = 0.0
             for k in range(pulses):
                 center = (head_base + k / pulses) % 1.0
                 dist = (center - u) % 1.0
                 if dist < 0.35:
-                    glow = math.exp(-dist * 8.5)
+                    glow = (math.exp(-dist * 8.5) - tail_edge) / (1.0 - tail_edge)
                     if glow > best:
                         best = glow
                 elif dist > 0.90:
-                    glow = math.exp(-(1.0 - dist) * 24.0)
+                    glow = (math.exp(-(1.0 - dist) * 24.0) - lead_edge) / (1.0 - lead_edge)
                     if glow > best:
                         best = glow
             level = 0.12 + 0.88 * best
@@ -922,14 +1114,14 @@ def render_h60b0_stream_frame(
         step_idx = int(math.floor(t * spd * 1.4 + po * bands))
         for i in range(n):
             band_pos = ((i * bands) // n + step_idx) % bands
-            u = band_pos / max(1, bands - 1) if smooth else (band_pos + 0.5) / bands
+            u = _step_u(stops, band_pos, bands, smooth)
             r, g, b = _sample_stops(stops, u, smooth)
             off = i * 3
             buf[off] = _clamp_byte(r * bright)
             buf[off + 1] = _clamp_byte(g * bright)
             buf[off + 2] = _clamp_byte(b * bright)
         if not fixed_rip:
-            rip_pos = ((step_idx + 1) % bands) / max(1, bands - 1)
+            rip_pos = _step_u(stops, (step_idx + 1) % bands, bands, smooth)
             rip_r, rip_g, rip_b = _sample_stops(stops, rip_pos, smooth)
         rip_r, rip_g, rip_b = rip_r * bright, rip_g * bright, rip_b * bright
 
@@ -941,16 +1133,15 @@ def render_h60b0_stream_frame(
             u = i / n
             r, g, b = _sample_cyclic(stops, u + (t * spd * 0.08 + po), smooth, looped)
             behind = (head - i) % n
-            if behind <= 0.65 or (n - behind) <= 0.45:
-                d_head = min(behind, n - behind)
-                boost = 1.0 - d_head * 0.6
-                rr = r * 0.55 + 255.0 * 0.45 * boost
-                gg = g * 0.55 + 255.0 * 0.45 * boost
-                bb = b * 0.55 + 255.0 * 0.45 * boost
-            else:
-                tail = math.exp(-behind / tail_len)
-                level = 0.08 + 0.92 * tail
-                rr, gg, bb = r * level, g * level, b * level
+            d_head = min(behind, n - behind)
+            level = 0.08 + 0.92 * math.exp(-behind / tail_len)
+            rr, gg, bb = r * level, g * level, b * level
+            if d_head < 1.0:
+                # 1-LED head with linear sub-pixel coverage: it glides around the ring instead of hopping
+                cover = 1.0 - d_head
+                rr += (r * 0.55 + 255.0 * 0.45 - rr) * cover
+                gg += (g * 0.55 + 255.0 * 0.45 - gg) * cover
+                bb += (b * 0.55 + 255.0 * 0.45 - bb) * cover
             off = i * 3
             buf[off] = _clamp_byte(rr * bright)
             buf[off + 1] = _clamp_byte(gg * bright)
@@ -1011,12 +1202,13 @@ def render_h60b0_stream_frame(
 
     elif motion == "rain":
         # Cool ambient ring + independent shimmering droplet glints around the 8-LED ring
+        attack = 0.05  # a glint ramps up over 5% of its cycle (tens of ms) instead of popping in one frame
         for i in range(n):
             u = i / denom
             r, g, b = _sample_stops(stops, u, smooth)
             rate = (0.45 + _hash_unit(i * 23 + 9) * 0.55) * spd
             phase = (t * rate + _hash_unit(i * 47 + 3) + po) % 1.0
-            drop = math.exp(-phase * 7.0)
+            drop = phase / attack if phase < attack else math.exp(-(phase - attack) * 7.0)
             rr = r * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
             gg = g * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
             bb = b * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
@@ -1147,7 +1339,7 @@ def render_stream_preview_frames(
             "ripple_cold": norm.ripple_cold_white,
         }
         if norm.motion == "still":
-            ring, rip, _, _, _, _ = render_h60b0_stream_frame(preview_spec, 0.0)
+            ring, rip, _, _, _, _ = render_h60b0_stream_frame(preview_spec, 0.0, limits=False)
             return {
                 "fps": PREVIEW_FPS,
                 "loop_ms": 0,
@@ -1168,10 +1360,10 @@ def render_stream_preview_frames(
                 pk = min(255, lvl + 35)
                 beat = (f % 15) == 0
                 ring, rip, _, _, _, _ = render_h60b0_stream_frame(
-                    preview_spec, t_s, mic_level=lvl, mic_peak=pk, mic_beat=beat
+                    preview_spec, t_s, mic_level=lvl, mic_peak=pk, mic_beat=beat, limits=False
                 )
             else:
-                ring, rip, _, _, _, _ = render_h60b0_stream_frame(preview_spec, t_s)
+                ring, rip, _, _, _, _ = render_h60b0_stream_frame(preview_spec, t_s, limits=False)
             frames.append(_bytes_to_hex_list(ring))
             ripple_frames.append(_rgb_to_hex(rip))
         return {
@@ -1187,7 +1379,7 @@ def render_stream_preview_frames(
     white_blend = {"warm": norm.warm_white, "cold": norm.cold_white}
 
     if norm.motion == "still":
-        rgb, _, _ = render_stream_frame(preview_spec, 0.0, num_pixels=n)
+        rgb, _, _ = render_stream_frame(preview_spec, 0.0, num_pixels=n, limits=False)
         return {
             "fps": PREVIEW_FPS,
             "loop_ms": 0,
@@ -1208,10 +1400,10 @@ def render_stream_preview_frames(
             pk = min(255, lvl + 35)
             beat = (f % 15) == 0
             rgb, _, _ = render_stream_frame(
-                preview_spec, t_s, mic_level=lvl, mic_peak=pk, mic_beat=beat, num_pixels=n
+                preview_spec, t_s, mic_level=lvl, mic_peak=pk, mic_beat=beat, num_pixels=n, limits=False
             )
         else:
-            rgb, _, _ = render_stream_frame(preview_spec, t_s, num_pixels=n)
+            rgb, _, _ = render_stream_frame(preview_spec, t_s, num_pixels=n, limits=False)
         frames.append(_bytes_to_hex_list(rgb))
 
     return {
@@ -1470,6 +1662,9 @@ class StreamRunner:
                             mic_peak=mic_pk,
                             mic_beat=mic_bt,
                             phase_offset=phase_offset,
+                            budget_pct=(
+                                self._lamp.power_budget_pct if self._lamp.supports_power_budget else 100
+                            ),
                         )
                         await self._lamp._async_send_h60b0_stream_frame(
                             ring_rgb, rip_rgb, r_ww, r_cw, b_ww, b_cw, lease_ms

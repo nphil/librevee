@@ -192,6 +192,20 @@ class PreviewEndsTest(PreviewCase):
     async def test_any_change_drops_the_revert_h60b0(self) -> None:
         await self.changes("H60B0")
 
+    async def test_a_refused_segment_call_keeps_the_preview(self) -> None:
+        from homeassistant.exceptions import ServiceValidationError
+
+        lamp, _fake = await self.lamp("H6072")
+        await self.start({"type": "scene", "name": "Blue"})
+        for bad in (
+            dict(segments=[99], rgb=(1, 2, 3)),
+            dict(segments=[0]),
+            dict(segments=[0], rgb=(1, 2, 3), kelvin=3000),
+        ):
+            with self.assertRaises(ServiceValidationError):
+                await lamp.async_set_segments(**bad)
+            self.assertIsNotNone(lamp.preview.info)  # nothing changed, so the way back stays
+
     async def test_the_lamps_own_button_ends_it(self) -> None:
         lamp, fake = await self.lamp("H6072")
         await self.start({"type": "scene", "name": "Blue"})

@@ -11,10 +11,11 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import socket
+import time
 from typing import TYPE_CHECKING, Any
 
 from .frames import frames_to_b64
@@ -31,6 +32,9 @@ COMMAND_PORT = 4003
 
 MAX_FRAMES_PER_MESSAGE = 12
 MIN_MESSAGE_INTERVAL_S = 0.15
+# A command that waited this long (lamp unreachable, identity unproven) is stale: the user's
+# intent is gone, so it is dropped when the lamp comes back and the state is read from the lamp.
+QUEUE_TTL_S = 10.0
 DEFAULT_POLL_INTERVAL_S = 30.0
 POST_COMMAND_STATUS_DELAY_S = 1.0
 MAX_MISSED_POLLS = 3
@@ -99,7 +103,7 @@ def _parse_scan(data: dict[str, Any], source_ip: str) -> LanDevice | None:
     if not device_id or not sku:
         return None
     return LanDevice(
-        ip=str(data.get("ip") or source_ip),
+        ip=source_ip,  # never the reply's own `ip` claim: any host could name another address
         device_id=str(device_id),
         sku=str(sku),
         ble_hw=str(data.get("bleVersionHard", "")),
@@ -300,6 +304,7 @@ class _Item:
     payload: Any
     key: str | None = None
     started: bool = False
+    queued_at: float = field(default_factory=time.monotonic)
 
 
 class LanLamp:
@@ -319,6 +324,7 @@ class LanLamp:
         on_status: Callable[[dict[str, Any]], None] | None = None,
         on_connected: Callable[[bool], None] | None = None,
         on_seen: Callable[[LanDevice], None] | None = None,
+        on_expired: Callable[[int], None] | None = None,
     ) -> None:
         self._client = client
         self._ip = ip
@@ -334,6 +340,7 @@ class LanLamp:
         self._on_status = on_status
         self._on_connected = on_connected
         self._on_seen = on_seen
+        self._on_expired = on_expired
         self.connected = False
         self.last_command_at: float | None = None
         self._queue: list[_Item] = []
@@ -404,6 +411,35 @@ class LanLamp:
     def request_status(self) -> None:
         self._enqueue(_Item("status", None, "devStatus"))
 
+    def mark(self) -> int:
+        """UDP gives no delivery feedback: nothing to wait for (see the ESPHome transport)."""
+        return 0
+
+    async def async_delivered(self, mark: int, timeout: float = 1.0) -> None:
+        return None
+
+    def _expire_stale(self) -> None:
+        """Drop unsent commands that waited longer than `QUEUE_TTL_S`; a started job is never cut."""
+        now = time.monotonic()
+        stale = [
+            i
+            for i in self._queue
+            if i.kind in ("msg", "frames") and not i.started and now - i.queued_at > QUEUE_TTL_S
+        ]
+        if not stale:
+            return
+        for item in stale:
+            self._queue.remove(item)
+        _LOGGER.warning(
+            "Dropped %d stale command(s) for %s that waited over %.0f s; reading the lamp state instead",
+            len(stale),
+            self._ip,
+            QUEUE_TTL_S,
+        )
+        self.request_status()
+        if self._on_expired is not None:
+            self._on_expired(len(stale))
+
     def _enqueue(self, item: _Item) -> None:
         if item.key is not None:
             for queued in self._queue:
@@ -426,6 +462,7 @@ class LanLamp:
     async def _sender(self) -> None:
         loop = asyncio.get_running_loop()
         while True:
+            self._expire_stale()
             item = self._next_item()
             if item is None:
                 self._wake.clear()

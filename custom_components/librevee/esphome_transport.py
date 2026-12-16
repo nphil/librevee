@@ -10,22 +10,26 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 import logging
 import math
 import re
 import socket
+import time
 from typing import TYPE_CHECKING, Any
+
+from homeassistant.exceptions import HomeAssistantError
 
 from .const import DEFAULT_ESPHOME_PORT, DEFAULT_UDP_STREAM
 from .frames import frames_to_b64
 from .lan import (
     COMMAND_PORT,
     MAX_FRAMES_PER_MESSAGE,
-    MIN_MESSAGE_INTERVAL_S,
+    QUEUE_TTL_S,
     LanClient,
     LanDevice,
 )
@@ -49,6 +53,13 @@ H60B0_MOTOR_OSC_MAX_S = 60
 H60B0_POWER_BUDGET_MIN = 100
 H60B0_POWER_BUDGET_MAX = 150
 
+# The firmware queues up to 16 controller writes and spaces its own UART frames 20 ms apart (its
+# loop drains one per 20-32 ms). 40 ms between API actions keeps the queue empty during a long
+# slider drag and costs a light-on + brightness + colour only 80 ms (the stock LAN keeps 150 ms).
+ESPHOME_MESSAGE_INTERVAL_S = 0.04
+# One warning at most this often when an API action fails (the details stay at debug).
+FAIL_WARN_INTERVAL_S = 30.0
+
 
 def _import_aioesphomeapi() -> Any:
     """Lazy-import `aioesphomeapi` (provided by Home Assistant's built-in `esphome` component)."""
@@ -63,6 +74,8 @@ class _Item:
     payload: Any
     key: str | None = None
     started: bool = False
+    queued_at: float = field(default_factory=time.monotonic)
+    seq: int = 0  # 0 for status polls; a user command has a number that only grows
 
 
 class EsphomeLampTransport:
@@ -80,7 +93,7 @@ class EsphomeLampTransport:
         udp_stream: bool = DEFAULT_UDP_STREAM,
         udp_client: LanClient | None = None,
         udp_port: int = COMMAND_PORT,
-        min_interval: float = MIN_MESSAGE_INTERVAL_S,
+        min_interval: float = ESPHOME_MESSAGE_INTERVAL_S,
         max_frames: int = MAX_FRAMES_PER_MESSAGE,
         on_status: Callable[[dict[str, Any]], None] | None = None,
         on_connected: Callable[[bool], None] | None = None,
@@ -89,6 +102,7 @@ class EsphomeLampTransport:
         on_rf_event: Callable[[dict[str, Any]], None] | None = None,
         on_button_event: Callable[[dict[str, Any]], None] | None = None,
         on_microphone: Callable[[dict[str, Any]], None] | None = None,
+        on_expired: Callable[[int], None] | None = None,
         client_factory: Callable[..., Any] | None = None,
         reconnect_factory: Callable[..., Any] | None = None,
     ) -> None:
@@ -111,6 +125,7 @@ class EsphomeLampTransport:
         self._on_rf_event = on_rf_event
         self._on_button_event = on_button_event
         self._on_microphone = on_microphone
+        self._on_expired = on_expired
         self._client_factory = client_factory
         self._reconnect_factory = reconnect_factory
 
@@ -152,6 +167,11 @@ class EsphomeLampTransport:
         self._queue: list[_Item] = []
         self._wake = asyncio.Event()
         self._last_sent = float("-inf")
+        self._seq = 0
+        self._sending = 0  # seq of the command whose API action is in flight
+        self._progress = asyncio.Event()
+        self._failures: deque[tuple[int, str]] = deque(maxlen=16)
+        self._last_fail_warn = float("-inf")
         self._first_reply = asyncio.Event()
         self._sender_task: asyncio.Task[None] | None = None
         self._started = False
@@ -721,13 +741,65 @@ class EsphomeLampTransport:
     def request_status(self) -> None:
         self._enqueue(_Item("status", None, "devStatus"))
 
+    def mark(self) -> int:
+        """A point in the command order: `async_delivered(mark)` covers everything queued after it."""
+        return self._seq
+
+    def _pending_after(self, mark: int) -> bool:
+        return self._sending > mark or any(i.seq > mark for i in self._queue)
+
+    async def async_delivered(self, mark: int, timeout: float = 2.0) -> None:
+        """Wait until the commands queued after `mark` went out; raise if the lamp refused one.
+
+        Returns early (no error) when the link is down: those commands stay queued and expire
+        after `QUEUE_TTL_S` instead of being applied late.
+        """
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while self.connected and self._pending_after(mark) and loop.time() < end:
+            self._progress.clear()
+            try:
+                await asyncio.wait_for(self._progress.wait(), end - loop.time())
+            except TimeoutError:
+                break
+        for seq, text in self._failures:
+            if seq > mark:
+                raise HomeAssistantError(text)
+
+    def _expire_stale(self) -> None:
+        """Drop unsent commands that waited longer than `QUEUE_TTL_S`; a started job is never cut."""
+        now = time.monotonic()
+        stale = [
+            i
+            for i in self._queue
+            if i.kind in ("msg", "frames") and not i.started and now - i.queued_at > QUEUE_TTL_S
+        ]
+        if not stale:
+            return
+        for item in stale:
+            self._queue.remove(item)
+        _LOGGER.warning(
+            "Dropped %d stale command(s) for %s that waited over %.0f s; reading the lamp state instead",
+            len(stale),
+            self._ip,
+            QUEUE_TTL_S,
+        )
+        self.request_status()
+        self._progress.set()
+        if self._on_expired is not None:
+            self._on_expired(len(stale))
+
     def _enqueue(self, item: _Item) -> None:
+        if item.kind != "status":
+            self._seq += 1
+            item.seq = self._seq
         if item.key is not None:
             for queued in self._queue:
                 if queued.key == item.key and not queued.started:
                     if item.kind == "status":
                         return
                     self._queue.remove(queued)
+                    self._progress.set()  # replaced by this newer one: nothing left to wait for
                     break
         self._queue.append(item)
         self._wake.set()
@@ -755,6 +827,7 @@ class EsphomeLampTransport:
                 self._wake.clear()
                 await self._wake.wait()
                 continue
+            self._expire_stale()
             delay = self._last_sent + self._min_interval - loop.time()
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -762,23 +835,28 @@ class EsphomeLampTransport:
             if not self.connected or not self._queue:
                 continue
             item = self._queue[0]
-            if item.kind == "frames":
-                chunk = item.payload[: self._max_frames]
-                item.payload = item.payload[self._max_frames :]
-                item.started = True
-                if not item.payload:
-                    self._queue.remove(item)
-                self._last_sent = loop.time()
-                self.last_command_at = self._last_sent
-                await self._call_service("lamp_pt_real", {"commands": frames_to_b64(chunk)})
-            else:
-                self._queue.remove(item)
-                self._last_sent = loop.time()
-                if item.kind == "status":
-                    await self._call_service("lamp_request_state", {})
-                else:
+            self._sending = item.seq
+            try:
+                if item.kind == "frames":
+                    chunk = item.payload[: self._max_frames]
+                    item.payload = item.payload[self._max_frames :]
+                    item.started = True
+                    if not item.payload:
+                        self._queue.remove(item)
+                    self._last_sent = loop.time()
                     self.last_command_at = self._last_sent
-                    await self._dispatch_message(item.payload)
+                    await self._call_service("lamp_pt_real", {"commands": frames_to_b64(chunk)})
+                else:
+                    self._queue.remove(item)
+                    self._last_sent = loop.time()
+                    if item.kind == "status":
+                        await self._call_service("lamp_request_state", {})
+                    else:
+                        self.last_command_at = self._last_sent
+                        await self._dispatch_message(item.payload)
+            finally:
+                self._sending = 0
+                self._progress.set()
 
     async def _dispatch_message(self, payload: dict[str, Any]) -> None:
         msg = payload.get("msg") if isinstance(payload, dict) else None
@@ -820,12 +898,25 @@ class EsphomeLampTransport:
         client = self._client
         svc = self._services.get(name)
         if client is None or svc is None:
-            _LOGGER.debug("ESPHome service %s unavailable on %s", name, self._ip)
+            self._action_failed(name, "the lamp firmware does not offer this action")
             return
         try:
             await client.execute_service(svc, data)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("ESPHome service %s failed on %s: %s", name, self._ip, err)
+            self._action_failed(name, str(err) or type(err).__name__)
+
+    def _action_failed(self, name: str, reason: str) -> None:
+        """A queued command was not accepted: remember it for the caller, warn (rate limited)."""
+        if not self._sending:  # a status poll: nobody asked for it
+            _LOGGER.debug("ESPHome service %s failed on %s: %s", name, self._ip, reason)
+            return
+        self._failures.append((self._sending, f"The lamp did not take the command ({name}: {reason})"))
+        now = time.monotonic()
+        if now - self._last_fail_warn >= FAIL_WARN_INTERVAL_S:
+            self._last_fail_warn = now
+            _LOGGER.warning("ESPHome action %s failed on %s: %s", name, self._ip, reason)
+        else:
+            _LOGGER.debug("ESPHome action %s failed on %s: %s", name, self._ip, reason)
 
     # -- Patched H6072 controller controls (opt-in microphone & 132-LED E0 stream) ------
 
