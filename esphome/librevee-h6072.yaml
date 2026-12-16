@@ -47,6 +47,47 @@ logger:
 api:
   encryption:
     key: !secret api_encryption_key
+  # Encrypted native ESPHome control actions used by the Librevee HA integration (and automations).
+  actions:
+    - action: lamp_turn
+      variables:
+        power: bool
+      then:
+        - librevee_lamp.turn:
+            power: !lambda 'return power;'
+    - action: lamp_brightness
+      variables:
+        value: int
+      then:
+        - librevee_lamp.brightness:
+            value: !lambda 'return value;'
+    - action: lamp_colorwc
+      variables:
+        r: int
+        g: int
+        b: int
+        kelvin: int
+      then:
+        - librevee_lamp.colorwc:
+            r: !lambda 'return r;'
+            g: !lambda 'return g;'
+            b: !lambda 'return b;'
+            kelvin: !lambda 'return kelvin;'
+    - action: lamp_pt_real
+      variables:
+        commands: string[]
+      then:
+        - librevee_lamp.pt_real:
+            commands: !lambda 'return commands;'
+    - action: lamp_razer
+      variables:
+        pt: string
+      then:
+        - librevee_lamp.razer:
+            pt: !lambda 'return pt;'
+    - action: lamp_request_state
+      then:
+        - librevee_lamp.request_state:
 
 ota:
   - platform: esphome
@@ -98,32 +139,55 @@ librevee_lamp:
   log_payloads: false
   # Set after the first-boot checklist shows the controller does not push state on local changes.
   state_poll_interval: 0s
-  # Stage 2: the Govee LAN UDP API (scan / devStatus / turn / brightness / colorwc / ptReal /
-  # razer) so the Librevee Home Assistant integration works unchanged. OFF until stage 1 is
-  # verified on the lamp.
-  lan_api: false
+  # Stage 2: low-latency Govee LAN UDP API (uses LwIP fast-select socket wake, ~2–5 ms).
+  #   off / false  : disabled (recommended for initial Stage 1 flash + 2 MB backup)
+  #   stream_only  : keeps UDP discovery, status and fast Razer streaming open while blocking
+  #                  unauthenticated UDP power/colour/ptReal writes (pair with ESPHome HA backend)
+  #   full / true  : full Govee LAN UDP compatibility
+  lan_api: off
   # First-boot flash backup. Press "Start flash backup" in Home Assistant, then download twice
   # and compare: curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
   flash_backup:
     token: !secret h6072_backup_token
     port: 8099
     window: 10min
-  # Boot guard, OFF by default: after 12 boots in a row that never ran healthy for 2 minutes it
-  # clears one bit in THIS slot's image header so the lamp restarts into the stock firmware.
-  # Runs BEFORE ESPHome safe_mode (so a Wi-Fi crash in safe mode or manual power-cycling still
-  # reaches rollback) and never confirms a safe-mode boot as healthy. Only works while stock is
-  # still in the other slot (the first ESPHome install). Read docs/devices/esphome-lamps.md
-  # "Boot guard" before turning it on.
-  # boot_guard:
-  #   max_failed_boots: 12
-  #   confirm_after: 2min
-  #   require_wifi: true     # on a first install, also require Wi-Fi before confirming healthy
+  # Boot guard (hardware-verified on H6072): after 12 boots in a row that never ran healthy for
+  # 2 minutes it clears one bit in THIS slot's image header so the lamp restarts into the fallback
+  # slot. `preserve_fallback_on_ota: true` keeps the previous working ESPHome slot valid across
+  # future Wi-Fi updates so A/B rollback keeps protecting every ESPHome/LibreTiny update.
+  boot_guard:
+    max_failed_boots: 12
+    confirm_after: 2min
+    require_wifi: true
+    preserve_fallback_on_ota: true
+
+# Optional standalone ESPHome light + gradient switch (uncomment ONLY if you are NOT using the
+# Librevee custom Home Assistant integration, to avoid duplicate light entities in Home Assistant):
+# light:
+#   - platform: librevee_lamp
+#     librevee_lamp_id: lamp_hub
+#     name: "Floor Lamp"
+# switch:
+#   - platform: librevee_lamp
+#     librevee_lamp_id: lamp_hub
+#     gradient:
+#       name: "Blend Segments"
 
 binary_sensor:
   - platform: librevee_lamp
     librevee_lamp_id: lamp_hub
     controller_link_ok:
       name: "Controller Link OK"
+
+sensor:
+  - platform: wifi_signal
+    name: "Wi-Fi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+    entity_category: diagnostic
 
 text_sensor:
   - platform: librevee_lamp
@@ -135,21 +199,28 @@ text_sensor:
       disabled_by_default: true
     reported_light_state:
       name: "Reported Light State"
+    state_json:
+      name: "Lamp State JSON"
+    pt_reply:
+      name: "Controller PT Reply"
     link_stats:
       name: "Controller Link Stats"
     flash_backup_status:
       name: "Flash Backup Status"
-    # Uncomment when boot_guard: is enabled above:
-    # boot_guard_status:
-    #   name: "Boot Guard Status"
+    boot_guard_status:
+      name: "Boot Guard Status"
 
 button:
   - platform: librevee_lamp
     librevee_lamp_id: lamp_hub
     start_flash_backup:
       name: "Start Flash Backup"
-    # Uncomment when boot_guard: is enabled above (clears only this slot's +0xE8 byte to return
-    # directly to the untouched stock slot without touching low flash or overwriting stock):
-    # rollback_to_stock:
-    #   name: "Roll Back to Stock Firmware"
-    #   disabled_by_default: true
+    rollback_to_stock:
+      name: "Roll Back to Previous Firmware"
+      disabled_by_default: true
+  - platform: restart
+    name: "Restart"
+    entity_category: diagnostic
+  - platform: safe_mode
+    name: "Restart (Safe Mode)"
+    entity_category: diagnostic

@@ -667,3 +667,62 @@ def test_guard_explicit_rollback_now_clears_only_own_type_byte(core) -> None:
     assert "rollback 0 ERROR NO_FALLBACK" in out
     assert "byte 02" in out
     assert changed_ranges(out) == []
+
+
+def test_guard_should_preserve_fallback_after_ota(core) -> None:
+    s1, s2 = LAYOUTS["h6072"]["s"]
+    # Simulate running slot 1 (serial 20700), OTA wrote slot 2 (serial 61690000), and lt_ota_switch(false)
+    # just cleared slot 1's +0xE8 byte to 0x00.
+    base = [
+        "flash 0x200000",
+        f"image {s1:#x} 0x80000 0x00 0x68 0x11 20700",
+        f"image {s2:#x} 0x80000 0x02 0x68 0x22 61690000",
+        f"cfg 12 {s1:#x} {s2:#x} 0xE0000",
+    ]
+    # Serial-selecting bootloader + strictly higher target serial + valid target -> allowed (1)
+    assert "preserve 1" in guard(core, "h6072", base + ["preserve 1 1"])
+    # Bit-flag bootloader -> refused (0)
+    assert "preserve 0" in guard(core, "h6072", base + ["preserve 1 0"])
+    # Equal or lower target serial -> refused (0)
+    lower = [
+        "flash 0x200000",
+        f"image {s1:#x} 0x80000 0x00 0x68 0x11 61690000",
+        f"image {s2:#x} 0x80000 0x02 0x68 0x22 61690000",
+        f"cfg 12 {s1:#x} {s2:#x} 0xE0000",
+        "preserve 1 1",
+    ]
+    assert "preserve 0" in guard(core, "h6072", lower)
+    # Key mismatch -> refused (0)
+    badkey = [
+        "flash 0x200000",
+        f"image {s1:#x} 0x80000 0x00 0x68 0x11 20700",
+        f"image {s2:#x} 0x80000 0x02 0x99 0x22 61690000",
+        f"cfg 12 {s1:#x} {s2:#x} 0xE0000",
+        "preserve 1 1",
+    ]
+    assert "preserve 0" in guard(core, "h6072", badkey)
+    # Target not valid (type != 0x02) -> refused (0)
+    assert "preserve 0" in guard(core, "h6072", base + [f"fill {s2 + TYPE_OFFSET:#x} 0 1", "preserve 1 1"])
+    # Current slot already valid (0x02) -> refused (0)
+    assert "preserve 0" in guard(core, "h6072", base + [f"fill {s1 + TYPE_OFFSET:#x} 2 1", "preserve 1 1"])
+
+
+def test_gradient_frame_state_json_and_pt_reply(core) -> None:
+    import base64
+    import json
+
+    # Gradient frame matches custom_components/librevee/frames.py
+    assert core("gradframe", "", "1") == [frames.gradient(True).hex().upper()]
+    assert core("gradframe", "", "0") == [frames.gradient(False).hex().upper()]
+
+    # Compact state JSON round-trips cleanly
+    st = json.loads(core("statejson", "")[0])
+    assert st == {"onOff": 1, "brightness": 75, "r": 12, "g": 34, "b": 56, "kelvin": 2700, "mode": 4, "pt": "uwEAsgAI"}
+
+    # 0x63/0x64 multi-frame base64 reply encoder
+    f1 = frames.gradient(True)
+    f2 = frames.gradient(False)
+    out = core("ptreply", "", (f1 + f2).hex())[0]
+    assert out == base64.b64encode(f1).decode() + "," + base64.b64encode(f2).decode()
+    # Non-multiple of 20 returns empty
+    assert core("ptreply", "", "010203") == [""]

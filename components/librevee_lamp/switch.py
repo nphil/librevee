@@ -14,10 +14,14 @@ CONF_ZONE_RIPPLE = "zone_ripple"
 CONF_ZONE_SIDE = "zone_side"
 CONF_ZONE_BOTTOM = "zone_bottom"
 CONF_MICROPHONE = "microphone"
+CONF_GRADIENT = "gradient"
 
 ZoneSwitch = librevee_lamp_ns.class_("ZoneSwitch", switch.Switch, cg.Parented.template(LibreveeLamp))
 MicrophoneSwitch = librevee_lamp_ns.class_(
     "MicrophoneSwitch", switch.Switch, cg.Parented.template(LibreveeLamp)
+)
+GradientSwitch = librevee_lamp_ns.class_(
+    "GradientSwitch", switch.Switch, cg.Parented.template(LibreveeLamp)
 )
 
 # Zone ids of `33 30 zone on`, the same ids the Librevee integration uses.
@@ -32,6 +36,9 @@ CONFIG_SCHEMA = cv.Schema(
         },
         cv.Optional(CONF_MICROPHONE): switch.switch_schema(
             MicrophoneSwitch, icon="mdi:microphone", default_restore_mode="DISABLED"
+        ),
+        cv.Optional(CONF_GRADIENT): switch.switch_schema(
+            GradientSwitch, icon="mdi:gradient-horizontal", default_restore_mode="DISABLED"
         ),
     }
 )
@@ -57,3 +64,7 @@ async def to_code(config):
         var = await switch.new_switch(config[CONF_MICROPHONE])
         await cg.register_parented(var, config[CONF_LIBREVEE_LAMP_ID])
         cg.add(parent.set_microphone_switch(var))
+    if CONF_GRADIENT in config:
+        var = await switch.new_switch(config[CONF_GRADIENT])
+        await cg.register_parented(var, config[CONF_LIBREVEE_LAMP_ID])
+        cg.add(parent.set_gradient_switch(var))

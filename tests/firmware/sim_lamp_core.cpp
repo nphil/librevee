@@ -411,6 +411,10 @@ int main(int argc, char **argv) {
           i = j;
         }
         printf("violations %d\n", flash.violations);
+      } else if (cmd == "preserve" && n.size() >= 2) {
+        // preserve LOADED_SLOT SERIAL_SWITCH
+        bool ok = BootGuard::should_preserve_fallback(flash, cfg, static_cast<uint8_t>(n[0]), n[1] != 0);
+        printf("preserve %d\n", ok ? 1 : 0);
       } else if (cmd == "text") {
         char text[96];
         if (guard)
@@ -420,6 +424,28 @@ int main(int argc, char **argv) {
         printf("text %s\n", text);
       }
     }
+  } else if (mode == "gradframe" && argc >= 3) {
+    uint8_t out[20];
+    build_gradient_frame(atoi(argv[2]) != 0, out);
+    print_hex(out, 20);
+    printf("\n");
+  } else if (mode == "statejson") {
+    LightState st;
+    st.valid = true;
+    st.on = true;
+    st.brightness = 75;
+    st.r = 12;
+    st.g = 34;
+    st.b = 56;
+    st.kelvin = 2700;
+    st.mode = 4;
+    char jbuf[256];
+    format_state_json(jbuf, sizeof(jbuf), st, "uwEAsgAI");
+    printf("%s\n", jbuf);
+  } else if (mode == "ptreply" && argc >= 3) {
+    std::vector<uint8_t> raw = from_hex(argv[2]);
+    std::string s = format_pt_reply_b64(raw.data(), raw.size());
+    printf("%s\n", s.c_str());
   } else {
     return 2;
   }

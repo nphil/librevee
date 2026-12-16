@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from typing import Any
 
 import voluptuous as vol
@@ -36,6 +38,8 @@ from .const import (
     CONF_DEVICE_ID,
     CONF_ENABLE_MQTT_HUB,
     CONF_ENABLE_OTA_ENDPOINT,
+    CONF_ESPHOME_NOISE_PSK,
+    CONF_ESPHOME_PORT,
     CONF_HOST,
     CONF_LAMP_NAME,
     CONF_MIGRATION,
@@ -44,15 +48,23 @@ from .const import (
     CONF_POLL_INTERVAL,
     CONF_SEGMENT_COUNT,
     CONF_SKU,
+    CONF_TRANSPORT,
+    CONF_UDP_STREAM,
     CONF_VERSIONS,
     DEFAULT_ENABLE_MQTT_HUB,
     DEFAULT_ENABLE_OTA_ENDPOINT,
+    DEFAULT_ESPHOME_PORT,
     DEFAULT_H6072_SEGMENTS,
     DEFAULT_LAMP_POLL_INTERVAL_S,
     DEFAULT_MQTT_HOST,
     DEFAULT_MQTT_PORT,
+    DEFAULT_TRANSPORT,
+    DEFAULT_UDP_STREAM,
     DOMAIN,
+    TRANSPORT_ESPHOME,
+    TRANSPORT_LAN,
 )
+from .esphome_transport import async_test_esphome_connection
 from .lan import LanDevice, async_acquire_client, async_release_client
 from .migration import collect_govee_snapshot
 from .models import MODELS
@@ -369,20 +381,62 @@ class LibreveeOptionsFlow(OptionsFlow):
         )
 
 
+def _is_valid_noise_psk(psk: str) -> bool:
+    try:
+        raw = base64.b64decode(psk.strip(), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return len(raw) == 32
+
+
 class LibreveeLampOptionsFlow(OptionsFlow):
-    """Options of one lamp: how often to ask for its state, and the H6072 segment count."""
+    """Options of one lamp: transport (Govee LAN or encrypted ESPHome), polling, segments."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-        current = self.config_entry.options
+            data = dict(user_input)
+            transport = data.get(CONF_TRANSPORT, DEFAULT_TRANSPORT)
+            psk = str(data.get(CONF_ESPHOME_NOISE_PSK, "") or "").strip()
+            data[CONF_ESPHOME_NOISE_PSK] = psk
+            if transport == TRANSPORT_ESPHOME:
+                if not psk:
+                    errors[CONF_ESPHOME_NOISE_PSK] = "esphome_key_required"
+                elif not _is_valid_noise_psk(psk):
+                    errors[CONF_ESPHOME_NOISE_PSK] = "invalid_esphome_key"
+                else:
+                    host = str(self.config_entry.data[CONF_HOST])
+                    port = int(data.get(CONF_ESPHOME_PORT, DEFAULT_ESPHOME_PORT))
+                    try:
+                        result = await async_test_esphome_connection(host, port, psk)
+                    except ImportError:
+                        errors["base"] = "esphome_missing"
+                    except Exception:  # noqa: BLE001
+                        errors["base"] = "esphome_cannot_connect"
+                    else:
+                        if not result.get("ok"):
+                            errors["base"] = "esphome_missing_actions"
+            if not errors:
+                return self.async_create_entry(title="", data=data)
+
+        current = user_input if user_input is not None else self.config_entry.options
         schema: dict[Any, Any] = {
+            vol.Required(
+                CONF_TRANSPORT,
+                default=current.get(CONF_TRANSPORT, DEFAULT_TRANSPORT),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[TRANSPORT_LAN, TRANSPORT_ESPHOME],
+                    translation_key="lamp_transport",
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
             vol.Required(
                 CONF_POLL_INTERVAL,
                 default=current.get(CONF_POLL_INTERVAL, DEFAULT_LAMP_POLL_INTERVAL_S),
-            ): vol.All(vol.Coerce(int), vol.Range(min=10, max=300))
+            ): vol.All(vol.Coerce(int), vol.Range(min=10, max=300)),
         }
         model = MODELS[self.config_entry.data[CONF_SKU]]
         if not model.zones and not model.basic:
@@ -392,7 +446,31 @@ class LibreveeLampOptionsFlow(OptionsFlow):
                     default=current.get(CONF_SEGMENT_COUNT, DEFAULT_H6072_SEGMENTS),
                 )
             ] = vol.All(vol.Coerce(int), vol.Range(min=1, max=8))
-        return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))
+        schema[
+            vol.Optional(
+                CONF_ESPHOME_PORT,
+                default=current.get(CONF_ESPHOME_PORT, DEFAULT_ESPHOME_PORT),
+            )
+        ] = vol.All(vol.Coerce(int), vol.Range(min=1, max=65535))
+        schema[
+            vol.Optional(
+                CONF_ESPHOME_NOISE_PSK,
+                default=current.get(CONF_ESPHOME_NOISE_PSK, ""),
+            )
+        ] = selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        )
+        schema[
+            vol.Optional(
+                CONF_UDP_STREAM,
+                default=current.get(CONF_UDP_STREAM, DEFAULT_UDP_STREAM),
+            )
+        ] = bool
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(schema),
+            errors=errors,
+        )
 
 
 class LibreveeAiOptionsFlow(OptionsFlow):
