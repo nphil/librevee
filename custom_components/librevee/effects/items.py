@@ -18,7 +18,9 @@ from ..ai.context import build_context
 from ..ai.render import Render, async_apply, render
 from ..ai.spec import validate_spec
 from ..lamp import LampState, LibreveeLamp, approx_rgb
+from ..looks import KIND_DIY
 from ..palettes.layout import parse_stops, render_palette
+from ..stream_engine import normalize_stream_spec, render_stream_preview_frames
 from . import codec
 from .sim import FPS, Loop, Rgb, render_effects
 
@@ -144,7 +146,7 @@ def render_loop(lamp: LibreveeLamp, rendered: Render) -> Loop:
 
 def _motion_of(item: dict[str, Any]) -> dict[str, Any] | None:
     kind = item.get("motion", "static")
-    if kind in ("static", "none"):
+    if kind in ("static", "none", "still"):
         return None
     return {"type": kind, **{k: item[k] for k in ("speed", "depth", "dir") if k in item}}
 
@@ -173,16 +175,70 @@ def _palette(lamp: LibreveeLamp, item: dict[str, Any]):
         stops, gradient = parse_stops(item.get("colors"), item.get("stops"))
     except ValueError as err:
         raise AiError("invalid_format", str(err)) from err
-    options = {k: item[k] for k in ("layout", "reverse", "mirror", "rotate", "boost_saturation") if k in item}
+    options = {
+        k: item[k]
+        for k in ("layout", "reverse", "mirror", "rotate", "boost_saturation", "warm_white", "cold_white")
+        if k in item
+    }
     return stops, gradient, options
 
 
 def _spec(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, Any]) -> dict[str, Any]:
     try:
-        spec, _ = validate_spec(item.get("spec"), lamp.sku, night=build_context(hass).night)
+        spec, _ = validate_spec(
+            item.get("spec"),
+            lamp.sku,
+            night=build_context(hass).night,
+            hd=lamp.supports_hd_stream,
+        )
     except ValueError as err:
         raise AiError("invalid_format", f"not a usable look: {err}") from err
     return spec
+
+
+def _stream_spec(item: dict[str, Any]):
+    raw = item.get("spec")
+    if not isinstance(raw, dict):
+        raise AiError("invalid_format", "stream item requires a spec object")
+    try:
+        return normalize_stream_spec(raw)
+    except ValueError as err:
+        raise AiError("invalid_format", str(err)) from err
+
+
+def frames_result_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, Any]) -> dict[str, Any]:
+    """Return the `librevee/effects/frames` response dict for `item` (stream-aware for patched lamps)."""
+    kind = item["type"]
+    if kind == "stream":
+        return render_stream_preview_frames(_stream_spec(item), num_pixels=24)
+    if kind == "active" and lamp.state.active_stream is not None:
+        return render_stream_preview_frames(
+            normalize_stream_spec(lamp.state.active_stream), num_pixels=24
+        )
+    if kind == "look":
+        look_kind, frames = _look_frames(lamp, item)
+        name = item.get("name") or ""
+        if look_kind == KIND_DIY and lamp.supports_hd_stream:
+            saved_stream = lamp.looks.stream(lamp.device_id, name)
+            if saved_stream is not None:
+                return render_stream_preview_frames(
+                    normalize_stream_spec(saved_stream), num_pixels=24
+                )
+        return result(frames_loop(lamp, frames))
+    if kind == "palette" and lamp.supports_hd_stream:
+        stops, gradient, options = _palette(lamp, item)
+        rendered = render_palette(lamp, stops, gradient=gradient, motion=_motion_of(item), **options)
+        if rendered.stream_spec is not None:
+            return render_stream_preview_frames(
+                normalize_stream_spec(rendered.stream_spec), num_pixels=24
+            )
+    if kind == "spec" and lamp.supports_hd_stream:
+        rendered = render(_spec(hass, lamp, item), lamp)
+        if rendered.stream_spec is not None:
+            return render_stream_preview_frames(
+                normalize_stream_spec(rendered.stream_spec), num_pixels=24
+            )
+    return result(loop_for(hass, lamp, item))
 
 
 def loop_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, Any]) -> Loop:
@@ -216,6 +272,16 @@ def prepare_apply(
     """Check the item and return its name and a coroutine function that plays it on `lamp`.
     Everything that can be refused is refused here, before the lamp is touched."""
     kind = item["type"]
+    if kind == "stream":
+        if not lamp.supports_hd_stream:
+            raise AiError("unsupported_lamp", f"{lamp.name} does not support 132-LED live streaming")
+        spec = _stream_spec(item)
+        name = (item.get("name") or "").strip() or "132-LED Stream"
+
+        async def _play_stream() -> None:
+            await lamp.async_start_stream_effect(spec, name=name)
+
+        return name, _play_stream
     if kind == "scene":
         name = item.get("name") or ""
         try:

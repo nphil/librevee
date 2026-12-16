@@ -24,7 +24,7 @@ from ..lamp import LibreveeLamp
 from . import engine, prompts, themes
 from .context import build_context
 from .providers import AiSettings, Provider, ProviderError, create_provider, parse_model_json
-from .render import Render, async_apply, render
+from .render import Render, async_apply, async_save_render, render
 from .spec import llm_schema, spec_from_model, validate_spec
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ class AiError(Exception):
 @dataclass
 class _Undo:
     expires: float
-    lamps: list[tuple[LibreveeLamp, bool | None, list[bytes] | None]]
+    lamps: list[tuple[LibreveeLamp, bool | None, list[bytes] | None, dict[str, Any] | None, str | None]]
 
 
 def _decode_image(image: Any) -> bytes:
@@ -113,7 +113,7 @@ class AiManager:
                 "suggest": False,
                 "taste": False,
                 "native_effects": True,
-                "stream_effects": False,
+                "stream_effects": True,
                 "stepped_effects": False,
             },
             "usage": {
@@ -231,13 +231,16 @@ class AiManager:
 
         meta: dict[str, Any] = {"source": "rules", "provider": None, "fallback_reason": None, "latency_ms": 0}
         started = time.monotonic()
-        make: Callable[[str], tuple[dict[str, Any], dict[str, list[str]]]] | None = None
+        make: Callable[[str, bool], tuple[dict[str, Any], dict[str, list[str]]]] | None = None
+        any_hd = any(lamp.supports_hd_stream for lamp in lamps.values())
         want_model = (mode in MODEL_MODES or use_ai == "always") and use_ai != "never"
         if photo and not getattr(self.provider, "vision", False) and use_ai != "always":
             want_model = False  # without a vision model the photo's own colours are the answer
         if want_model and self.provider is not None:
             try:
-                make = await self._model_maker(first.sku, req, ctx, seed, theme_id, image_url, meta)
+                make = await self._model_maker(
+                    first.sku, req, ctx, seed, theme_id, image_url, meta, hd=any_hd
+                )
             except ProviderError as err:
                 meta["fallback_reason"] = err.code
                 _LOGGER.info("AI look fell back to rules: %s (%s)", err.code, err)
@@ -280,35 +283,39 @@ class AiManager:
 
     def _render_all(self, lamps, make, pair, ctx):
         """Spec and render for every distinct lamp. Returns (renders by entity, (render, spec) by
-        lamp, the first lamp's spec). `make(sku)` gives a validated spec and its report."""
+        lamp, the first lamp's spec). `make(sku, hd)` gives a validated spec and its report."""
         renders: dict[str, Any] = {}
         rendered_by_lamp: dict[str, tuple[Render, dict[str, Any]]] = {}
         primary_spec: dict[str, Any] | None = None
         for i, (entity_id, lamp) in enumerate(lamps.items()):
             if lamp.device_id not in rendered_by_lamp:
-                spec, vreport = make(lamp.sku)
+                hd = lamp.supports_hd_stream
+                spec, vreport = make(lamp.sku, hd)
                 if i > 0 and pair in ("complement", "echo"):
                     spec = (engine.complement if pair == "complement" else engine.echo)(spec)
-                    spec, vreport = validate_spec(spec, lamp.sku, night=ctx.night)
+                    spec, vreport = validate_spec(spec, lamp.sku, night=ctx.night, hd=hd)
                 rendered_by_lamp[lamp.device_id] = (render(spec, lamp), spec)
                 for k, v in vreport.items():
                     rendered_by_lamp[lamp.device_id][0].report[k].extend(v)
             rendered, spec = rendered_by_lamp[lamp.device_id]
             primary_spec = primary_spec or spec
-            renders[entity_id] = {
+            entry: dict[str, Any] = {
                 "engine": rendered.engine,
                 "preview": rendered.preview,
                 "report": rendered.report,
             }
+            if rendered.stream_spec is not None:
+                entry["stream_spec"] = rendered.stream_spec
+            renders[entity_id] = entry
         assert primary_spec is not None
         return renders, rendered_by_lamp, primary_spec
 
     # -- a spec the card already has: apply it or save it ---------------------------------
 
     def _spec_maker(self, spec: Any, ctx):
-        def make(sku: str) -> tuple[dict[str, Any], dict[str, list[str]]]:
+        def make(sku: str, hd: bool = False) -> tuple[dict[str, Any], dict[str, list[str]]]:
             try:
-                return validate_spec(spec, sku, night=ctx.night)
+                return validate_spec(spec, sku, night=ctx.night, hd=hd)
             except ValueError as err:
                 raise AiError("invalid_format", f"not a usable look: {err}") from err
 
@@ -333,10 +340,10 @@ class AiManager:
     async def async_save_spec(
         self, lamp: LibreveeLamp, name: str, spec: Any, kind: str = "snapshot"
     ) -> dict[str, Any]:
-        """`librevee/ai/save`: store a spec's frames as a look (the name gets a number if taken)."""
+        """`librevee/ai/save`: store a spec's frames (and 132-LED stream on patched lamps) as a look."""
         ctx = build_context(self.hass)
-        checked, _ = self._spec_maker(spec, ctx)(lamp.sku)
-        frames = render(checked, lamp).frames
+        checked, _ = self._spec_maker(spec, ctx)(lamp.sku, lamp.supports_hd_stream)
+        rendered = render(checked, lamp)
         taken = set(lamp.looks.names(lamp.device_id, kind))
         base = name.strip()[:60] or checked["name"]
         final, n = base, 1
@@ -344,7 +351,7 @@ class AiManager:
             n += 1
             final = f"{base} {n}"
         try:
-            await lamp.async_save_look(final, frames, kind)
+            await async_save_render(lamp, final, rendered, kind=kind)
         except HomeAssistantError as err:
             raise AiError("invalid_format", str(err)) from err
         return {"saved": True, "name": final}
@@ -352,7 +359,7 @@ class AiManager:
     # -- makers: how a spec for a given lamp model is produced ----------------------------
 
     def _rules_maker(self, req, ctx, seed, theme_id, photo):
-        def make(sku: str) -> tuple[dict[str, Any], dict[str, list[str]]]:
+        def make(sku: str, hd: bool = False) -> tuple[dict[str, Any], dict[str, list[str]]]:
             raw = engine.generate(
                 sku=sku,
                 ctx=ctx,
@@ -365,12 +372,13 @@ class AiManager:
                 refine=req.get("refine") or "",
                 lock=req.get("lock") or [],
                 colours=photo,
+                hd=hd,
             )
-            return validate_spec(raw, sku, night=ctx.night)
+            return validate_spec(raw, sku, night=ctx.night, hd=hd)
 
         return make
 
-    async def _model_maker(self, sku, req, ctx, seed, theme_id, image_url, meta):
+    async def _model_maker(self, sku, req, ctx, seed, theme_id, image_url, meta, *, hd: bool = False):
         """Ask the model once; the answer then serves every lamp model. Raises ProviderError."""
         assert self.provider is not None
         provider = self.provider
@@ -390,9 +398,9 @@ class AiManager:
         )
         use_image = image_url if getattr(provider, "vision", False) else None
         self._take_slot(provider)
-        messages = prompts.build_messages(sku, tail)
+        messages = prompts.build_messages(sku, tail, hd=hd)
         temperature = TEMPERATURE["refine" if mode == "refine" else "create"]
-        schema = llm_schema()
+        schema = llm_schema(hd=hd)
         raw: dict[str, Any] | None = None
         for attempt in range(2):  # one repair retry, then give up
             try:
@@ -405,7 +413,7 @@ class AiManager:
             self.tokens_day += done.tokens
             try:
                 raw = parse_model_json(done.content)
-                spec_from_model(raw, sku, theme=theme["id"] if theme else None, night=ctx.night)
+                spec_from_model(raw, sku, theme=theme["id"] if theme else None, night=ctx.night, hd=hd)
                 break
             except ValueError as err:
                 raw = None
@@ -425,9 +433,9 @@ class AiManager:
         meta.update(source="ai", provider=provider.kind)
         model_raw = raw
 
-        def make(for_sku: str) -> tuple[dict[str, Any], dict[str, list[str]]]:
+        def make(for_sku: str, for_hd: bool = False) -> tuple[dict[str, Any], dict[str, list[str]]]:
             return spec_from_model(
-                model_raw, for_sku, theme=theme["id"] if theme else None, night=ctx.night
+                model_raw, for_sku, theme=theme["id"] if theme else None, night=ctx.night, hd=for_hd
             )
 
         return make
@@ -447,7 +455,7 @@ class AiManager:
     # -- apply and undo --------------------------------------------------------------------
 
     async def _apply(self, lamps, rendered_by_lamp, mode, recommended) -> str:
-        undo: list[tuple[LibreveeLamp, bool | None, list[bytes] | None]] = []
+        undo: list[tuple[LibreveeLamp, bool | None, list[bytes] | None, dict[str, Any] | None, str | None]] = []
         done: set[str] = set()
         for entity_id, lamp in lamps.items():
             if lamp.device_id in done:
@@ -457,7 +465,9 @@ class AiManager:
                 before: list[bytes] | None = lamp.snapshot_frames()
             except HomeAssistantError:
                 before = None
-            undo.append((lamp, lamp.state.power, before))
+            before_stream = dict(lamp.state.active_stream) if lamp.state.active_stream is not None else None
+            before_name = (lamp.state.active or {}).get("name")
+            undo.append((lamp, lamp.state.power, before, before_stream, before_name))
             scenes = recommended.get(entity_id) or []
             if mode == "scene" and scenes:
                 await lamp.async_apply_scene(scenes[0])
@@ -472,10 +482,15 @@ class AiManager:
         except HomeAssistantError:
             before = None
         power = lamp.state.power
+        before_stream = dict(lamp.state.active_stream) if lamp.state.active_stream is not None else None
+        before_name = (lamp.state.active or {}).get("name")
         await action()
-        return self._remember([(lamp, power, before)])
+        return self._remember([(lamp, power, before, before_stream, before_name)])
 
-    def _remember(self, undo: list[tuple[LibreveeLamp, bool | None, list[bytes] | None]]) -> str:
+    def _remember(
+        self,
+        undo: list[tuple[LibreveeLamp, bool | None, list[bytes] | None, dict[str, Any] | None, str | None]],
+    ) -> str:
         token = uuid.uuid4().hex
         now = time.monotonic()
         for old in [t for t, u in self._undo.items() if u.expires < now]:
@@ -489,8 +504,13 @@ class AiManager:
         undo = self._undo.pop(token, None)
         if undo is None or undo.expires < time.monotonic():
             raise AiError("not_found", "nothing to undo (it expired, or was already undone)")
-        for lamp, power, frames in undo.lamps:
+        for lamp, power, frames, before_stream, before_name in undo.lamps:
+            if before_stream is not None and lamp.supports_hd_stream and power is not False:
+                await lamp.async_start_stream_effect(before_stream, name=before_name)
+                continue
             if frames:
                 await lamp.async_send_frames(frames)
+            elif lamp.stream_runner.active:
+                await lamp.async_stop_stream_effect(send_stop=True)
             if power is False:
                 await lamp.async_turn_off()

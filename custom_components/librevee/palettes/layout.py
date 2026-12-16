@@ -14,6 +14,13 @@ from ..ai import palette as pal
 from ..ai.render import Render, _groups, native_frames
 from ..lamp import LibreveeLamp
 from ..models import ZONE_IDS
+from ..stream_engine import (
+    HD_MOTIONS,
+    MAX_STOPS as STREAM_MAX_STOPS,
+    StreamSpec,
+    normalize_stream_spec,
+    stream_spec_fallback_frames,
+)
 
 Stop = tuple[float, pal.Rgb]
 
@@ -105,6 +112,76 @@ def segment_colors(
     return [floor(c) for c in colours]
 
 
+def palette_to_stream_spec(
+    stops: list[Stop],
+    *,
+    gradient: bool,
+    motion: dict[str, Any] | None = None,
+    layout: str | None = None,
+    reverse: bool = False,
+    mirror: bool = False,
+    rotate: int = 0,
+    boost_saturation: bool = False,
+    warm_white: int = 0,
+    cold_white: int = 0,
+    brightness: int = 100,
+) -> StreamSpec:
+    """Convert a palette (up to 16 stops with true positions) into a 132-LED `StreamSpec`."""
+    # Downsample to at most 16 stops while preserving first/last endpoints and true positions
+    work: list[Stop]
+    if len(stops) <= STREAM_MAX_STOPS:
+        work = [(min(1.0, max(0.0, float(p))), c) for p, c in stops]
+    else:
+        work = [(i / (STREAM_MAX_STOPS - 1), sample(stops, i / (STREAM_MAX_STOPS - 1))) for i in range(STREAM_MAX_STOPS)]
+
+    if mirror and len(work) > 1:
+        half = [(p * 0.5, c) for p, c in work]
+        back = [(1.0 - p * 0.5, c) for p, c in reversed(work[:-1])]
+        combined = half + back
+        if len(combined) > STREAM_MAX_STOPS:
+            work = [(i / (STREAM_MAX_STOPS - 1), sample(combined, i / (STREAM_MAX_STOPS - 1))) for i in range(STREAM_MAX_STOPS)]
+        else:
+            work = combined
+
+    if reverse:
+        work = [(1.0 - p, c) for p, c in reversed(work)]
+
+    if rotate:
+        shift = (rotate % 8) / 8.0
+        work = sorted((((p + shift) % 1.0, c) for p, c in work), key=lambda item: item[0])
+
+    formatted_stops: list[dict[str, Any]] = []
+    for pos, rgb in work:
+        c = boost(rgb) if boost_saturation else rgb
+        c = floor(c)
+        formatted_stops.append({"pos": round(pos, 4), "color": [c[0], c[1], c[2]]})
+
+    smooth = layout == "smooth" or (layout is None and (gradient or len(stops) >= 5))
+    m_raw = str((motion or {}).get("type") or "still").strip().lower()
+    if m_raw in ("static", "none"):
+        m_type = "still"
+    elif m_raw == "wave":
+        m_type = "aurora"
+    elif m_raw == "pulse":
+        m_type = "breathe"
+    elif m_raw in HD_MOTIONS:
+        m_type = m_raw
+    else:
+        m_type = "still"
+    speed = max(1, min(100, int((motion or {}).get("speed", 50))))
+    return normalize_stream_spec(
+        {
+            "stops": formatted_stops,
+            "smooth": smooth,
+            "motion": m_type,
+            "speed": speed,
+            "warm_white": max(0, min(100, int(warm_white))),
+            "cold_white": max(0, min(100, int(cold_white))),
+            "brightness": max(1, min(100, int(brightness))),
+        }
+    )
+
+
 def render_palette(
     lamp: LibreveeLamp, stops: list[Stop], *, gradient: bool, motion: dict[str, Any] | None = None, **options: Any
 ) -> Render:
@@ -112,8 +189,11 @@ def render_palette(
 
     With a `motion` (flow, breathe, twinkle, chase, step) the lamp plays its own effect over
     the same colours (`engine` "native"); without one, or when it cannot, the look is still.
+    On patched 132-LED lamps, preserves up to 16 stops and supports all 12 `HD_MOTIONS` + dual white.
     """
     report: dict[str, list[str]] = {"clamped": [], "dropped": [], "approximated": []}
+    warm_white = int(options.pop("warm_white", 0) or 0)
+    cold_white = int(options.pop("cold_white", 0) or 0)
     ring = bool(lamp.model.zones)
     n = lamp.segment_count
     colours = segment_colors(stops, n, gradient=gradient, ring=ring, **options)
@@ -125,6 +205,31 @@ def render_palette(
     smooth = options.get("layout") == "smooth" or (options.get("layout") is None and (gradient or len(stops) >= 5))
     stop_rgb = [c for _, c in stops]
     if not ring:
+        if lamp.supports_hd_stream:
+            stream_spec = palette_to_stream_spec(
+                stops,
+                gradient=gradient,
+                motion=motion,
+                layout=options.get("layout"),
+                reverse=bool(options.get("reverse", False)),
+                mirror=bool(options.get("mirror", False)),
+                rotate=int(options.get("rotate", 0) or 0),
+                boost_saturation=bool(options.get("boost_saturation", False)),
+                warm_white=warm_white,
+                cold_white=cold_white,
+                brightness=lamp.state.brightness,
+            )
+            fallback = stream_spec_fallback_frames(lamp, stream_spec)
+            preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
+            preview["white_blend"] = {"warm": stream_spec.warm_white, "cold": stream_spec.cold_white}
+            return Render(
+                fallback,
+                preview,
+                report,
+                None,
+                "stream",
+                stream_spec=stream_spec.as_dict(),
+            )
         native = native_frames(lamp, motion, [tuple(c) for c in colours], stop_rgb, None, report, smooth=smooth)
         if native is not None:
             preview["body"]["motion"] = dict(motion or {})

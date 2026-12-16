@@ -13,31 +13,52 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
 from . import AiSettings
-from ..spec import ENERGIES, LAYOUTS, MIN_BRIGHTNESS
+from ..spec import ENERGIES, HD_MODEL_MOTIONS, LAYOUTS, MIN_BRIGHTNESS
 from .base import Completion, Provider, ProviderError
 
 
-def _structure() -> vol.Schema:
+def _structure(*, hd: bool = False) -> vol.Schema:
     text = selector.TextSelector()
-    return vol.Schema(
-        {
-            vol.Required("name", description="A short name, 2 to 4 words"): text,
-            vol.Required("reason", description="One short sentence, at most 90 characters"): text,
-            vol.Required(
-                "palette", description="3 to 5 colours as #RRGGBB, the main colour first"
-            ): selector.TextSelector(selector.TextSelectorConfig(multiple=True)),
-            vol.Required("layout"): selector.SelectSelector(
-                selector.SelectSelectorConfig(options=list(LAYOUTS))
+    fields: dict[Any, Any] = {
+        vol.Required("name", description="A short name, 2 to 4 words"): text,
+        vol.Required("reason", description="One short sentence, at most 90 characters"): text,
+        vol.Required(
+            "palette", description="3 to 5 colours as #RRGGBB, the main colour first"
+        ): selector.TextSelector(selector.TextSelectorConfig(multiple=True)),
+        vol.Required("layout"): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=list(LAYOUTS))
+        ),
+        vol.Required("energy"): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=list(ENERGIES))
+        ),
+        vol.Required(
+            "motion",
+            description=(
+                f"One of {', '.join(HD_MODEL_MOTIONS)}" if hd else 'Always "none"'
             ),
-            vol.Required("energy"): selector.SelectSelector(
-                selector.SelectSelectorConfig(options=list(ENERGIES))
-            ),
-            vol.Required("motion", description='Always "none"'): text,
-            vol.Required("brightness_pct"): selector.NumberSelector(
-                selector.NumberSelectorConfig(min=MIN_BRIGHTNESS, max=100)
-            ),
-        }
-    )
+        ): (
+            selector.SelectSelector(selector.SelectSelectorConfig(options=list(HD_MODEL_MOTIONS)))
+            if hd
+            else text
+        ),
+        vol.Required("brightness_pct"): selector.NumberSelector(
+            selector.NumberSelectorConfig(min=MIN_BRIGHTNESS, max=100)
+        ),
+    }
+    if hd:
+        fields[vol.Optional("white_blend")] = vol.Schema(
+            {
+                vol.Optional("warm_white", default=0): selector.NumberSelector(
+                    selector.NumberSelectorConfig(min=0, max=100)
+                ),
+                vol.Optional("cold_white", default=0): selector.NumberSelector(
+                    selector.NumberSelectorConfig(min=0, max=100)
+                ),
+            }
+        )
+        fields[vol.Optional("stops")] = selector.ObjectSelector()
+        fields[vol.Optional("smooth")] = selector.BooleanSelector()
+    return vol.Schema(fields)
 
 
 class HaAiTaskProvider(Provider):
@@ -66,6 +87,7 @@ class HaAiTaskProvider(Provider):
         instructions = "\n\n".join(m["content"] for m in messages if m["role"] in ("system",)) + (
             "\n\n" + messages[-1]["content"]
         )
+        hd = isinstance(schema, dict) and "white_blend" in (schema.get("properties") or {})
         started = time.monotonic()
         try:
             async with asyncio.timeout(self._s.timeout):
@@ -74,7 +96,7 @@ class HaAiTaskProvider(Provider):
                     task_name="Librevee look",
                     entity_id=self._s.entity_id or None,
                     instructions=instructions,
-                    structure=_structure(),
+                    structure=_structure(hd=hd),
                 )
         except TimeoutError as err:
             raise ProviderError("ai_timeout", "the AI task took too long") from err

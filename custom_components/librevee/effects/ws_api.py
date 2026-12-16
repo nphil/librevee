@@ -1,4 +1,4 @@
-"""WebSocket: `librevee/effects/frames`, a loop of colours the card draws for an item."""
+"""WebSocket: `librevee/effects/frames`, `librevee/preview/*`, and `librevee/stream/*`."""
 
 from __future__ import annotations
 
@@ -8,16 +8,20 @@ import voluptuous as vol
 
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from ..ai import AiError
 from ..ai.ws_api import _fail, _lamp
+from ..looks import KIND_DIY
 from ..palettes.ws_api import _HEX, _STOP
 from ..preview import DEFAULT_SECONDS, MAX_SECONDS
-from .items import loop_for, prepare_apply, result
+from ..stream_engine import HD_MOTIONS, normalize_stream_spec
+from .items import frames_result_for, prepare_apply
 from .encoder import NATIVE_MOTIONS
 
-ITEM_TYPES = ("scene", "look", "palette", "spec", "active")
+ITEM_TYPES = ("scene", "look", "palette", "spec", "active", "stream")
+_ITEM_MOTIONS = tuple(dict.fromkeys(("static", "none", *NATIVE_MOTIONS, *HD_MOTIONS)))
 
 ITEM = vol.Schema(
     {
@@ -26,7 +30,7 @@ ITEM = vol.Schema(
         vol.Optional("kind"): vol.In(("snapshot", "diy")),
         vol.Exclusive("colors", "palette"): vol.All([_HEX], vol.Length(min=1, max=32)),
         vol.Exclusive("stops", "palette"): vol.All([_STOP], vol.Length(min=2, max=32)),
-        vol.Optional("motion", default="static"): vol.In(("static", "none", *NATIVE_MOTIONS)),
+        vol.Optional("motion", default="static"): vol.In(_ITEM_MOTIONS),
         vol.Optional("speed"): vol.All(int, vol.Range(min=0, max=100)),
         vol.Optional("depth"): vol.All(int, vol.Range(min=0, max=100)),
         vol.Optional("dir"): vol.In(("cw", "ccw", "up", "down")),
@@ -35,6 +39,8 @@ ITEM = vol.Schema(
         vol.Optional("mirror"): bool,
         vol.Optional("rotate"): vol.All(int, vol.Range(min=-8, max=8)),
         vol.Optional("boost_saturation"): bool,
+        vol.Optional("warm_white"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+        vol.Optional("cold_white"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional("spec"): dict,
     }
 )
@@ -42,7 +48,15 @@ ITEM = vol.Schema(
 
 @callback
 def async_register(hass: HomeAssistant) -> None:
-    for handler in (ws_frames, ws_preview_start, ws_preview_keep, ws_preview_stop):
+    for handler in (
+        ws_frames,
+        ws_preview_start,
+        ws_preview_keep,
+        ws_preview_stop,
+        ws_stream_apply,
+        ws_stream_save,
+        ws_stream_stop,
+    ):
         websocket_api.async_register_command(hass, handler)
 
 
@@ -53,11 +67,11 @@ def async_register(hass: HomeAssistant) -> None:
 async def ws_frames(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
         lamp = _lamp(hass, msg["entity_id"])
-        loop = loop_for(hass, lamp, msg["item"])
+        res = frames_result_for(hass, lamp, msg["item"])
     except AiError as err:
         _fail(connection, msg["id"], err)
         return
-    connection.send_result(msg["id"], result(loop))
+    connection.send_result(msg["id"], res)
 
 
 @websocket_api.websocket_command(
@@ -111,6 +125,93 @@ async def ws_preview_stop(hass: HomeAssistant, connection: websocket_api.ActiveC
         _fail(connection, msg["id"], err)
         return
     connection.send_result(msg["id"], {"stopped": await lamp.preview.async_stop()})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "librevee/stream/apply",
+        vol.Required("entity_id"): cv.entity_id,
+        vol.Required("spec"): dict,
+        vol.Optional("name"): vol.Any(None, vol.All(str, vol.Length(max=60))),
+    }
+)
+@websocket_api.async_response
+async def ws_stream_apply(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Start or live-update the 132-LED + dual-white stream on a patched lamp."""
+    try:
+        lamp = _lamp(hass, msg["entity_id"])
+        if not lamp.supports_hd_stream:
+            raise AiError("unsupported_lamp", f"{lamp.name} does not support 132-LED live streaming")
+        if not lamp.connected:
+            raise AiError("lamp_unavailable", "the lamp is not answering on the network")
+        try:
+            spec = normalize_stream_spec(msg["spec"])
+        except ValueError as err:
+            raise AiError("invalid_format", str(err)) from err
+        try:
+            norm = await lamp.async_start_stream_effect(spec, name=msg.get("name"))
+        except HomeAssistantError as err:
+            raise AiError("invalid_format", str(err)) from err
+    except AiError as err:
+        _fail(connection, msg["id"], err)
+        return
+    connection.send_result(msg["id"], {"applied": True, "spec": norm.as_dict()})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "librevee/stream/save",
+        vol.Required("entity_id"): cv.entity_id,
+        vol.Required("name"): vol.All(str, vol.Length(min=1, max=60)),
+        vol.Required("spec"): dict,
+    }
+)
+@websocket_api.async_response
+async def ws_stream_save(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Save a 132-LED `StreamSpec` as a named DIY look (with 8-segment fallback frames)."""
+    try:
+        lamp = _lamp(hass, msg["entity_id"])
+        try:
+            norm = normalize_stream_spec(msg["spec"])
+        except ValueError as err:
+            raise AiError("invalid_format", str(err)) from err
+        clean_name = msg["name"].strip()[:60]
+        if not clean_name or clean_name == "None":
+            raise AiError("invalid_format", "a look needs a name (and not 'None')")
+        try:
+            await lamp.async_save_stream_look(clean_name, norm)
+        except HomeAssistantError as err:
+            raise AiError("invalid_format", str(err)) from err
+    except AiError as err:
+        _fail(connection, msg["id"], err)
+        return
+    connection.send_result(
+        msg["id"],
+        {
+            "saved": True,
+            "name": clean_name,
+            "looks": lamp.looks_by_kind(),
+            "spec": norm.as_dict(),
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "librevee/stream/stop",
+        vol.Required("entity_id"): cv.entity_id,
+    }
+)
+@websocket_api.async_response
+async def ws_stream_stop(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Stop the active 132-LED stream cleanly."""
+    try:
+        lamp = _lamp(hass, msg["entity_id"])
+        await lamp.async_stop_stream_effect(send_stop=True)
+    except AiError as err:
+        _fail(connection, msg["id"], err)
+        return
+    connection.send_result(msg["id"], {"stopped": True})
 
 
 def _check(lamp, msg: dict[str, Any]) -> None:

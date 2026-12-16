@@ -82,8 +82,25 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.4.0";
+const CARD_VERSION = "0.5.0";
 const CARD_TAG = "librevee-light-card";
+
+const HD_MOTIONS = [
+  ["still", "Still"],
+  ["flow", "Flow"],
+  ["breathe", "Breathe"],
+  ["twinkle", "Twinkle"],
+  ["chase", "Chase"],
+  ["step", "Step"],
+  ["comet", "Comet"],
+  ["aurora", "Aurora"],
+  ["embers", "Embers"],
+  ["rain", "Rain"],
+  ["prism", "Prism"],
+  ["sound", "Sound"],
+];
+const HD_MOTION_LABELS = Object.fromEntries(HD_MOTIONS);
+const HD_MAX_STOPS = 12;
 
 const RF_KEY_LABELS = {
   power: "Power",
@@ -213,6 +230,7 @@ const ICONS = {
   more: '<circle cx="5.5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="18.5" cy="12" r="1.4"/>',
   rotate: '<path d="M19 12a7 7 0 1 1-2.2-5.1M19 4v4h-4"/>',
   flip: '<path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4"/>',
+  distribute: '<path d="M5 5v14M12 7v10M19 5v14"/>',
   globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>',
   palette: '<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.2 0 1.9-.9 1.9-1.8 0-.5-.2-.9-.5-1.3-.3-.4-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16.5a4 4 0 0 0 4-4c0-4-3.8-7.2-8.5-7.2z"/><path d="M7.6 11.5h.01M10 7.8h.01M14.4 7.8h.01"/>',
   user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/>',
@@ -381,6 +399,92 @@ function sampleAt(pts, t) {
     }
   }
   return pts[pts.length - 1].rgb;
+}
+
+// ---------- 132-LED stream helpers (patched H6072) ----------
+
+function sortHdStops(stops) {
+  return stops.slice().sort((a, b) => a.pos - b.pos || a.id - b.id);
+}
+
+// Matches stream_engine.py `_sample_stops` (linear RGB when smooth, midpoint bands when crisp).
+function sampleHdStops(stops, u, smooth) {
+  const sorted = sortHdStops(stops);
+  const n = sorted.length;
+  if (!n) return [255, 255, 255];
+  if (n === 1 || u <= sorted[0].pos) return sorted[0].color.slice();
+  if (u >= sorted[n - 1].pos) return sorted[n - 1].color.slice();
+  if (!smooth) {
+    for (let i = 0; i < n - 1; i++) {
+      if (u < 0.5 * (sorted[i].pos + sorted[i + 1].pos)) return sorted[i].color.slice();
+    }
+    return sorted[n - 1].color.slice();
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = sorted[i].pos;
+    const p1 = sorted[i + 1].pos;
+    if (u <= p1) {
+      const span = p1 - p0;
+      const frac = span <= 1e-6 ? 0 : (u - p0) / span;
+      const c0 = sorted[i].color;
+      const c1 = sorted[i + 1].color;
+      return [
+        Math.round(c0[0] + (c1[0] - c0[0]) * frac),
+        Math.round(c0[1] + (c1[1] - c0[1]) * frac),
+        Math.round(c0[2] + (c1[2] - c0[2]) * frac),
+      ];
+    }
+  }
+  return sorted[n - 1].color.slice();
+}
+
+function hdGradientEntries(stops, smooth) {
+  const sorted = sortHdStops(stops);
+  const n = sorted.length;
+  if (!n) return [{ off: 0, color: [255, 255, 255] }, { off: 1, color: [255, 255, 255] }];
+  if (n === 1) return [{ off: 0, color: sorted[0].color }, { off: 1, color: sorted[0].color }];
+  if (smooth) return sorted.map((s) => ({ off: clamp(s.pos, 0, 1), color: s.color }));
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const lo = i === 0 ? 0 : 0.5 * (sorted[i - 1].pos + sorted[i].pos);
+    const hi = i === n - 1 ? 1 : 0.5 * (sorted[i].pos + sorted[i + 1].pos);
+    out.push({ off: clamp(lo, 0, 1), color: sorted[i].color });
+    out.push({ off: clamp(hi, 0, 1), color: sorted[i].color });
+  }
+  return out;
+}
+
+function hdGradientCss(stops, smooth, dir = "to right") {
+  const entries = hdGradientEntries(stops, smooth);
+  return `linear-gradient(${dir}, ${entries.map((e) => `${cssRgb(e.color)} ${(e.off * 100).toFixed(2)}%`).join(", ")})`;
+}
+
+// Subtle warm/cool ambient wash colour and normalized strength (0..1) for the Lyra stage.
+function hdWhiteBlendWash(warm, cold) {
+  const w = clamp(Number(warm) || 0, 0, 100);
+  const c = clamp(Number(cold) || 0, 0, 100);
+  const total = w + c;
+  if (total <= 0) return null;
+  const ww = [255, 200, 134];
+  const cw = [214, 234, 255];
+  const rw = w / total;
+  const rc = c / total;
+  return {
+    rgb: [
+      Math.round(ww[0] * rw + cw[0] * rc),
+      Math.round(ww[1] * rw + cw[1] * rc),
+      Math.round(ww[2] * rw + cw[2] * rc),
+    ],
+    strength: clamp(Math.max(w, c) / 100, 0, 1),
+  };
+}
+
+function normHdMotion(m) {
+  const s = String(m || "still").toLowerCase();
+  if (s === "none" || s === "static") return "still";
+  if (s === "wave") return "aurora";
+  if (s === "pulse") return "breathe";
+  return Object.hasOwn(HD_MOTION_LABELS, s) ? s : "still";
 }
 
 // One palette from the integration, whatever the source: {id, title, source, tags, attribution, likes, kind, stops, colors}.
@@ -652,9 +756,10 @@ function heroLyra(n, order) {
     <path d="M110 0V374"/>
     <path d="M110 374L0 404M110 374L220 404"/>
   </g>
-  <ellipse cx="110" cy="384" rx="70" ry="9" style="fill:var(--c${floorSeg});opacity:calc(var(--aura) * .45)" filter="url(#llBlurS)"/>
+  <ellipse class="ll-lyra-floor" cx="110" cy="384" rx="70" ry="9" style="fill:var(--c${floorSeg});opacity:calc(var(--aura) * .45)" filter="url(#llBlurS)"/>
   <ellipse cx="110" cy="383" rx="42" ry="6" fill="rgba(0,0,0,.5)"/>
   <g class="ll-aura" style="opacity:var(--aura)">
+    <rect class="ll-white-wash" x="28" y="${y0 - 12}" width="164" height="${y1 - y0 + 24}" rx="82" style="fill:var(--wb-col, transparent);opacity:var(--wb-op, 0)" filter="url(#llBlur)"/>
     <g mask="url(#llWallFade)"><rect x="6" y="${y0 - 6}" width="208" height="${y1 - y0 + 12}" fill="url(#llLine)" filter="url(#llBlur)"/></g>
     <rect x="95" y="${y0 - 2}" width="30" height="${y1 - y0 + 4}" rx="15" fill="url(#llLine)" filter="url(#llBlurS)"/>
   </g>
@@ -671,6 +776,10 @@ function heroLyra(n, order) {
   <ellipse cx="110" cy="366" rx="9" ry="2" fill="#0a0c10"/>
   <path class="ll-ticks" d="${ticks}"/>
   <g class="ll-lbls">${lbls}</g>
+  <g class="ll-hd-ind" data-r="hdInd" hidden aria-hidden="true">
+    <line x1="118" y1="30" x2="127" y2="30" stroke="rgba(255,255,255,.78)" stroke-width="1.6" stroke-linecap="round"/>
+    <circle cx="131" cy="30" r="3.4" style="fill:var(--hd-ind-col, #fff)" stroke="#fff" stroke-width="1.2"/>
+  </g>
   <g class="ll-hits">${hits}</g>
 </svg>`;
 }
@@ -1823,6 +1932,62 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-rf-hint { font-size: 12px; color: var(--ll-fg2); line-height: 1.35; overflow-wrap: anywhere; }
 .ll-rf-hint code { font-family: var(--ha-font-family-code, ui-monospace, SFMono-Regular, monospace); font-size: 11.5px; padding: 1px 5px; border-radius: 5px; background: var(--ll-surface-2); color: var(--primary-text-color); }
 
+/* 132-LED HD Studio (patched H6072) */
+.ll-hd-pane { display: grid; gap: 18px; min-width: 0; max-width: 100%; }
+.ll-gbar-wrap { display: grid; gap: 5px; min-width: 0; max-width: 100%; }
+.ll-gbar {
+  position: relative; width: 100%; max-width: 100%; height: 44px; border-radius: 12px;
+  border: 1px solid var(--ll-border); background: var(--ll-surface-2);
+  touch-action: none; user-select: none; -webkit-user-select: none; cursor: crosshair;
+}
+.ll-gbar-stops { position: absolute; inset: 0 14px; pointer-events: none; }
+.ll-stop {
+  position: absolute; top: 50%; left: 0%; width: 44px; height: 44px;
+  transform: translate(-50%, -50%); display: grid; place-items: center;
+  border-radius: 50%; pointer-events: auto; cursor: grab; touch-action: none;
+  z-index: 1;
+}
+.ll-stop:active { cursor: grabbing; }
+.ll-stop.is-sel { z-index: 2; }
+.ll-stop-dot {
+  width: 26px; height: 26px; border-radius: 50%; background: var(--sc, #fff);
+  box-shadow: 0 0 0 2px #fff, 0 2px 5px rgba(0, 0, 0, 0.42);
+  transition: transform 150ms var(--ll-ease), box-shadow 150ms var(--ll-ease);
+}
+.ll-stop:hover .ll-stop-dot { transform: scale(1.08); }
+.ll-stop.is-sel .ll-stop-dot {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 4.5px var(--ll-accent);
+}
+.ll-stop:focus-visible { outline: none; }
+.ll-stop:focus-visible .ll-stop-dot {
+  box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 5px var(--ll-accent);
+}
+.ll-gbar-ends { display: flex; justify-content: space-between; font-size: 11px; color: var(--ll-fg2); padding: 0 2px; }
+.ll-hd-util { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.ll-hd-blend { flex: 1 1 148px; max-width: 200px; }
+.ll-hd-blend button { min-height: 36px; font-size: 13px; padding: 0 10px; }
+.ll-hd-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.ll-hd-ibtn {
+  width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center;
+  border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color);
+  transition: background 150ms var(--ll-ease), color 150ms var(--ll-ease), transform 150ms var(--ll-ease);
+}
+.ll-hd-ibtn:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-hd-ibtn:active:not(:disabled) { transform: scale(0.94); }
+.ll-hd-ibtn:disabled { opacity: 0.4; }
+.ll-hd-ibtn.danger:not(:disabled) { color: var(--ll-fault); }
+.ll-hd-mic-note {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 10px 8px 12px; border-radius: 10px; background: var(--ll-surface-2);
+  font-size: 12.5px; color: var(--ll-fg2); min-width: 0; max-width: 100%;
+}
+.ll-hd-mic-note span { min-width: 0; }
+.ll-hd-white-grid { display: grid; gap: 10px; min-width: 0; max-width: 100%; }
+.ll-hd-count { font-variant-numeric: tabular-nums; }
+.ll-pal-motions { padding: 2px 0 4px; }
+.ll-pal-motions .ll-chip { min-height: 38px; padding: 0 13px; font-size: 13px; }
+
 /* Themes */
 .ll-themes { display: grid; min-width: 0; }
 .ll-theme-rail { gap: 10px; }
@@ -1843,8 +2008,9 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
   .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-pvbar, .ll-q-art, .ll-ring-hint, .ll-sel, .ll-bloom { animation: none !important; }
   * { transition-duration: 0.01ms !important; }
   .ll-tile-hit:active { transform: none; }
-  .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active { transform: none; }
+  .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active, .ll-hd-ibtn:active { transform: none; }
   .ll-theme:active, .ll-surprise:active { transform: none; }
+  .ll-stop:hover .ll-stop-dot, .ll-stop.is-sel .ll-stop-dot { transform: none; }
 }
 `;
 
@@ -2233,6 +2399,12 @@ class LibreveeLightCard extends HTMLElement {
     this._aiState = "unknown";
     this._ideasKey = "";
     this._reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this._hd = null;
+    this._hdBeforePreview = undefined;
+    this._hdDragging = null;
+    this._hdLocalUntil = 0;
+    this._lyraHdMode = false;
+    this._hdApplyThrottled = throttle(() => this._hdApplyNow(), 80);
   }
 
   static getStubConfig(hass) {
@@ -2279,6 +2451,11 @@ class LibreveeLightCard extends HTMLElement {
     this._rtServerSigs = null;
     this._rtShapeSig = "";
     this._rtServer = null;
+    this._hd = null;
+    this._hdBeforePreview = undefined;
+    this._hdDragging = null;
+    this._hdLocalUntil = 0;
+    this._lyraHdMode = false;
     if (this._hass) this._render(true);
   }
 
@@ -2297,6 +2474,8 @@ class LibreveeLightCard extends HTMLElement {
     window.clearTimeout(this._optTimer);
     window.clearTimeout(this._ui.toastTimer);
     window.clearTimeout(this._pal.timer);
+    this._hdApplyThrottled?.cancel();
+    this._hdDragging = null;
     this._palStop();
     window.clearInterval(this._pvIv);
     this._pvIv = 0;
@@ -2752,6 +2931,56 @@ class LibreveeLightCard extends HTMLElement {
                   </div>
                 </section>
               </div>
+              <div class="ll-hd-pane" data-r="panelHd" hidden>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>132-LED light bar</h3><span class="ll-last ll-hd-count" data-r="hdCount"></span></div>
+                  <p class="ll-note" data-r="hdHelp">Drag handles to blend. Tap the bar to add a stop.</p>
+                  <div class="ll-gbar-wrap">
+                    <div class="ll-gbar" data-r="hdBar">
+                      <div class="ll-gbar-stops" data-r="hdStops"></div>
+                    </div>
+                    <div class="ll-gbar-ends">${this._config.segment_order === "bottom" ? "<span>Bottom</span><span>Top</span>" : "<span>Top</span><span>Bottom</span>"}</div>
+                  </div>
+                  <div class="ll-hd-util">
+                    <div class="ll-switch ll-hd-blend" role="group" aria-label="Blend mode">
+                      <button type="button" data-act="hd-smooth" data-v="1" class="is-on" aria-pressed="true">Smooth</button>
+                      <button type="button" data-act="hd-smooth" data-v="0" aria-pressed="false">Crisp</button>
+                    </div>
+                    <div class="ll-hd-actions" role="group" aria-label="Stop actions">
+                      <button type="button" class="ll-hd-ibtn" data-act="hd-reverse" title="Reverse stops" aria-label="Reverse stops">${icon("flip", 18)}</button>
+                      <button type="button" class="ll-hd-ibtn" data-act="hd-space" title="Evenly space stops" aria-label="Evenly space stops">${icon("distribute", 18)}</button>
+                      <button type="button" class="ll-hd-ibtn danger" data-act="hd-remove" data-r="hdRemove" title="Remove selected stop" aria-label="Remove selected stop">${icon("trash", 18)}</button>
+                    </div>
+                  </div>
+                </section>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3 data-r="hdColorTitle">Selected stop</h3></div>
+                  <div data-r="hdBriSlot"></div>
+                  <div data-r="hdPickSlot"></div>
+                </section>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>Motion</h3></div>
+                  <div class="ll-rail" data-r="hdMotionRail" role="group" aria-label="Motion">
+                    ${HD_MOTIONS.map(([k, l]) => `<button type="button" class="ll-chip" data-act="hd-motion" data-v="${k}" aria-pressed="${k === "still"}">${l}</button>`).join("")}
+                  </div>
+                  <div class="ll-hd-mic-note" data-r="hdMicNote" role="status" hidden>
+                    <span>Hardware mic is off</span>
+                    <button type="button" class="ll-btn sm" data-act="hd-mic-on">Turn mic on</button>
+                  </div>
+                  <div data-r="hdSpeedSlot" hidden></div>
+                </section>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>White blend</h3></div>
+                  <div class="ll-hd-white-grid">
+                    <div data-r="hdWarmSlot"></div>
+                    <div data-r="hdColdSlot"></div>
+                  </div>
+                </section>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>Ready-made colours</h3></div>
+                  <div class="ll-palettes">${GRADIENTS.map((g) => `<button type="button" class="ll-pal" data-act="hd-preset" data-name="${g.name}"><i style="--g:linear-gradient(to right,${g.stops.join(",")})"></i>${g.name}</button>`).join("")}</div>
+                </section>
+              </div>
               <section class="ll-savebar">
                 <h3 data-r="saveTitle">Save as a look</h3>
                 <p class="ll-note" data-r="saveNote"></p>
@@ -2810,6 +3039,21 @@ class LibreveeLightCard extends HTMLElement {
       panelLight: q('[data-r="panelLight"]'),
       panelLightTitle: q('[data-r="panelLightTitle"]'),
       panelSeg: q('[data-r="panelSeg"]'),
+      panelHd: q('[data-r="panelHd"]'),
+      hdBar: q('[data-r="hdBar"]'),
+      hdStops: q('[data-r="hdStops"]'),
+      hdCount: q('[data-r="hdCount"]'),
+      hdHelp: q('[data-r="hdHelp"]'),
+      hdRemove: q('[data-r="hdRemove"]'),
+      hdColorTitle: q('[data-r="hdColorTitle"]'),
+      hdMotionRail: q('[data-r="hdMotionRail"]'),
+      hdMicNote: q('[data-r="hdMicNote"]'),
+      hdSpeedSlot: q('[data-r="hdSpeedSlot"]'),
+      hdInd: q('[data-r="hdInd"]'),
+      lyraGrad: q("#llLine"),
+      lyraFloor: q(".ll-lyra-floor"),
+      miniAura: q(".ll-mini-lamp .m-aura"),
+      miniLine: q(".ll-mini-lamp .m-line"),
       gradRow: q('[data-r="gradRow"]'),
       assumedNote: q('[data-r="assumedNote"]'),
       routines: q('[data-r="routines"]'),
@@ -2922,11 +3166,60 @@ class LibreveeLightCard extends HTMLElement {
     q('[data-r="segBriSlot"]').appendChild(this._briSeg.el);
     q('[data-r="segPickSlot"]').appendChild(this._pickSeg.el);
 
+    // Studio: 132-LED HD controls (patched H6072 only; hidden on stock lamps).
+    this._briHd = makeSlider({
+      label: "Brightness",
+      min: 1,
+      max: 100,
+      ms: 80,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._hdSetBrightness(v, false),
+      onChange: (v) => this._hdSetBrightness(v, true),
+    });
+    this._pickHd = makePicker({
+      color: (rgb) => this._hdSetStopColor(rgb),
+      white: (k) => this._hdSetStopColor(kelvinToRgb(k)),
+    });
+    this._hdSpeed = makeSlider({
+      label: "Speed",
+      min: 1,
+      max: 100,
+      ms: 80,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._hdSetField("speed", Math.round(clamp(v, 1, 100)), false),
+      onChange: (v) => this._hdSetField("speed", Math.round(clamp(v, 1, 100)), true),
+    });
+    this._hdWarm = makeSlider({
+      label: "Warm white",
+      min: 0,
+      max: 100,
+      ms: 80,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._hdSetField("warm_white", Math.round(clamp(v, 0, 100)), false),
+      onChange: (v) => this._hdSetField("warm_white", Math.round(clamp(v, 0, 100)), true),
+    });
+    this._hdCold = makeSlider({
+      label: "Cool white",
+      min: 0,
+      max: 100,
+      ms: 80,
+      format: (v) => `${Math.round(v)}%`,
+      onInput: (v) => this._hdSetField("cold_white", Math.round(clamp(v, 0, 100)), false),
+      onChange: (v) => this._hdSetField("cold_white", Math.round(clamp(v, 0, 100)), true),
+    });
+    q('[data-r="hdBriSlot"]').appendChild(this._briHd.el);
+    q('[data-r="hdPickSlot"]').appendChild(this._pickHd.el);
+    q('[data-r="hdSpeedSlot"]').appendChild(this._hdSpeed.el);
+    q('[data-r="hdWarmSlot"]').appendChild(this._hdWarm.el);
+    q('[data-r="hdColdSlot"]').appendChild(this._hdCold.el);
+    this._bindHdBar(this._r.hdBar);
+
     // Events.
     root.addEventListener("click", (e) => this._onClick(e));
     // Desktop hover: the light under the pointer brightens a little. Touch never gets hover state.
     const hot = (e, on) => {
       if (e.pointerType !== "mouse") return;
+      if (this._v?.isHd && this._model === "h6072") return;
       const h = e.target.closest?.(".ll-art .ll-hit");
       if (!h) return;
       const q = h.dataset.act === "seg" ? `.ll-sel[data-sel="${h.dataset.i}"]` : `.ll-zg[data-zone="${h.dataset.zone}"]`;
@@ -2972,6 +3265,9 @@ class LibreveeLightCard extends HTMLElement {
       this._updateSave();
     });
     this._r.photo.addEventListener("change", () => this._photo(this._r.photo.files?.[0]));
+    this._r.hand?.addEventListener("toggle", () => {
+      if (this._v?.isHd) this._paintLyraHdIndicator(this._v);
+    });
     root.querySelector(".ll-tabs").addEventListener("keydown", (e) => {
       if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
       const keys = this._tabsAvailable().map((t) => t.key);
@@ -3028,7 +3324,10 @@ class LibreveeLightCard extends HTMLElement {
       cols.push({ rgb: c || fallback, known: Boolean(c) });
     }
     const name = this._config.name || lampTitle(this._hass, this._map.primary, a.friendly_name) || MODELS[this._model].title;
-    return { main, offline, on, bri, kelvin, mode, rgb, zones, scene, cols, fallback, name };
+    const isHd = Boolean(a.controller_patched && Number(a.controller_num_pixels) === 132);
+    const activeStream = isHd && a.active_stream && typeof a.active_stream === "object" ? a.active_stream : null;
+    const micEnabled = Boolean(a.microphone_enabled);
+    return { main, offline, on, bri, kelvin, mode, rgb, zones, scene, cols, fallback, name, isHd, activeStream, micEnabled };
   }
 
   // ----- update -----
@@ -3104,8 +3403,8 @@ class LibreveeLightCard extends HTMLElement {
       b.tabIndex = on ? 0 : -1;
     }
     for (const p of r.panes) p.hidden = p.dataset.pane !== this._tab;
-    // Lyra's numbers show in Studio; the Uplighter shows a number only on a focused or selected segment in its editor.
-    const paint = this._tab === "studio" && !MODELS[this._model].zones;
+    // Lyra's numbers show in Studio on stock lamps; HD 132-LED lamps use the continuous stop bar instead.
+    const paint = this._tab === "studio" && !MODELS[this._model].zones && !this._v?.isHd;
     r.art.classList.toggle("show-labels", paint);
     r.art.closest(".ll").dataset.tab = this._tab;
   }
@@ -3117,11 +3416,102 @@ class LibreveeLightCard extends HTMLElement {
     if (v.offline) html = `<div class="ll-chip-stage is-bad">${icon("offline", 16)}<span>Offline</span></div>`;
     else if (v.on && v.scene) html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Scene: ${esc(v.scene)}</span>${clear("scene")}</div>`;
     else if (v.on && v.look) html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Look: ${esc(v.look.name)}</span>${clear(v.look.kind)}</div>`;
-    else if (v.on && this._tab === "studio") html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Live on the lamp</span></div>`;
+    else if (v.on && v.isHd && v.activeStream) {
+      const m = normHdMotion(v.activeStream.motion);
+      const label = HD_MOTION_LABELS[m] || "Still";
+      html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>132-LED: ${esc(label)}</span>${clear("stream")}</div>`;
+    } else if (v.on && this._tab === "studio") html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Live on the lamp</span></div>`;
     if (r.chipL.dataset.h !== html) {
       r.chipL.dataset.h = html;
       r.chipL.innerHTML = html;
     }
+  }
+
+  _restoreLyraStockGrad() {
+    if (!this._lyraHdMode || this._model !== "h6072") return;
+    this._lyraHdMode = false;
+    const grad = this._r.lyraGrad;
+    const n = this._segN;
+    const order = this._config.segment_order;
+    if (grad) {
+      let stops = "";
+      for (let pos = 0; pos < n; pos++) {
+        const i = order === "top" ? pos : n - 1 - pos;
+        stops += `<stop offset="${(((pos + 0.5) / n) * 100).toFixed(2)}%" style="stop-color:var(--c${i})"/>`;
+      }
+      grad.innerHTML = stops;
+    }
+    const floorSeg = order === "top" ? n - 1 : 0;
+    if (this._r.lyraFloor) this._r.lyraFloor.style.fill = `var(--c${floorSeg})`;
+    const lineStops = Array.from({ length: n }, (_, pos) => `var(--c${order === "top" ? pos : n - 1 - pos})`).join(",");
+    if (this._r.miniAura) this._r.miniAura.style.background = `linear-gradient(${lineStops})`;
+    if (this._r.miniLine) this._r.miniLine.style.background = `linear-gradient(${lineStops})`;
+  }
+
+  // Paint `<linearGradient id="llLine">` with continuous multi-stop SVG stops (or crisp band stops).
+  // `entries`: [{off: 0..1 (top=0, bottom=1), color: [r,g,b]}].
+  _paintLyraHdEntries(entries) {
+    const grad = this._r.lyraGrad;
+    if (!grad || !entries.length) return;
+    this._lyraHdMode = true;
+    const inv = this._config.segment_order === "bottom";
+    const mapped = inv
+      ? entries.map((e) => ({ off: 1 - e.off, color: e.color })).reverse()
+      : entries;
+    const ns = "http://www.w3.org/2000/svg";
+    let nodes = grad.children;
+    if (nodes.length !== mapped.length) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < mapped.length; i++) frag.appendChild(document.createElementNS(ns, "stop"));
+      grad.replaceChildren(frag);
+      nodes = grad.children;
+    }
+    for (let i = 0; i < mapped.length; i++) {
+      const st = nodes[i];
+      const off = `${(clamp(mapped[i].off, 0, 1) * 100).toFixed(2)}%`;
+      const col = cssRgb(mapped[i].color);
+      if (st.getAttribute("offset") !== off) st.setAttribute("offset", off);
+      if (st.style.stopColor !== col) st.style.stopColor = col;
+    }
+    const bottomColor = cssRgb(mapped[mapped.length - 1].color);
+    if (this._r.lyraFloor && this._r.lyraFloor.style.fill !== bottomColor) {
+      this._r.lyraFloor.style.fill = bottomColor;
+    }
+    const miniCss = `linear-gradient(to bottom, ${mapped.map((e) => `${cssRgb(e.color)} ${(clamp(e.off, 0, 1) * 100).toFixed(1)}%`).join(", ")})`;
+    if (this._r.miniAura) this._r.miniAura.style.background = miniCss;
+    if (this._r.miniLine) this._r.miniLine.style.background = miniCss;
+  }
+
+  _paintLyraWhiteWash(warm, cold, st, lit) {
+    const art = this._r.art;
+    const wash = lit ? hdWhiteBlendWash(warm, cold) : null;
+    if (!wash) {
+      art.style.setProperty("--wb-col", "transparent");
+      art.style.setProperty("--wb-op", "0");
+      return null;
+    }
+    art.style.setProperty("--wb-col", cssRgb(wash.rgb));
+    art.style.setProperty("--wb-op", (0.28 * wash.strength * st).toFixed(3));
+    return wash;
+  }
+
+  _paintLyraHdIndicator(v) {
+    const ind = this._r.hdInd;
+    if (!ind) return;
+    const show = Boolean(v.isHd && this._model === "h6072" && this._tab === "studio" && this._r.hand?.open && this._hd?.stops?.length);
+    ind.hidden = !show;
+    if (!show) return;
+    const sel = this._hd.stops.find((s) => s.id === this._hd.selectedId) || this._hd.stops[0];
+    const t = this._config.segment_order === "bottom" ? 1 - sel.pos : sel.pos;
+    const y = (30 + clamp(t, 0, 1) * (352 - 30)).toFixed(1);
+    const line = ind.querySelector("line");
+    const dot = ind.querySelector("circle");
+    if (line) {
+      line.setAttribute("y1", y);
+      line.setAttribute("y2", y);
+    }
+    if (dot) dot.setAttribute("cy", y);
+    ind.style.setProperty("--hd-ind-col", cssRgb(sel.color));
   }
 
   _paintStage(v) {
@@ -3143,11 +3533,39 @@ class LibreveeLightCard extends HTMLElement {
       v.cols.forEach((c, i) => set(`--c${i}`, cssRgb(c.rgb)));
       set("--bar-op", lit ? String(st) : "1");
       set("--aura", lit ? String(0.6 * st) : "0");
-      if (lit) {
-        const avg = [0, 1, 2].map((k) => Math.round(v.cols.reduce((s, c) => s + c.rgb[k], 0) / v.cols.length));
-        glowA = cssRgb(avg, 0.3 * st);
-        glowB = cssRgb(avg, 0.34 * st);
+      const hdSrc = v.isHd
+        ? this._hdDragging || (this._tab === "studio" && this._hd && (this._hd.dirty || v.activeStream))
+          ? this._hd
+          : v.activeStream
+        : null;
+      const animHd = Boolean(v.isHd && !this._hdDragging && this._anim?.data?.frames?.[0]?.length > 8);
+      if (hdSrc && !animHd) {
+        const stops = (Array.isArray(hdSrc.stops) ? hdSrc.stops : [])
+          .map((s, idx) => ({ id: s.id ?? idx, pos: clamp(Number(s.pos) || 0, 0, 1), color: readRgbList(s.color) || v.rgb }))
+          .filter(Boolean);
+        if (stops.length) {
+          this._paintLyraHdEntries(hdGradientEntries(stops, hdSrc.smooth !== false));
+          const wash = this._paintLyraWhiteWash(hdSrc.warm_white, hdSrc.cold_white, st, lit);
+          if (lit) {
+            const avg = [0, 1, 2].map((k) => Math.round(stops.reduce((acc, s) => acc + s.color[k], 0) / stops.length));
+            const top = wash ? mixRgb(avg, wash.rgb, clamp(wash.strength * 0.45, 0, 0.55)) : avg;
+            glowA = cssRgb(top, clamp(0.28 * st + (wash ? 0.06 * wash.strength * st : 0), 0, 0.38));
+            glowB = cssRgb(top, clamp(0.32 * st + (wash ? 0.06 * wash.strength * st : 0), 0, 0.4));
+          }
+        } else {
+          this._restoreLyraStockGrad();
+          this._paintLyraWhiteWash(0, 0, st, false);
+        }
+      } else if (!animHd) {
+        this._restoreLyraStockGrad();
+        this._paintLyraWhiteWash(0, 0, st, false);
+        if (lit) {
+          const avg = [0, 1, 2].map((k) => Math.round(v.cols.reduce((s, c) => s + c.rgb[k], 0) / v.cols.length));
+          glowA = cssRgb(avg, 0.3 * st);
+          glowB = cssRgb(avg, 0.34 * st);
+        }
       }
+      this._paintLyraHdIndicator(v);
     } else {
       const zr = v.zones.ripple;
       const zs = v.zones.side;
@@ -3179,10 +3597,10 @@ class LibreveeLightCard extends HTMLElement {
       el.style.setProperty("--ll-glow-a", glowA);
       el.style.setProperty("--ll-glow-b", glowB);
     }
-    this._animApply();
-    const editing = this._tab === "studio" && this._sel.size > 0;
+    if (!this._hdDragging) this._animApply();
+    const editing = this._tab === "studio" && !v.isHd && this._sel.size > 0;
     art.classList.toggle("has-sel", editing);
-    art.querySelectorAll(".ll-sel").forEach((n) => n.classList.toggle("is-on", this._sel.has(Number(n.dataset.sel))));
+    art.querySelectorAll(".ll-sel").forEach((n) => n.classList.toggle("is-on", !v.isHd && this._sel.has(Number(n.dataset.sel))));
     art.querySelectorAll(".ll-rseg").forEach((n) => n.classList.toggle("is-sel", this._sel.has(Number(n.dataset.i))));
     art.querySelectorAll(".ll-segg").forEach((n) => n.classList.toggle("is-on", this._sel.has(Number(n.dataset.seg))));
   }
@@ -3279,7 +3697,9 @@ class LibreveeLightCard extends HTMLElement {
     }
 
     this._updateQuick(v);
-    let segVisible = true;
+    const hdStudio = Boolean(v.isHd && !M.zones);
+    if (r.panelHd) r.panelHd.hidden = !hdStudio;
+    let segVisible = !hdStudio;
     if (M.zones) {
       const layer = this._layer;
       const lz = this._layerZone();
@@ -3314,10 +3734,12 @@ class LibreveeLightCard extends HTMLElement {
         }
       }
     } else {
-      r.panelSeg.hidden = false;
+      r.panelSeg.hidden = hdStudio;
     }
 
-    if (segVisible) {
+    if (hdStudio) {
+      this._hdUpdateStudio(v);
+    } else if (segVisible) {
       const sel = this._sel;
       r.segHelp.textContent = !hasSvc
         ? "Segment control needs the latest Librevee update."
@@ -3388,18 +3810,523 @@ class LibreveeLightCard extends HTMLElement {
     this._updateSave();
   }
 
+  // ----- 132-LED HD studio (patched H6072) -----
+
+  _hdHydrate(raw, markDirty = false, hydratedFrom = "") {
+    const fallbackRgb = this._v?.rgb || [255, 160, 80];
+    const fallbackBri = clamp(Math.round(this._v?.bri || 100), 1, 100);
+    const rawStops = Array.isArray(raw?.stops) ? raw.stops : [];
+    const rawCols = !rawStops.length && Array.isArray(raw?.colors) ? raw.colors : [];
+    let nextId = (this._hd?.nextId || 1);
+    const stops = [];
+    if (rawStops.length) {
+      for (const s of rawStops.slice(0, HD_MAX_STOPS)) {
+        const c = readRgbList(s?.color ?? s?.hex ?? (Array.isArray(s) ? s[1] : null));
+        const p = Number(s?.pos ?? s?.p ?? (Array.isArray(s) ? s[0] : 0));
+        if (c && Number.isFinite(p)) stops.push({ id: nextId++, pos: clamp(p, 0, 1), color: c });
+      }
+    } else if (rawCols.length) {
+      const list = rawCols.map(readRgbList).filter(Boolean).slice(0, HD_MAX_STOPS);
+      const denom = Math.max(1, list.length - 1);
+      list.forEach((c, i) => stops.push({ id: nextId++, pos: list.length === 1 ? 0.5 : i / denom, color: c }));
+    }
+    if (!stops.length) {
+      stops.push(
+        { id: nextId++, pos: 0, color: fallbackRgb.slice() },
+        { id: nextId++, pos: 1, color: fallbackRgb.slice() }
+      );
+    }
+    stops.sort((a, b) => a.pos - b.pos);
+    const prevSelIdx = this._hd
+      ? Math.max(0, sortHdStops(this._hd.stops).findIndex((s) => s.id === this._hd.selectedId))
+      : 0;
+    const selectedId = stops[Math.min(prevSelIdx, stops.length - 1)].id;
+    this._hd = {
+      stops,
+      selectedId,
+      smooth: raw?.smooth !== false,
+      motion: normHdMotion(raw?.motion),
+      speed: clamp(Math.round(toNum(raw?.speed) ?? 50), 1, 100),
+      warm_white: clamp(Math.round(toNum(raw?.warm_white) ?? 0), 0, 100),
+      cold_white: clamp(Math.round(toNum(raw?.cold_white) ?? 0), 0, 100),
+      brightness: clamp(Math.round(toNum(raw?.brightness) ?? fallbackBri), 1, 100),
+      nextId,
+      hydratedFrom: hydratedFrom || (markDirty ? "" : JSON.stringify(raw || {})),
+      dirty: Boolean(markDirty),
+    };
+  }
+
+  _hdEnsureInit(v) {
+    if (!v) return;
+    const srv = v.activeStream;
+    if (srv && !this._hdDragging && Date.now() > (this._hdLocalUntil || 0)) {
+      const sig = JSON.stringify(srv);
+      if (!this._hd || this._hd.hydratedFrom !== sig) {
+        this._hdHydrate(srv, false, sig);
+        return;
+      }
+    }
+    if (!this._hd) {
+      const cols = v.cols.map((c) => c.rgb);
+      const allSame = cols.every((c) => c[0] === cols[0][0] && c[1] === cols[0][1] && c[2] === cols[0][2]);
+      const seed = allSame
+        ? { stops: [{ pos: 0, color: v.rgb }, { pos: 1, color: v.rgb }], smooth: true, motion: "still", speed: 50, warm_white: 0, cold_white: 0, brightness: v.bri || 100 }
+        : {
+            stops: [0, 3, 7].filter((i) => i < cols.length).map((idx, k, arr) => ({
+              pos: arr.length > 1 ? k / (arr.length - 1) : 0.5,
+              color: cols[this._stripOrder[idx] ?? idx],
+            })),
+            smooth: true,
+            motion: "still",
+            speed: 50,
+            warm_white: 0,
+            cold_white: 0,
+            brightness: v.bri || 100,
+          };
+      this._hdHydrate(seed, false, "");
+    }
+  }
+
+  _hdSpec() {
+    const hd = this._hd;
+    if (!hd) return null;
+    const sorted = sortHdStops(hd.stops);
+    return {
+      stops: sorted.map((s) => ({ pos: Number(clamp(s.pos, 0, 1).toFixed(4)), color: s.color.slice() })),
+      smooth: Boolean(hd.smooth),
+      motion: normHdMotion(hd.motion),
+      speed: clamp(Math.round(hd.speed), 1, 100),
+      warm_white: clamp(Math.round(hd.warm_white), 0, 100),
+      cold_white: clamp(Math.round(hd.cold_white), 0, 100),
+      brightness: clamp(Math.round(hd.brightness), 1, 100),
+    };
+  }
+
+  _hdSelectedStop() {
+    if (!this._hd?.stops?.length) return null;
+    return this._hd.stops.find((s) => s.id === this._hd.selectedId) || this._hd.stops[0];
+  }
+
+  async _hdApplyNow(name) {
+    if (!this._v?.isHd || this._v.offline || typeof this._hass?.callWS !== "function") return false;
+    const spec = this._hdSpec();
+    if (!spec) return false;
+    this._hd.dirty = true;
+    this._hdLocalUntil = Date.now() + 2500;
+    try {
+      await this._hass.callWS({
+        type: "librevee/stream/apply",
+        entity_id: this._map.primary,
+        spec,
+        ...(name ? { name: String(name).slice(0, 60) } : {}),
+      });
+      return true;
+    } catch (err) {
+      if (!this._hdDragging) this._toast(`Could not update stream${err?.message ? `: ${err.message}` : ""}`);
+      return false;
+    }
+  }
+
+  async _hdStopStream() {
+    if (typeof this._hass?.callWS !== "function") return false;
+    this._hdLocalUntil = Date.now() + 1500;
+    if (this._hd) this._hd.dirty = false;
+    try {
+      await this._hass.callWS({ type: "librevee/stream/stop", entity_id: this._map.primary });
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  _hdTrackPos(clientX) {
+    const track = this._r.hdStops || this._r.hdBar;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Number(clamp((clientX - rect.left) / rect.width, 0, 1).toFixed(3));
+  }
+
+  _bindHdBar(bar) {
+    if (!bar) return;
+    bar.addEventListener("pointerdown", (e) => {
+      if (!this._v?.isHd || this._v.offline || e.button > 0) return;
+      this._hdEnsureInit(this._v);
+      const hd = this._hd;
+      const btn = e.target.closest?.(".ll-stop");
+      if (btn) {
+        e.preventDefault();
+        const id = Number(btn.dataset.stopId);
+        hd.selectedId = id;
+        hd.dirty = true;
+        this._hdDragging = { id, pointerId: e.pointerId, el: btn };
+        btn.setPointerCapture?.(e.pointerId);
+        btn.focus({ preventScroll: true });
+        this._hdPaintBar(true);
+        this._hdSyncSelectedUi();
+        if (this._v) this._paintStage(this._v);
+        return;
+      }
+      e.preventDefault();
+      const pos = this._hdTrackPos(e.clientX);
+      if (hd.stops.length >= HD_MAX_STOPS) {
+        const nearest = hd.stops.reduce((best, s) => (Math.abs(s.pos - pos) < Math.abs(best.pos - pos) ? s : best), hd.stops[0]);
+        hd.selectedId = nearest.id;
+        this._hdPaintBar(false);
+        this._hdSyncSelectedUi();
+        this._toast(`Up to ${HD_MAX_STOPS} colour stops.`);
+        return;
+      }
+      const color = sampleHdStops(hd.stops, pos, hd.smooth);
+      const id = hd.nextId++;
+      hd.stops.push({ id, pos, color });
+      hd.selectedId = id;
+      hd.dirty = true;
+      this._hdLocalUntil = Date.now() + 2500;
+      this._hdPaintBar(false);
+      const newEl = this._r.hdStops.querySelector(`.ll-stop[data-stop-id="${id}"]`);
+      if (newEl) {
+        this._hdDragging = { id, pointerId: e.pointerId, el: newEl };
+        newEl.setPointerCapture?.(e.pointerId);
+        newEl.focus({ preventScroll: true });
+      }
+      this._hdSyncSelectedUi();
+      if (this._v) this._paintStage(this._v);
+      this._hdApplyThrottled();
+    });
+
+    bar.addEventListener("pointermove", (e) => {
+      const drag = this._hdDragging;
+      if (!drag || e.pointerId !== drag.pointerId || !this._hd) return;
+      const stop = this._hd.stops.find((s) => s.id === drag.id);
+      if (!stop) return;
+      const pos = this._hdTrackPos(e.clientX);
+      if (pos === stop.pos) return;
+      stop.pos = pos;
+      this._hd.dirty = true;
+      this._hdLocalUntil = Date.now() + 2500;
+      drag.el.style.left = `${(pos * 100).toFixed(2)}%`;
+      drag.el.setAttribute("aria-valuenow", String(Math.round(pos * 100)));
+      this._r.hdBar.style.background = hdGradientCss(this._hd.stops, this._hd.smooth);
+      if (this._v) this._paintStage(this._v);
+      this._hdSyncTitleOnly();
+      this._hdApplyThrottled();
+    });
+
+    const endDrag = (e) => {
+      const drag = this._hdDragging;
+      if (!drag || (e.pointerId != null && e.pointerId !== drag.pointerId)) return;
+      drag.el?.releasePointerCapture?.(drag.pointerId);
+      this._hdDragging = null;
+      this._hdApplyThrottled.cancel();
+      this._hdPaintBar(false);
+      this._hdSyncSelectedUi();
+      this._hdApplyNow();
+      if (this._v) this._paintStage(this._v);
+    };
+    bar.addEventListener("pointerup", endDrag);
+    bar.addEventListener("pointercancel", endDrag);
+
+    bar.addEventListener("keydown", (e) => {
+      const btn = e.target.closest?.(".ll-stop");
+      if (!btn || !this._hd || !this._v?.isHd || this._v.offline) return;
+      const id = Number(btn.dataset.stopId);
+      const stop = this._hd.stops.find((s) => s.id === id);
+      if (!stop) return;
+      const step = e.shiftKey ? 0.1 : 0.02;
+      if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+        e.preventDefault();
+        stop.pos = Number(clamp(stop.pos - step, 0, 1).toFixed(3));
+      } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+        e.preventDefault();
+        stop.pos = Number(clamp(stop.pos + step, 0, 1).toFixed(3));
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        stop.pos = 0;
+      } else if (e.key === "End") {
+        e.preventDefault();
+        stop.pos = 1;
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        if (this._hd.stops.length > 1) {
+          this._hd.selectedId = id;
+          this._hdRemoveSelected(true);
+        }
+        return;
+      } else {
+        return;
+      }
+      this._hd.selectedId = id;
+      this._hd.dirty = true;
+      this._hdLocalUntil = Date.now() + 2500;
+      this._hdPaintBar(false);
+      this._hdSyncSelectedUi();
+      if (this._v) this._paintStage(this._v);
+      this._hdApplyThrottled();
+    });
+  }
+
+  _hdSyncTitleOnly() {
+    const hd = this._hd;
+    const sel = this._hdSelectedStop();
+    if (!hd || !sel || !this._r.hdColorTitle) return;
+    const sorted = sortHdStops(hd.stops);
+    const rank = sorted.findIndex((s) => s.id === sel.id) + 1;
+    this._r.hdColorTitle.textContent = `Color stop ${rank} of ${sorted.length} · ${Math.round(sel.pos * 100)}%`;
+  }
+
+  _hdSyncSelectedUi() {
+    const hd = this._hd;
+    const sel = this._hdSelectedStop();
+    if (!hd || !sel) return;
+    this._hdSyncTitleOnly();
+    this._briHd.set(hd.brightness);
+    this._pickHd.sync({
+      mode: "color",
+      rgb: sel.color,
+      kelvin: null,
+      range: MODELS[this._model].kelvin,
+      allowColor: true,
+    });
+  }
+
+  _hdPaintBar(inPlaceOnly) {
+    const r = this._r;
+    const hd = this._hd;
+    if (!r.hdBar || !r.hdStops || !hd) return;
+    r.hdBar.style.background = hdGradientCss(hd.stops, hd.smooth);
+    const sorted = sortHdStops(hd.stops);
+    const rankOf = new Map(sorted.map((s, idx) => [s.id, idx + 1]));
+    const total = sorted.length;
+    if (r.hdCount) r.hdCount.textContent = `${total} ${total === 1 ? "stop" : "stops"}`;
+    if (r.hdRemove) r.hdRemove.disabled = total <= 1;
+
+    if (!inPlaceOnly) {
+      const existing = new Map([...r.hdStops.querySelectorAll(".ll-stop")].map((el) => [Number(el.dataset.stopId), el]));
+      const keepIds = new Set(hd.stops.map((s) => s.id));
+      for (const [id, el] of existing) {
+        if (!keepIds.has(id)) el.remove();
+      }
+      for (const s of hd.stops) {
+        let el = existing.get(s.id);
+        if (!el) {
+          el = document.createElement("button");
+          el.type = "button";
+          el.className = "ll-stop";
+          el.setAttribute("role", "slider");
+          el.setAttribute("tabindex", "0");
+          el.setAttribute("aria-valuemin", "0");
+          el.setAttribute("aria-valuemax", "100");
+          el.dataset.stopId = String(s.id);
+          el.innerHTML = '<span class="ll-stop-dot"></span>';
+          r.hdStops.appendChild(el);
+        }
+        el.style.left = `${(clamp(s.pos, 0, 1) * 100).toFixed(2)}%`;
+        el.style.setProperty("--sc", cssRgb(s.color));
+        el.classList.toggle("is-sel", s.id === hd.selectedId);
+        const pct = Math.round(clamp(s.pos, 0, 1) * 100);
+        el.setAttribute("aria-valuenow", String(pct));
+        el.setAttribute("aria-label", `Color stop ${rankOf.get(s.id)} of ${total}`);
+      }
+    } else {
+      r.hdStops.querySelectorAll(".ll-stop").forEach((el) => {
+        el.classList.toggle("is-sel", Number(el.dataset.stopId) === hd.selectedId);
+      });
+    }
+  }
+
+  _hdUpdateStudio(v) {
+    this._hdEnsureInit(v);
+    const r = this._r;
+    const hd = this._hd;
+    if (!hd) return;
+    if (!this._hdDragging) {
+      this._hdPaintBar(false);
+      this._hdSyncSelectedUi();
+    }
+    for (const b of r.panelHd.querySelectorAll('[data-act="hd-smooth"]')) {
+      const on = (b.dataset.v === "1") === Boolean(hd.smooth);
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", String(on));
+    }
+    for (const b of r.hdMotionRail.querySelectorAll('[data-act="hd-motion"]')) {
+      const on = b.dataset.v === hd.motion;
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", String(on));
+    }
+    if (r.hdMicNote) r.hdMicNote.hidden = !(hd.motion === "sound" && !v.micEnabled);
+    if (r.hdSpeedSlot) r.hdSpeedSlot.hidden = hd.motion === "still";
+    this._hdSpeed.set(hd.speed);
+    this._hdWarm.set(hd.warm_white);
+    this._hdCold.set(hd.cold_white);
+    this._paintLyraHdIndicator(v);
+  }
+
+  _hdSetStopColor(rgb) {
+    if (!this._v?.isHd) return;
+    this._hdEnsureInit(this._v);
+    const sel = this._hdSelectedStop();
+    if (!sel) return;
+    sel.color = rgb.slice();
+    this._hd.dirty = true;
+    this._hdLocalUntil = Date.now() + 2500;
+    this._hdPaintBar(false);
+    if (this._v) this._paintStage(this._v);
+    this._hdApplyThrottled();
+  }
+
+  _hdSetBrightness(pct, flush) {
+    if (!this._v?.isHd) return;
+    this._hdEnsureInit(this._v);
+    this._hd.brightness = clamp(Math.round(pct), 1, 100);
+    this._hd.dirty = true;
+    this._hdLocalUntil = Date.now() + 2500;
+    if (flush) {
+      this._hdApplyThrottled.cancel();
+      this._hdApplyNow();
+    } else {
+      this._hdApplyThrottled();
+    }
+  }
+
+  _hdSetField(key, val, flush) {
+    if (!this._v?.isHd) return;
+    this._hdEnsureInit(this._v);
+    this._hd[key] = val;
+    this._hd.dirty = true;
+    this._hdLocalUntil = Date.now() + 2500;
+    if (this._v) {
+      this._paintStage(this._v);
+      if (key === "motion") this._hdUpdateStudio(this._v);
+    }
+    if (flush) {
+      this._hdApplyThrottled.cancel();
+      this._hdApplyNow();
+    } else {
+      this._hdApplyThrottled();
+    }
+  }
+
+  _hdReverseStops() {
+    if (!this._v?.isHd) return;
+    this._hdEnsureInit(this._v);
+    for (const s of this._hd.stops) s.pos = Number(clamp(1 - s.pos, 0, 1).toFixed(3));
+    this._hd.dirty = true;
+    this._hdPaintBar(false);
+    this._hdSyncSelectedUi();
+    if (this._v) this._paintStage(this._v);
+    this._hdApplyNow();
+  }
+
+  _hdEvenlySpaceStops() {
+    if (!this._v?.isHd) return;
+    this._hdEnsureInit(this._v);
+    const sorted = sortHdStops(this._hd.stops);
+    const n = sorted.length;
+    if (n === 1) sorted[0].pos = 0.5;
+    else sorted.forEach((s, i) => { s.pos = Number((i / (n - 1)).toFixed(3)); });
+    this._hd.dirty = true;
+    this._hdPaintBar(false);
+    this._hdSyncSelectedUi();
+    if (this._v) this._paintStage(this._v);
+    this._hdApplyNow();
+  }
+
+  _hdRemoveSelected(refocus = false) {
+    if (!this._v?.isHd || !this._hd || this._hd.stops.length <= 1) return;
+    const sorted = sortHdStops(this._hd.stops);
+    const idx = sorted.findIndex((s) => s.id === this._hd.selectedId);
+    this._hd.stops = this._hd.stops.filter((s) => s.id !== this._hd.selectedId);
+    const rem = sortHdStops(this._hd.stops);
+    const next = rem[Math.min(Math.max(idx, 0), rem.length - 1)];
+    this._hd.selectedId = next.id;
+    this._hd.dirty = true;
+    this._hdPaintBar(false);
+    this._hdSyncSelectedUi();
+    if (refocus) this._r.hdStops.querySelector(`.ll-stop[data-stop-id="${next.id}"]`)?.focus();
+    if (this._v) this._paintStage(this._v);
+    this._hdApplyNow();
+  }
+
+  _hdApplyPreset(name) {
+    const g = GRADIENTS.find((x) => x.name === name);
+    if (!g || !this._v?.isHd) return;
+    this._hdEnsureInit(this._v);
+    const stops = g.stops.map((hx, i) => ({
+      pos: g.stops.length > 1 ? i / (g.stops.length - 1) : 0.5,
+      color: hexToRgb(hx),
+    }));
+    this._hdHydrate({ ...this._hdSpec(), stops }, true);
+    this._hdUpdateStudio(this._v);
+    this._paintStage(this._v);
+    this._hdApplyNow(name);
+  }
+
+  _hdHandlePoleClick(e) {
+    const art = this._r.art;
+    if (!art || !this._v?.isHd || this._v.offline) return;
+    const rect = art.getBoundingClientRect();
+    let t = 0.5;
+    if (rect.height > 0 && Number.isFinite(e.clientY)) {
+      const svgY = ((e.clientY - rect.top) / rect.height) * 420;
+      t = clamp((svgY - 30) / (352 - 30), 0, 1);
+    }
+    const pos = Number((this._config.segment_order === "bottom" ? 1 - t : t).toFixed(3));
+    if (this._tab !== "studio") this._selectTab("studio");
+    if (this._r.hand) this._r.hand.open = true;
+    this._hdEnsureInit(this._v);
+    const hd = this._hd;
+    const nearest = hd.stops.reduce((best, s) => (Math.abs(s.pos - pos) < Math.abs(best.pos - pos) ? s : best), hd.stops[0]);
+    if (Math.abs(nearest.pos - pos) <= 0.08 || hd.stops.length >= HD_MAX_STOPS) {
+      hd.selectedId = nearest.id;
+      this._hdUpdateStudio(this._v);
+      this._paintStage(this._v);
+      return;
+    }
+    const color = sampleHdStops(hd.stops, pos, hd.smooth);
+    const id = hd.nextId++;
+    hd.stops.push({ id, pos, color });
+    hd.selectedId = id;
+    hd.dirty = true;
+    this._hdUpdateStudio(this._v);
+    this._paintStage(this._v);
+    this._hdApplyNow();
+  }
+
+  async _hdTurnMicOn() {
+    if (!this._v?.isHd) return;
+    this._rtMicOpt = { val: true, until: Date.now() + 2500 };
+    if (this._rtFw) this._rtFw.micEnabled = true;
+    this._patchRoutinesDom();
+    if (this._r.hdMicNote) this._r.hdMicNote.hidden = true;
+    this._r.sheet?.querySelector('[data-r="palMicNote"]')?.setAttribute("hidden", "");
+    const ok = await this._call("librevee", "set_microphone", {
+      entity_id: this._map.primary,
+      enabled: true,
+    });
+    if (ok) {
+      this._toast("Hardware microphone turned on");
+    } else {
+      this._rtMicOpt = null;
+      if (this._v) this._update();
+    }
+  }
+
   _updateSave() {
     const r = this._r;
     if (!r.saveBtn) return;
     const name = this._ui.name.trim();
-    const exists = Boolean(name) && this._lookNames("snap").some((n) => n.toLowerCase() === name.toLowerCase());
+    const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
+    const existingNames = isHd ? this._lookNames("diy") : this._lookNames("snap");
+    const exists = Boolean(name) && existingNames.some((n) => n.toLowerCase() === name.toLowerCase());
     const ed = this._editing;
-    const hasSvc = Boolean(this._hass.services?.librevee?.save_look);
+    const hasSvc = isHd ? typeof this._hass?.callWS === "function" : Boolean(this._hass.services?.librevee?.save_look);
     r.saveTitle.textContent = ed ? "Keep your changes" : "Save as a look";
     r.saveNote.textContent = hasSvc
-      ? this._model === "h60b0"
-        ? "Saves what the lamp shows now: layers, colours and ripple speed."
-        : "Saves what the lamp shows now: every segment colour."
+      ? isHd
+        ? "Saves your 132-LED gradient, motion and white blend to My looks."
+        : this._model === "h60b0"
+          ? "Saves what the lamp shows now: layers, colours and ripple speed."
+          : "Saves what the lamp shows now: every segment colour."
       : "Saving looks needs the latest Librevee update.";
     r.saveChanges.hidden = !ed;
     if (ed) r.saveChanges.textContent = `Save changes to “${ed.name}”`;
@@ -3422,6 +4349,26 @@ class LibreveeLightCard extends HTMLElement {
     if (!name || isNoneOption(name) || name.length > 40) {
       this._toast(name.length > 40 ? "Please keep the name under 40 characters." : "Give your look a name first.");
       this._r.lookName.focus();
+      return;
+    }
+    if (this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+      this._hdEnsureInit(this._v);
+      const spec = this._hdSpec();
+      try {
+        await this._hass.callWS({ type: "librevee/stream/save", entity_id: this._map.primary, name, spec });
+      } catch (err) {
+        this._toast(`Could not save look${err?.message ? `: ${err.message}` : ""}`);
+        return;
+      }
+      this._toast(overwrite && ed ? `Saved changes to “${name}”` : `Saved “${name}” to My looks`);
+      if (!overwrite) {
+        this._ui.name = "";
+        this._editing = null;
+        this._draft = null;
+        this._r.draft.dataset.sig = "reset";
+      }
+      this._ui.sig = "";
+      this._update();
       return;
     }
     const ok = await this._call("librevee", "save_look", { entity_id: this._map.primary, name, kind: "snapshot", from_current: true });
@@ -3449,6 +4396,10 @@ class LibreveeLightCard extends HTMLElement {
   _captureDraft() {
     const v = this._v;
     const d = { segments: v.cols.map((c) => c.rgb) };
+    if (v.isHd) {
+      d.stream_spec = v.activeStream ? JSON.parse(JSON.stringify(v.activeStream)) : null;
+      d.had_stream = Boolean(v.activeStream);
+    }
     if (MODELS[this._model].zones) {
       d.zones = {};
       for (const z of ZONES) {
@@ -3501,7 +4452,10 @@ class LibreveeLightCard extends HTMLElement {
     const n = this._segN;
     const spec = res.spec && typeof res.spec === "object" ? res.spec : {};
     const renders = res.renders && typeof res.renders === "object" ? res.renders : {};
-    const pv = (renders[this._map.primary] || Object.values(renders)[0] || {}).preview || null;
+    const renderObj = renders[this._map.primary] || Object.values(renders)[0] || {};
+    const pv = renderObj.preview || null;
+    const streamSpec = renderObj.engine === "stream" && renderObj.stream_spec && typeof renderObj.stream_spec === "object" ? renderObj.stream_spec : null;
+    const streamColors = Array.isArray(streamSpec?.stops) ? streamSpec.stops.map((s) => readRgbList(s?.color ?? s?.hex)).filter(Boolean) : [];
     const stops = (Array.isArray(spec.palette) ? spec.palette : [])
       .map((c) => (typeof c === "string" ? hexToRgb(c) : c?.hex ? hexToRgb(c.hex) : c?.kelvin ? kelvinToRgb(Number(c.kelvin)) : null))
       .filter(Boolean);
@@ -3515,12 +4469,13 @@ class LibreveeLightCard extends HTMLElement {
     const valid = cols.filter(Boolean);
     let d = null;
     if (valid.length === n && cols.length === n) d = { ...o, stops: stops.length ? stops : valid, segments: cols };
-    else if (valid.length || stops.length) d = this._draftFromStops(valid.length ? valid : stops, o);
+    else if (valid.length || stops.length || streamColors.length) d = this._draftFromStops(valid.length ? valid : stops.length ? stops : streamColors, o);
     if (!d) return null;
     d.name = o.name;
     d.note = o.note;
     d.source = o.source;
     if (res.spec && typeof res.spec === "object") d.spec = res.spec;
+    if (streamSpec) d.stream_spec = streamSpec;
     if (MODELS[this._model].zones) {
       const base = this._defaultZones(d.stops?.[0] || d.segments.find(Boolean) || [255, 160, 60]);
       if (pv) {
@@ -3568,6 +4523,17 @@ class LibreveeLightCard extends HTMLElement {
   _applyDraft(d) {
     const v = this._v;
     const M = MODELS[this._model];
+    if (v?.isHd && !M.zones) {
+      if (d.stream_spec) {
+        this._hdHydrate(d.stream_spec, true);
+        this._hdApplyNow(d.name || undefined);
+        this._update();
+        return;
+      }
+      if (d.had_stream === false) {
+        this._hdStopStream();
+      }
+    }
     if (!v.on) this._enqueue(() => this._call("light", "turn_on", { entity_id: this._map.primary }));
     if (M.zones && d.zones) {
       const keep = new Set(ZONES.map((z) => z.key).filter((k) => d.zones[k]?.on).slice(0, 2));
@@ -3615,13 +4581,34 @@ class LibreveeLightCard extends HTMLElement {
     try {
       const d = await run(attempt);
       if (!d) return;
+      const willPreview = opts.apply !== true && this._pvOk();
+      if (this._v?.isHd && !MODELS[this._model].zones) {
+        if (!d.stream_spec && Array.isArray(d.stops) && d.stops.length) {
+          const denom = Math.max(1, d.stops.length - 1);
+          d.stream_spec = {
+            stops: d.stops.slice(0, HD_MAX_STOPS).map((c, idx) => ({ pos: d.stops.length === 1 ? 0.5 : Number((idx / denom).toFixed(4)), color: c.slice() })),
+            smooth: d.arrange !== "steps",
+            motion: "still",
+            speed: 50,
+            warm_white: 0,
+            cold_white: 0,
+            brightness: clamp(Math.round(this._v.bri || 100), 1, 100),
+          };
+        }
+        if (d.stream_spec) {
+          if (willPreview && this._hdBeforePreview === undefined) {
+            this._hdBeforePreview = this._hd ? JSON.parse(JSON.stringify(this._hd)) : null;
+          }
+          this._hdHydrate(d.stream_spec, true);
+        }
+      }
       const prev = this._draft?.prev || this._captureDraft();
       const old = this._draft;
       const draft = { ...d, prev, again: () => this._makeDraft(kind, run, { go: false }) };
       this._draft = draft;
       this._ui.name = d.name || this._ui.name;
       if (opts.go) this._selectTab("studio");
-      if (opts.apply !== true && this._pvOk()) {
+      if (willPreview) {
         // preview first: nothing is kept until the person says Keep
         draft.pending = true;
         const res = await this._pvStart(this._pvItemFromDraft(d), d.name || "New look", { draft: true });
@@ -3631,7 +4618,10 @@ class LibreveeLightCard extends HTMLElement {
           return;
         }
         draft.pending = false;
+        this._hdBeforePreview = undefined;
         this._draft = draft;
+      } else {
+        this._hdBeforePreview = undefined;
       }
       this._applyDraft(d);
       if (kind === "surprise" && this._tab !== "studio") this._toast(`${d.name || "A new look"} is on`, { act: "draft-undo", label: "Undo" });
@@ -4891,22 +5881,32 @@ class LibreveeLightCard extends HTMLElement {
           <div class="ll-row2"><button type="button" class="ll-btn" data-act="sheet-back">Keep it</button><button type="button" class="ll-btn danger solid" data-act="look-delete-do">${icon("trash", 16)}Delete</button></div>`;
       } else {
         const svc = this._hass.services?.librevee || {};
+        const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
+        const canSaveHd = isHd && typeof this._hass?.callWS === "function";
         const act = (a, ic, label, extra = "", dis = false) =>
           `<button type="button" class="ll-act ${extra}" data-act="${a}" ${dis ? "disabled" : ""}>${icon(ic, 20)}<span>${label}</span></button>`;
         body = `<div class="ll-acts">
           ${act("look-play", "play", "Play on the lamp", "primary")}
           ${this._pvOk() ? act("look-preview", "play", `Preview for ${PREVIEW_SECONDS} seconds`) : ""}
-          ${s.kind === "snap" ? act("look-edit", "brush", "Edit in Studio", "", !svc.save_look) : ""}
-          ${s.kind === "snap" ? act("look-replace", "download", "Replace with what the lamp shows now", "", !svc.save_look) : ""}
+          ${s.kind === "snap" || (isHd && s.kind === "diy") ? act("look-edit", "brush", "Edit in Studio", "", isHd ? !canSaveHd : !svc.save_look) : ""}
+          ${s.kind === "snap" || (isHd && s.kind === "diy") ? act("look-replace", "download", "Replace with what the lamp shows now", "", isHd && s.kind === "diy" ? !canSaveHd : !svc.save_look) : ""}
           ${act("look-rename", "pencil", "Rename", "", !svc.rename_look)}
           ${act("look-delete", "trash", "Delete", "danger", !svc.delete_look)}
         </div>`;
       }
     } else {
       const it = s.item;
+      const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
       title = it.title;
       sub = PAL_SOURCES[it.source]?.label || PAL_SOURCES[this._pal.source].label;
       const opt = (act, v, label, on) => `<button type="button" class="ll-opt" data-act="${act}" data-v="${v}" aria-pressed="${on}">${label}</button>`;
+      const motionHtml = isHd
+        ? `<div class="ll-rail ll-pal-motions" role="group" aria-label="Motion">${HD_MOTIONS.map(([k, l]) => `<button type="button" class="ll-chip${s.motion === k ? " is-on" : ""}" data-act="pal-motion" data-v="${k}" aria-pressed="${s.motion === k}">${l}</button>`).join("")}</div>
+          <div class="ll-hd-mic-note" data-r="palMicNote" role="status" ${s.motion === "sound" && !this._v?.micEnabled ? "" : "hidden"}>
+            <span>Hardware mic is off</span>
+            <button type="button" class="ll-btn sm" data-act="hd-mic-on">Turn mic on</button>
+          </div>`
+        : `<div class="ll-opts n5" role="group" aria-label="Motion">${PAL_MOTIONS.map(([k, l]) => opt("pal-motion", k, l, s.motion === k)).join("")}</div>`;
       body = `<div class="ll-pv" data-r="pv" data-motion="none" aria-hidden="true">${"<i></i>".repeat(this._segN)}</div>
         ${
           it.kind === "swatches" && it.colors.length > 1
@@ -4914,7 +5914,7 @@ class LibreveeLightCard extends HTMLElement {
             : ""
         }
         <div class="ll-flab">Motion</div>
-        <div class="ll-opts n5" role="group" aria-label="Motion">${PAL_MOTIONS.map(([k, l]) => opt("pal-motion", k, l, s.motion === k)).join("")}</div>
+        ${motionHtml}
         <div data-r="palSpeed" hidden></div>
         <p class="ll-note" data-r="palMsg" hidden></p>
         ${this._pvOk() ? `<button type="button" class="ll-btn primary wide" data-act="pal-preview">${icon("play", 16)}Preview on the lamp</button>` : ""}
@@ -5010,7 +6010,7 @@ class LibreveeLightCard extends HTMLElement {
     });
     s.speedUi.set(s.speed);
     slot.appendChild(s.speedUi.el);
-    slot.hidden = s.motion === "none";
+    slot.hidden = s.motion === "none" || s.motion === "still";
     this._palPaintPv();
     window.clearInterval(this._palIv);
     if (!this._reduced) this._palIv = window.setInterval(() => this._palTick(), 900);
@@ -5045,17 +6045,59 @@ class LibreveeLightCard extends HTMLElement {
   _palTick() {
     const s = this._ui.sheet;
     const pv = this._r.sheet.querySelector("[data-r='pv']");
-    if (!pv || s?.type !== "palette" || s.motion === "none" || s.motion === "breathe" || !this._palCols) return;
+    if (!pv || s?.type !== "palette" || s.motion === "none" || s.motion === "still" || s.motion === "breathe" || !this._palCols) return;
     const cols = this._palCols;
     const n = cols.length;
     const ph = ++this._palPh;
     [...pv.children].forEach((el, i) => {
       let c = cols[i];
-      if (s.motion === "flow") c = cols[(i + ph) % n];
-      else if (s.motion === "twinkle" && Math.random() < 0.35) c = cols[Math.floor(Math.random() * n)];
+      if (s.motion === "flow" || s.motion === "aurora" || s.motion === "prism" || s.motion === "step") c = cols[(i + ph) % n];
+      else if ((s.motion === "twinkle" || s.motion === "embers" || s.motion === "rain") && Math.random() < 0.35) c = cols[Math.floor(Math.random() * n)];
       el.style.setProperty("--c", cssRgb(c));
-      if (s.motion === "chase") el.style.opacity = i === ph % n ? "1" : "0.35";
+      if (s.motion === "chase" || s.motion === "comet") el.style.opacity = i === ph % n ? "1" : "0.35";
     });
+  }
+
+  _palHdItem(s) {
+    const it = s.item;
+    const base = {
+      type: "palette",
+      name: it.title.slice(0, 40),
+      layout: it.kind === "swatches" && s.spread === "bands" ? "bands" : "smooth",
+      motion: normHdMotion(s.motion),
+      speed: clamp(Math.round(s.speed), 1, 100),
+    };
+    if (it.kind === "gradient" && it.stops.length >= 2) {
+      base.stops = it.stops.slice(0, 32).map((st) => ({ pos: Number(clamp(st.p, 0, 1).toFixed(4)), hex: rgbToHex(st.rgb) }));
+    } else {
+      base.colors = it.colors.slice(0, 32).map(rgbToHex);
+    }
+    return base;
+  }
+
+  _palHdStreamSpec(s) {
+    const it = s.item;
+    const resample = (arr) =>
+      arr.length > HD_MAX_STOPS
+        ? Array.from({ length: HD_MAX_STOPS }, (_, i) => arr[Math.round((i * (arr.length - 1)) / (HD_MAX_STOPS - 1))])
+        : arr;
+    let stops;
+    if (it.kind === "gradient" && it.stops.length >= 2) {
+      stops = resample(it.stops).map((st) => ({ pos: Number(clamp(st.p, 0, 1).toFixed(4)), color: st.rgb.slice() }));
+    } else {
+      const cols = resample(it.colors);
+      const denom = Math.max(1, cols.length - 1);
+      stops = cols.map((c, i) => ({ pos: cols.length === 1 ? 0.5 : Number((i / denom).toFixed(4)), color: c.slice() }));
+    }
+    return {
+      stops,
+      smooth: !(it.kind === "swatches" && s.spread === "bands"),
+      motion: normHdMotion(s.motion),
+      speed: clamp(Math.round(s.speed), 1, 100),
+      warm_white: 0,
+      cold_white: 0,
+      brightness: clamp(Math.round(this._v?.bri || 100), 1, 100),
+    };
   }
 
   _palSpec(s) {
@@ -5105,6 +6147,17 @@ class LibreveeLightCard extends HTMLElement {
       return;
     }
     say("");
+    if (this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+      const { type: _t, ...payload } = this._palHdItem(s);
+      try {
+        const res = await this._hass.callWS({ type: "librevee/palettes/apply", entity_id: this._map.primary, ...payload });
+        if (res?.stream_spec && typeof res.stream_spec === "object") this._hdHydrate(res.stream_spec, false);
+        else this._hdHydrate(this._palHdStreamSpec(s), true);
+      } catch (_err) {
+        say("Could not start the 132-LED palette. Try again.");
+      }
+      return;
+    }
     await this._makeDraft("palette", async () => this._palDraft(s), { go: false, apply: true });
     if (this._ui.sheet !== s || s.motion === "none") return;
     await this._segQueue;
@@ -5122,6 +6175,21 @@ class LibreveeLightCard extends HTMLElement {
     const name = (this._r.sheet.querySelector("[data-r='sheetName']")?.value || s.item.title).trim().slice(0, 40);
     if (!name) return;
     if (this._pvOk()) await this._pvStop();
+    if (this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+      const spec = this._palHdStreamSpec(s);
+      try {
+        await this._hass.callWS({ type: "librevee/stream/save", entity_id: this._map.primary, name, spec });
+        this._hdHydrate(spec, true);
+        s.saved = true;
+        this._closeSheet();
+        this._toast(`Saved “${name}” to My looks`, { act: "go-looks", label: "View" });
+        this._ui.sig = "";
+        this._update();
+      } catch (_err) {
+        this._toast("Could not save that look. Try again.");
+      }
+      return;
+    }
     let still = false;
     if (s.motion !== "none") {
       try {
@@ -5173,6 +6241,9 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _pvItemFromDraft(d) {
+    if (this._v?.isHd && !MODELS[this._model].zones && d.stream_spec && typeof d.stream_spec === "object") {
+      return { type: "stream", name: d.name || "AI look", spec: d.stream_spec };
+    }
     if (d.spec && typeof d.spec === "object" && d.spec.palette) return { type: "spec", spec: d.spec };
     const cols = (d.stops?.length ? d.stops : d.segments.filter(Boolean)).slice(0, 8).map(rgbToHex);
     return { type: "palette", name: d.name || "", colors: cols, layout: "smooth" };
@@ -5186,6 +6257,11 @@ class LibreveeLightCard extends HTMLElement {
     if (this._draft?.pending && !o.draft) {
       this._draft = null;
       this._r.draft.dataset.sig = "reset";
+      if (this._hdBeforePreview !== undefined) {
+        this._hd = this._hdBeforePreview;
+        this._hdBeforePreview = undefined;
+        this._hdLocalUntil = 0;
+      }
     }
     this._pv = { name, item, key: o.key || "", until: now + PREVIEW_SECONDS * 1000, total: PREVIEW_SECONDS * 1000, start: now, id: null, local: true };
     this._pvSeen = false;
@@ -5224,6 +6300,11 @@ class LibreveeLightCard extends HTMLElement {
     if (this._draft?.pending) {
       this._draft = null;
       this._r.draft.dataset.sig = "reset";
+      if (this._hdBeforePreview !== undefined) {
+        this._hd = this._hdBeforePreview;
+        this._hdBeforePreview = undefined;
+        this._hdLocalUntil = 0;
+      }
     }
     window.clearInterval(this._pvIv);
     this._pvIv = 0;
@@ -5242,6 +6323,7 @@ class LibreveeLightCard extends HTMLElement {
     if (this._pv !== pv) return;
     this._pvMute = Date.now() + 2500;
     if (this._draft?.pending) this._draft.pending = false;
+    this._hdBeforePreview = undefined;
     const it = pv.item;
     if (it?.type === "scene" && this._st("scene")) {
       this._setOpt("scene", it.name, this._st("scene"));
@@ -5348,7 +6430,9 @@ class LibreveeLightCard extends HTMLElement {
   async _palPreview() {
     const s = this._ui.sheet;
     if (!s || s.type !== "palette") return;
-    const res = await this._pvStart({ type: "spec", spec: this._palSpec(s) }, s.item.title, { key: "pal" });
+    const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
+    const item = isHd ? this._palHdItem(s) : { type: "spec", spec: this._palSpec(s) };
+    const res = await this._pvStart(item, s.item.title, { key: "pal" });
     if (res === "unsupported" && this._ui.sheet === s) {
       this._toast("Preview needs a newer Librevee. Showing it live instead.");
       this._renderSheet();
@@ -5358,14 +6442,20 @@ class LibreveeLightCard extends HTMLElement {
   // ----- live lamp: the drawing plays the real frames of what is running -----
 
   _animTarget(v) {
+    if (this._hdDragging) return null;
     const pv = this._pvActive() ? this._pv : null;
     let item = null;
     if (pv) item = pv.item;
     else if (v.on && v.scene) item = { type: "scene", name: v.scene };
     else if (v.on && v.look) item = { type: "look", name: v.look.name, kind: v.look.kind };
+    else if (v.on && v.isHd && v.activeStream) {
+      const m = normHdMotion(v.activeStream.motion);
+      if (m !== "still") item = { type: "stream", spec: v.activeStream };
+    }
     if (!item?.type) return null;
     if (item.type === "scene") return { key: `scene:${item.name}`, item: { type: "scene", name: item.name } };
     if (item.type === "look") return { key: `look:${item.kind || ""}:${item.name}`, item: { type: "look", name: item.name, ...(item.kind ? { kind: item.kind } : {}) } };
+    if (item.type === "stream" && item.spec) return { key: `stream:${JSON.stringify(item.spec)}`, item: { type: "stream", spec: item.spec } };
     if (item.type === "spec" && item.spec) return { key: `spec:${JSON.stringify(item.spec)}`, item: { type: "spec", spec: item.spec } };
     if (item.type === "palette") return { key: `palette:${JSON.stringify(item)}`, item };
     return null;
@@ -5417,7 +6507,10 @@ class LibreveeLightCard extends HTMLElement {
     const ripple = list(res?.ripple);
     const fps = clamp(Number(res.fps) || 10, 1, 60);
     const loop = Number(res.loop_ms) > 0 ? Number(res.loop_ms) : (frames.length / fps) * 1000;
-    return { frames, ripple: ripple.length ? ripple : null, loop, approximate: Boolean(res.approximate) };
+    const wb = res?.white_blend && typeof res.white_blend === "object"
+      ? { warm: clamp(Number(res.white_blend.warm) || 0, 0, 100), cold: clamp(Number(res.white_blend.cold) || 0, 0, 100) }
+      : null;
+    return { frames, ripple: ripple.length ? ripple : null, loop, approximate: Boolean(res.approximate), whiteBlend: wb };
   }
 
   _animStart() {
@@ -5496,8 +6589,20 @@ class LibreveeLightCard extends HTMLElement {
     if (this._model === "h6072") {
       set("--bar-op", String(st));
       set("--aura", String(0.6 * st));
-      glowA = cssRgb(avg, 0.3 * st);
-      glowB = cssRgb(avg, 0.34 * st);
+      if (v.isHd && f.length > 8) {
+        const denom = Math.max(1, f.length - 1);
+        this._paintLyraHdEntries(f.map((col, idx) => ({ off: idx / denom, color: col })));
+        const wb = d.whiteBlend || (v.activeStream ? { warm: v.activeStream.warm_white, cold: v.activeStream.cold_white } : null);
+        const wash = wb ? this._paintLyraWhiteWash(wb.warm, wb.cold, st, true) : this._paintLyraWhiteWash(0, 0, st, false);
+        const top = wash ? mixRgb(avg, wash.rgb, clamp(wash.strength * 0.45, 0, 0.55)) : avg;
+        glowA = cssRgb(top, clamp(0.28 * st + (wash ? 0.06 * wash.strength * st : 0), 0, 0.38));
+        glowB = cssRgb(top, clamp(0.32 * st + (wash ? 0.06 * wash.strength * st : 0), 0, 0.4));
+      } else {
+        this._restoreLyraStockGrad();
+        this._paintLyraWhiteWash(0, 0, st, false);
+        glowA = cssRgb(avg, 0.3 * st);
+        glowB = cssRgb(avg, 0.34 * st);
+      }
     } else {
       set("--side-op", String(st));
       if (d.ripple) {
@@ -5520,6 +6625,9 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _editLook(kind, name) {
+    this._hd = null;
+    this._hdLocalUntil = 0;
+    this._hdBeforePreview = undefined;
     this._playLook(kind, name);
     this._editing = { kind, name };
     this._ui.name = "";
@@ -5661,6 +6769,13 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _clearEffect(kind) {
+    if (kind === "stream") {
+      this._hd = null;
+      this._hdLocalUntil = 0;
+      this._hdBeforePreview = undefined;
+      this._hdStopStream().then(() => this._update());
+      return;
+    }
     const role = kind === "scene" ? "scene" : kind === "diy" ? "diy" : "looks";
     const st = this._st(role);
     if (!st) return;
@@ -5866,6 +6981,10 @@ class LibreveeLightCard extends HTMLElement {
         this._setRing(false);
         break;
       case "seg": {
+        if (this._v.isHd && this._model === "h6072") {
+          this._hdHandlePoleClick(e);
+          break;
+        }
         const i = Number(t.dataset.i);
         if (this._model === "h60b0") this._layer = "side";
         if (this._tab === "studio") this._toggleSeg(i);
@@ -5877,6 +6996,28 @@ class LibreveeLightCard extends HTMLElement {
         this._setRing(true);
         break;
       }
+      case "hd-smooth":
+        this._hdSetField("smooth", t.dataset.v === "1", true);
+        if (this._v) this._hdUpdateStudio(this._v);
+        break;
+      case "hd-reverse":
+        this._hdReverseStops();
+        break;
+      case "hd-space":
+        this._hdEvenlySpaceStops();
+        break;
+      case "hd-remove":
+        this._hdRemoveSelected(false);
+        break;
+      case "hd-motion":
+        this._hdSetField("motion", normHdMotion(t.dataset.v), true);
+        break;
+      case "hd-mic-on":
+        this._hdTurnMicOn();
+        break;
+      case "hd-preset":
+        this._hdApplyPreset(t.dataset.name);
+        break;
       case "cell":
         this._toggleSeg(Number(t.dataset.i));
         break;
@@ -5941,7 +7082,8 @@ class LibreveeLightCard extends HTMLElement {
         break;
       case "pal": {
         const item = this._pal.items.find((x) => x.id === t.dataset.id);
-        if (item) this._openSheet({ type: "palette", item, motion: "none", speed: 40, spread: item.kind === "swatches" && item.colors.length <= 4 ? "bands" : "smooth", saved: false });
+        const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
+        if (item) this._openSheet({ type: "palette", item, motion: isHd ? "still" : "none", speed: isHd ? 50 : 40, spread: item.kind === "swatches" && item.colors.length <= 4 ? "bands" : "smooth", saved: false });
         break;
       }
       case "pal-motion":
@@ -5950,8 +7092,14 @@ class LibreveeLightCard extends HTMLElement {
         if (s?.type !== "palette") break;
         const key = act === "pal-motion" ? "motion" : "spread";
         s[key] = t.dataset.v;
-        for (const b of this._r.sheet.querySelectorAll(`[data-act='${act}']`)) b.setAttribute("aria-pressed", String(b.dataset.v === s[key]));
-        this._r.sheet.querySelector("[data-r='palSpeed']").hidden = s.motion === "none";
+        for (const b of this._r.sheet.querySelectorAll(`[data-act='${act}']`)) {
+          const on = b.dataset.v === s[key];
+          b.setAttribute("aria-pressed", String(on));
+          b.classList.toggle("is-on", on);
+        }
+        this._r.sheet.querySelector("[data-r='palSpeed']").hidden = s.motion === "none" || s.motion === "still";
+        const palMic = this._r.sheet.querySelector("[data-r='palMicNote']");
+        if (palMic) palMic.hidden = !(s.motion === "sound" && !this._v?.micEnabled);
         this._palPaintPv();
         this._palQueue();
         break;
@@ -5998,10 +7146,25 @@ class LibreveeLightCard extends HTMLElement {
       case "look-edit":
         this._editLook(sheet.kind, sheet.name);
         break;
-      case "look-replace":
+      case "look-replace": {
+        const { kind, name } = sheet;
         this._closeSheet();
-        this._lookCommand("save_look", { name: sheet.name, kind: "snapshot", from_current: true }, `Replaced “${sheet.name}” with the current look`);
+        if (kind === "diy" && this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+          this._hdEnsureInit(this._v);
+          const spec = this._hdSpec();
+          this._hass
+            .callWS({ type: "librevee/stream/save", entity_id: this._map.primary, name, spec })
+            .then(() => {
+              this._toast(`Replaced “${name}” with the current look`);
+              this._ui.sig = "";
+              this._update();
+            })
+            .catch(() => this._toast("Could not replace that look. Try again."));
+          break;
+        }
+        this._lookCommand("save_look", { name, kind: "snapshot", from_current: true }, `Replaced “${name}” with the current look`);
         break;
+      }
       case "look-rename":
         sheet.mode = "rename";
         this._renderSheet();

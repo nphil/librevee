@@ -181,16 +181,21 @@ class PaletteManager:
             "mirror": msg.get("mirror", False),
             "rotate": msg.get("rotate", 0),
             "boost_saturation": msg.get("boost_saturation", False),
+            "warm_white": msg.get("warm_white", 0),
+            "cold_white": msg.get("cold_white", 0),
         }
-        motion = None if msg.get("motion", "static") == "static" else {
+        motion = None if msg.get("motion", "static") in ("static", "still", "none") else {
             "type": msg["motion"], **{k: msg[k] for k in ("speed", "depth", "dir") if k in msg}
         }
         rendered = render_palette(lamp, stops, gradient=gradient, motion=motion, **options)
-        rendered.name = "Palette"
+        rendered.name = msg.get("name") or "Palette"
         token = await ai.async_undoable(lamp, lambda: async_apply(lamp, rendered))
-        return {
+        out: dict[str, Any] = {
             "entity_id": msg["entity_id"],
             "preview": rendered.preview,
             "report": rendered.report,
             "undo_token": token,
         }
+        if rendered.stream_spec is not None:
+            out["stream_spec"] = rendered.stream_spec
+        return out

@@ -15,10 +15,17 @@ from .. import frames as fr
 from ..effects import encoder
 from ..lamp import LibreveeLamp, approx_rgb
 from ..models import ZONE_IDS
+from ..stream_engine import (
+    HD_MOTIONS,
+    StreamSpec,
+    normalize_stream_spec,
+    stream_spec_fallback_frames,
+)
 from . import palette as pal
 from .spec import PART_ORDER, lit_pair, palette_rgb
 
 Slot = tuple[pal.Rgb, int | None]  # colour and, for a white, its temperature
+_ENERGY_SPEED = {"calm": 28, "medium": 50, "lively": 76}
 
 
 @dataclass
@@ -27,8 +34,9 @@ class Render:
     preview: dict[str, Any]
     report: dict[str, list[str]]
     brightness_pct: int | None  # None: leave the lamp's brightness as it is
-    engine: str = "static"  # "native": the lamp plays its own effect; "static": colour frames
+    engine: str = "static"  # "stream": 132-LED live stream; "native": lamp effect; "static": colour frames
     name: str = ""  # what the lamp calls this look while it plays natively
+    stream_spec: dict[str, Any] | None = None
 
 
 def _slot(entry: dict[str, Any]) -> Slot:
@@ -90,6 +98,87 @@ def _white_kelvin(spec: dict[str, Any], look: dict[str, Any], low: int, high: in
     return pal.rgb_to_kelvin(palette_rgb(entry), low, high)
 
 
+def spec_to_stream_spec(spec: dict[str, Any]) -> StreamSpec:
+    """Convert a validated AI spec into a 132-LED + dual-white `StreamSpec`."""
+    palette = spec.get("palette") or []
+    parts = spec.get("parts") or {}
+    body = parts.get("body") if isinstance(parts.get("body"), dict) else {}
+    look = body.get("look") if isinstance(body.get("look"), dict) else {"type": "gradient", "colors": list(range(len(palette))), "spread": "along"}
+    motion_obj = body.get("motion") if isinstance(body.get("motion"), dict) else {}
+
+    raw_stops = spec.get("stops")
+    stops_list: list[dict[str, Any]] = []
+    if isinstance(raw_stops, list) and raw_stops:
+        stops_list = raw_stops
+    else:
+        spread = look.get("spread", "along")
+        kind = look.get("type", "gradient")
+        indices = [i for i in (look.get("colors") or []) if isinstance(i, int) and 0 <= i < len(palette)] or [0]
+        if kind in ("solid", "white"):
+            indices = indices[:1]
+        rgbs = [palette_rgb(palette[i]) for i in indices] if palette else [(255, 255, 255)]
+        if spread == "mirror" and len(rgbs) > 1:
+            rgbs = rgbs + rgbs[-2::-1]
+        elif kind == "spots" and len(rgbs) > 1:
+            # Dominant base with bright accent spots interleaved along the bar
+            base_c = rgbs[0]
+            expanded: list[pal.Rgb] = [base_c]
+            for acc in rgbs[1:]:
+                expanded.extend([acc, base_c])
+            rgbs = expanded
+        denom = max(1, len(rgbs) - 1)
+        stops_list = [
+            {"pos": round(i / denom, 4), "color": [c[0], c[1], c[2]]}
+            for i, c in enumerate(rgbs)
+        ]
+
+    if "smooth" in spec and spec["smooth"] is not None:
+        smooth = bool(spec["smooth"])
+    else:
+        smooth = look.get("type", "gradient") != "bands"
+
+    m_type = str(motion_obj.get("type") or "none").strip().lower()
+    if m_type in ("none", "static"):
+        motion = "still"
+    elif m_type == "wave":
+        motion = "aurora"
+    elif m_type == "pulse":
+        motion = "breathe"
+    elif m_type in HD_MOTIONS:
+        motion = m_type
+    else:
+        motion = "still"
+
+    energy = str(spec.get("energy") or "medium")
+    default_speed = _ENERGY_SPEED.get(energy, 50)
+    speed = int(motion_obj["speed"]) if "speed" in motion_obj else default_speed
+    speed = max(1, min(100, speed))
+
+    wb = spec.get("white_blend") if isinstance(spec.get("white_blend"), dict) else {}
+    warm_white = int(wb.get("warm_white") or 0)
+    cold_white = int(wb.get("cold_white") or 0)
+    if warm_white == 0 and cold_white == 0 and look.get("type") == "white" and palette:
+        entry = palette[look["colors"][0]] if look.get("colors") else palette[0]
+        if "kelvin" in entry:
+            k = max(2000, min(9000, int(entry["kelvin"])))
+            ratio = (k - 2000) / 7000.0
+            warm_white = round((1.0 - ratio) * 100)
+            cold_white = round(ratio * 100)
+
+    brightness = max(1, min(100, int(spec.get("brightness_pct", 100))))
+    return normalize_stream_spec(
+        {
+            "stops": stops_list,
+            "smooth": smooth,
+            "motion": motion,
+            "speed": speed,
+            "warm_white": warm_white,
+            "cold_white": cold_white,
+            "brightness": brightness,
+        }
+    )
+
+
 def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
     """Frames and preview of `spec` (already validated for this lamp's model)."""
     report: dict[str, list[str]] = {"clamped": [], "dropped": [], "approximated": []}
@@ -118,6 +207,20 @@ def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
         for part in PART_ORDER[1:]:
             if part in parts:
                 report["dropped"].append(f"{part} (this lamp has none)")
+        if lamp.supports_hd_stream:
+            stream_spec = spec_to_stream_spec(spec)
+            fallback = stream_spec_fallback_frames(lamp, stream_spec)
+            preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
+            preview["white_blend"] = {"warm": stream_spec.warm_white, "cold": stream_spec.cold_white}
+            return Render(
+                fallback,
+                preview,
+                report,
+                brightness,
+                "stream",
+                name,
+                stream_spec=stream_spec.as_dict(),
+            )
         native = native_frames(lamp, motion, shades, stops, None, report, smooth=smooth)
         if native is not None:
             preview["body"]["motion"] = motion
@@ -166,6 +269,9 @@ def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
 
 async def async_apply(lamp: LibreveeLamp, rendered: Render) -> None:
     """Play a render on the lamp. The lamp model follows the frames (`async_send_frames`)."""
+    if rendered.engine == "stream" and rendered.stream_spec is not None and lamp.supports_hd_stream:
+        await lamp.async_start_stream_effect(rendered.stream_spec, name=rendered.name or "AI look")
+        return
     if lamp.model.zones:
         if lamp.state.power is not True:
             await lamp.async_turn_on()
@@ -175,3 +281,18 @@ async def async_apply(lamp: LibreveeLamp, rendered: Render) -> None:
         await lamp.async_play_native(rendered.name or "Effect", rendered.frames)
     else:
         await lamp.async_send_frames(rendered.frames)
+
+
+async def async_save_render(
+    lamp: LibreveeLamp, name: str, rendered: Render, kind: str = "diy"
+) -> None:
+    """Save a rendered look (full 132-LED stream + fallback frames under diy, else frames)."""
+    if rendered.stream_spec is not None and lamp.supports_hd_stream and kind == "diy":
+        await lamp.async_save_stream_look(name, rendered.stream_spec, rendered.frames)
+        return
+    await lamp.async_save_look(name, rendered.frames, kind)
+
+
+render_for_lamp = render
+apply_render = async_apply
+save_render = async_save_render

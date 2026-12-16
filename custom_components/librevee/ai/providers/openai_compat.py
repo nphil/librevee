@@ -18,6 +18,7 @@ from .base import Completion, Provider, ProviderError
 
 CONNECT_TIMEOUT_S = 3
 MAX_TOKENS = 300
+HD_MAX_TOKENS = 600
 _MODES = ("json_schema", "json_object", "none")
 
 
@@ -98,6 +99,8 @@ class OpenAICompatProvider(Provider):
                 },
             ]
         modes = _MODES if self._mode == "auto" else (self._mode,)
+        hd = isinstance(schema, dict) and "white_blend" in (schema.get("properties") or {})
+        max_tokens = HD_MAX_TOKENS if hd else MAX_TOKENS
         started = time.monotonic()
         async with self._lock if self.local else _NoLock():
             for i, mode in enumerate(modes):
@@ -105,7 +108,7 @@ class OpenAICompatProvider(Provider):
                     "model": self._s.model,
                     "messages": messages,
                     "temperature": temperature,
-                    "max_tokens": MAX_TOKENS,
+                    "max_tokens": max_tokens,
                     "seed": seed,
                 }
                 if (fmt := self._format(mode, schema)) is not None:

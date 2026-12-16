@@ -1,0 +1,886 @@
+"""132-LED + Dual-White live animation engine for patched H6072 Librevee lamps.
+
+Pure rendering math (`render_stream_frame`, `render_stream_preview_frames`) runs with zero I/O
+and scales both RGB pixels and warm/cold white PWM smoothly with `spec.brightness`.
+`StreamRunner` streams frames at 35 fps (or 0.35 s keepalives for `still`) with seamless
+zero-flicker spec swapping and clean automatic teardown.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, replace
+import logging
+import math
+from typing import TYPE_CHECKING, Any
+
+from . import frames as fr
+from .ai import palette as pal
+
+if TYPE_CHECKING:
+    from .lamp import LibreveeLamp
+
+_LOGGER = logging.getLogger(__name__)
+
+Rgb = tuple[int, int, int]
+
+HD_MOTIONS: tuple[str, ...] = (
+    "still",
+    "flow",
+    "breathe",
+    "twinkle",
+    "chase",
+    "step",
+    "comet",
+    "aurora",
+    "embers",
+    "rain",
+    "prism",
+    "sound",
+)
+_MOTION_ALIASES: dict[str, str] = {
+    "none": "still",
+    "static": "still",
+    "wave": "aurora",
+    "pulse": "breathe",
+}
+
+DEFAULT_FPS = 35.0
+STILL_KEEPALIVE_S = 0.35
+ACTIVE_LEASE_MS = 650
+STILL_LEASE_MS = 950
+DEFAULT_NUM_PIXELS = 132
+WHITE_CH_CAP = 2399
+MAX_STOPS = 16
+PREVIEW_FPS = 20
+_TWO_PI = math.tau
+
+
+def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(num) or math.isinf(num):
+        return default
+    return max(lo, min(hi, round(num)))
+
+
+def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(num) or math.isinf(num):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _parse_color(raw: Any) -> Rgb | None:
+    if isinstance(raw, str):
+        return pal.parse_hex(raw)
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        try:
+            r = _clamp_int(raw[0], 0, 255, -1)
+            g = _clamp_int(raw[1], 0, 255, -1)
+            b = _clamp_int(raw[2], 0, 255, -1)
+        except (TypeError, ValueError):
+            return None
+        if r < 0 or g < 0 or b < 0:
+            return None
+        return (r, g, b)
+    if isinstance(raw, dict):
+        if "hex" in raw:
+            return pal.parse_hex(raw["hex"])
+        if "color" in raw:
+            return _parse_color(raw["color"])
+        if all(k in raw for k in ("r", "g", "b")):
+            return _parse_color((raw["r"], raw["g"], raw["b"]))
+    return None
+
+
+@dataclass(frozen=True)
+class StreamStop:
+    """One positioned RGB color stop along the bar (`pos` in 0.0..1.0)."""
+
+    pos: float
+    color: Rgb
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "pos": round(self.pos, 4),
+            "color": [self.color[0], self.color[1], self.color[2]],
+        }
+
+
+@dataclass(frozen=True)
+class StreamSpec:
+    """Normalized 132-LED + dual-white stream specification."""
+
+    stops: tuple[StreamStop, ...]
+    smooth: bool = True
+    motion: str = "still"
+    speed: int = 50
+    warm_white: int = 0
+    cold_white: int = 0
+    brightness: int = 100
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "stops": [s.as_dict() for s in self.stops],
+            "smooth": self.smooth,
+            "motion": self.motion,
+            "speed": self.speed,
+            "warm_white": self.warm_white,
+            "cold_white": self.cold_white,
+            "brightness": self.brightness,
+        }
+
+    def with_brightness(self, pct: int) -> StreamSpec:
+        return replace(self, brightness=max(1, min(100, int(pct))))
+
+
+def _downsample_stops(stops: list[StreamStop], limit: int = MAX_STOPS) -> list[StreamStop]:
+    """Keep at most `limit` stops, always preserving the start and end endpoints."""
+    if len(stops) <= limit:
+        return stops
+    out: list[StreamStop] = []
+    last = len(stops) - 1
+    for i in range(limit):
+        idx = round(i * last / (limit - 1))
+        out.append(stops[idx])
+    return out
+
+
+def normalize_stream_spec(raw: dict[str, Any] | StreamSpec) -> StreamSpec:
+    """Validate and normalize a raw dict (or StreamSpec) into a clean `StreamSpec`.
+
+    Accepts `stops` (`[{"pos": 0..1, "color": [r,g,b] | "#rrggbb"}, ...]`) OR `colors`
+    (`[[r,g,b], ...]` or `["#rrggbb", ...]`) as shorthand for evenly spaced stops.
+    Raises `ValueError` on invalid input.
+    """
+    if isinstance(raw, StreamSpec):
+        return normalize_stream_spec(raw.as_dict())
+    if not isinstance(raw, dict):
+        raise ValueError("stream spec must be an object")
+
+    stops_out: list[StreamStop] = []
+    raw_stops = raw.get("stops")
+    if isinstance(raw_stops, list) and raw_stops:
+        for item in raw_stops:
+            if not isinstance(item, dict):
+                continue
+            color = _parse_color(item.get("color") if "color" in item else item.get("hex"))
+            if color is None:
+                continue
+            pos = _clamp_float(item.get("pos", 0.0), 0.0, 1.0, 0.0)
+            stops_out.append(StreamStop(pos=pos, color=color))
+        stops_out.sort(key=lambda s: s.pos)
+        stops_out = _downsample_stops(stops_out, MAX_STOPS)
+    elif isinstance(raw.get("colors"), list) and raw["colors"]:
+        colors: list[Rgb] = []
+        for item in raw["colors"]:
+            c = _parse_color(item)
+            if c is not None:
+                colors.append(c)
+        if colors:
+            if len(colors) > MAX_STOPS:
+                last_c = len(colors) - 1
+                colors = [colors[round(i * last_c / (MAX_STOPS - 1))] for i in range(MAX_STOPS)]
+            denom = max(1, len(colors) - 1)
+            stops_out = [StreamStop(pos=i / denom, color=c) for i, c in enumerate(colors)]
+
+    if not stops_out:
+        raise ValueError("stream spec requires at least 1 valid color stop")
+
+    raw_motion = raw.get("motion", "still")
+    if not isinstance(raw_motion, str):
+        raise ValueError(f"invalid stream motion {raw_motion!r}")
+    motion = raw_motion.strip().lower() or "still"
+    motion = _MOTION_ALIASES.get(motion, motion)
+    if motion not in HD_MOTIONS:
+        raise ValueError(f"unknown stream motion {raw_motion!r}")
+
+    smooth = bool(raw.get("smooth", True))
+    speed = _clamp_int(raw.get("speed", 50), 1, 100, 50)
+
+    white_blend = raw.get("white_blend") if isinstance(raw.get("white_blend"), dict) else {}
+    ww_raw = raw["warm_white"] if "warm_white" in raw else white_blend.get("warm_white", 0)
+    cw_raw = raw["cold_white"] if "cold_white" in raw else white_blend.get("cold_white", 0)
+    warm_white = _clamp_int(ww_raw, 0, 100, 0)
+    cold_white = _clamp_int(cw_raw, 0, 100, 0)
+
+    bri_raw = raw["brightness"] if "brightness" in raw else raw.get("brightness_pct", 100)
+    brightness = _clamp_int(bri_raw, 1, 100, 100)
+
+    return StreamSpec(
+        stops=tuple(stops_out),
+        smooth=smooth,
+        motion=motion,
+        speed=speed,
+        warm_white=warm_white,
+        cold_white=cold_white,
+        brightness=brightness,
+    )
+
+
+# -- Pure 132-LED + Dual-White Renderer -----------------------------------------------
+
+
+def _sample_stops(stops: tuple[StreamStop, ...], u: float, smooth: bool) -> tuple[float, float, float]:
+    """Sample RGB color along `stops` at normalized position `u` (0.0..1.0)."""
+    n = len(stops)
+    if n == 1:
+        c = stops[0].color
+        return float(c[0]), float(c[1]), float(c[2])
+    if u <= stops[0].pos:
+        c = stops[0].color
+        return float(c[0]), float(c[1]), float(c[2])
+    if u >= stops[-1].pos:
+        c = stops[-1].color
+        return float(c[0]), float(c[1]), float(c[2])
+    if not smooth:
+        # Crisp bands partitioned at midpoints between adjacent stop positions
+        for i in range(n - 1):
+            mid = 0.5 * (stops[i].pos + stops[i + 1].pos)
+            if u < mid:
+                c = stops[i].color
+                return float(c[0]), float(c[1]), float(c[2])
+        c = stops[-1].color
+        return float(c[0]), float(c[1]), float(c[2])
+    for i in range(n - 1):
+        p0 = stops[i].pos
+        p1 = stops[i + 1].pos
+        if u <= p1:
+            span = p1 - p0
+            frac = 0.0 if span <= 1e-9 else (u - p0) / span
+            c0 = stops[i].color
+            c1 = stops[i + 1].color
+            return (
+                c0[0] + (c1[0] - c0[0]) * frac,
+                c0[1] + (c1[1] - c0[1]) * frac,
+                c0[2] + (c1[2] - c0[2]) * frac,
+            )
+    c = stops[-1].color
+    return float(c[0]), float(c[1]), float(c[2])
+
+
+def _is_looped(stops: tuple[StreamStop, ...]) -> bool:
+    if len(stops) < 2:
+        return True
+    c0, c1 = stops[0].color, stops[-1].color
+    return (abs(c0[0] - c1[0]) + abs(c0[1] - c1[1]) + abs(c0[2] - c1[2])) <= 36
+
+
+def _sample_cyclic(
+    stops: tuple[StreamStop, ...], u_mod: float, smooth: bool, looped: bool
+) -> tuple[float, float, float]:
+    """Seamlessly sample a cyclic coordinate `u_mod` in [0, 1)."""
+    u = u_mod % 1.0
+    if not looped:
+        u = 1.0 - abs(2.0 * u - 1.0)
+    return _sample_stops(stops, u, smooth)
+
+
+def _hash_unit(seed: int) -> float:
+    """Deterministic pseudo-random float in [0.0, 1.0) from an integer seed."""
+    x = ((seed * 2654435761) ^ (seed >> 7)) & 0xFFFFFFFF
+    x = ((x ^ (x >> 16)) * 0x45D9F3B) & 0xFFFFFFFF
+    x = (x ^ (x >> 16)) & 0xFFFFFFFF
+    return x / 4294967296.0
+
+
+def _clamp_byte(v: float) -> int:
+    iv = round(v)
+    if iv <= 0:
+        return 0
+    if iv >= 255:
+        return 255
+    return iv
+
+
+def render_stream_frame(
+    spec: StreamSpec,
+    t_s: float,
+    *,
+    mic_level: int = 0,
+    mic_peak: int = 0,
+    mic_beat: bool = False,
+    num_pixels: int = DEFAULT_NUM_PIXELS,
+) -> tuple[bytes, int, int]:
+    """Render one frame: `(pixels_rgb_bytes (num_pixels*3), ww_0_2399, cw_0_2399)`."""
+    n = max(1, int(num_pixels))
+    denom = float(max(1, n - 1))
+    stops = spec.stops
+    smooth = spec.smooth
+    motion = spec.motion
+    bright = max(0.01, min(1.0, spec.brightness / 100.0))
+    spd = 0.15 + (spec.speed / 100.0) * 1.85
+    looped = _is_looped(stops)
+
+    t = 0.0 if (math.isnan(t_s) or math.isinf(t_s)) else float(t_s)
+
+    base_ww = (spec.warm_white / 100.0) * WHITE_CH_CAP * bright
+    base_cw = (spec.cold_white / 100.0) * WHITE_CH_CAP * bright
+    ww_val = base_ww
+    cw_val = base_cw
+
+    buf = bytearray(n * 3)
+
+    if motion == "still":
+        for i in range(n):
+            r, g, b = _sample_stops(stops, i / denom, smooth)
+            off = i * 3
+            buf[off] = _clamp_byte(r * bright)
+            buf[off + 1] = _clamp_byte(g * bright)
+            buf[off + 2] = _clamp_byte(b * bright)
+
+    elif motion == "flow":
+        phase = (t * spd * 0.25) % 1.0
+        for i in range(n):
+            r, g, b = _sample_cyclic(stops, (i / denom) - phase, smooth, looped)
+            off = i * 3
+            buf[off] = _clamp_byte(r * bright)
+            buf[off + 1] = _clamp_byte(g * bright)
+            buf[off + 2] = _clamp_byte(b * bright)
+
+    elif motion == "breathe":
+        breath = 0.18 + 0.82 * (0.5 + 0.5 * math.cos(t * spd * 1.6))
+        scale = bright * breath
+        white_scale = 0.35 + 0.65 * breath
+        ww_val = base_ww * white_scale
+        cw_val = base_cw * white_scale
+        for i in range(n):
+            r, g, b = _sample_stops(stops, i / denom, smooth)
+            off = i * 3
+            buf[off] = _clamp_byte(r * scale)
+            buf[off + 1] = _clamp_byte(g * scale)
+            buf[off + 2] = _clamp_byte(b * scale)
+
+    elif motion == "twinkle":
+        for i in range(n):
+            r, g, b = _sample_stops(stops, i / denom, smooth)
+            phase = _hash_unit(i * 17 + 3) * _TWO_PI
+            freq = (1.2 + _hash_unit(i * 31 + 11) * 2.4) * spd
+            s = math.sin(t * freq + phase)
+            spark = (s * s * s * s * s * s) if s > 0.0 else 0.0
+            level = 0.30 + 0.70 * spark
+            # Gentle crisp white star highlight on peak twinkle
+            star = 0.35 * spark
+            rr = r * level * (1.0 - star) + 255.0 * star
+            gg = g * level * (1.0 - star) + 255.0 * star
+            bb = b * level * (1.0 - star) + 255.0 * star
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+
+    elif motion == "chase":
+        pulses = 3
+        head_base = (t * spd * 0.45) % 1.0
+        for i in range(n):
+            u = i / denom
+            r, g, b = _sample_cyclic(stops, u - head_base * 0.25, smooth, looped)
+            best = 0.0
+            for k in range(pulses):
+                center = (head_base + k / pulses) % 1.0
+                # Trailing distance behind pulse center
+                dist = (center - u) % 1.0
+                if dist < 0.16:
+                    glow = math.exp(-dist * 24.0)
+                    if glow > best:
+                        best = glow
+                elif dist > 0.98:
+                    glow = math.exp(-(1.0 - dist) * 60.0)
+                    if glow > best:
+                        best = glow
+            level = 0.10 + 0.90 * best
+            hot = 0.25 * (best * best * best)
+            off = i * 3
+            buf[off] = _clamp_byte((r * level + 255.0 * hot) * bright)
+            buf[off + 1] = _clamp_byte((g * level + 255.0 * hot) * bright)
+            buf[off + 2] = _clamp_byte((b * level + 255.0 * hot) * bright)
+
+    elif motion == "step":
+        bands = max(2, len(stops))
+        step_idx = int(math.floor(t * spd * 1.4))
+        for i in range(n):
+            band_pos = ((i * bands) // n + step_idx) % bands
+            u = band_pos / max(1, bands - 1) if smooth else (band_pos + 0.5) / bands
+            r, g, b = _sample_stops(stops, u, smooth)
+            off = i * 3
+            buf[off] = _clamp_byte(r * bright)
+            buf[off + 1] = _clamp_byte(g * bright)
+            buf[off + 2] = _clamp_byte(b * bright)
+
+    elif motion == "comet":
+        # Smooth ping-pong bounce across 0..(n-1)
+        cycle = (t * spd * 0.42) % 2.0
+        if cycle <= 1.0:
+            head = cycle * denom
+            direction = 1.0
+        else:
+            head = (2.0 - cycle) * denom
+            direction = -1.0
+        tail_len = max(6.0, n * 0.18)
+        for i in range(n):
+            u = i / denom
+            r, g, b = _sample_stops(stops, u, smooth)
+            delta = (head - i) * direction  # positive behind head
+            if abs(head - i) <= 0.85:
+                # Razor-thin 1-LED bright head
+                head_boost = 1.0 - abs(head - i) * 0.5
+                rr = r * 0.55 + 255.0 * 0.45 * head_boost
+                gg = g * 0.55 + 255.0 * 0.45 * head_boost
+                bb = b * 0.55 + 255.0 * 0.45 * head_boost
+            elif delta > 0.0:
+                tail = math.exp(-delta / tail_len)
+                level = 0.05 + 0.95 * tail
+                rr, gg, bb = r * level, g * level, b * level
+            else:
+                # Subtle ambient glow ahead
+                ahead = math.exp(delta / 2.2)
+                level = 0.05 + 0.25 * ahead
+                rr, gg, bb = r * level, g * level, b * level
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+
+    elif motion == "aurora":
+        t1 = t * spd * 0.90
+        t2 = t * spd * 0.63
+        t3 = t * spd * 0.41
+        for i in range(n):
+            u = i / denom
+            w1 = 0.5 + 0.5 * math.sin(u * _TWO_PI * 1.5 + t1)
+            w2 = 0.5 + 0.5 * math.sin(u * _TWO_PI * 2.7 - t2 + 1.3)
+            w3 = 0.5 + 0.5 * math.sin(u * _TWO_PI * 0.8 + t3 + 2.6)
+            cpos = u * 0.55 + w1 * 0.30 + w2 * 0.15
+            r, g, b = _sample_cyclic(stops, cpos, smooth, looped)
+            intensity = 0.22 + 0.78 * (0.55 * w1 + 0.45 * w2) * (0.68 + 0.32 * w3)
+            off = i * 3
+            buf[off] = _clamp_byte(r * intensity * bright)
+            buf[off + 1] = _clamp_byte(g * intensity * bright)
+            buf[off + 2] = _clamp_byte(b * intensity * bright)
+
+    elif motion == "embers":
+        # Warm low-glow gradient bed (slightly warmer near bottom index n-1) + 18 rising sparks
+        ember_count = 18
+        sparks: list[tuple[float, float, float, float, float]] = []
+        for k in range(ember_count):
+            rate = (0.14 + _hash_unit(k * 23 + 5) * 0.26) * spd
+            life = (t * rate + _hash_unit(k * 41 + 19)) % 1.0
+            # Rise from bottom (n-1) toward top (0)
+            pos = (1.0 - life) * denom
+            # Smooth fade in at bottom, gentle fade out near top
+            fade = math.sin(life * math.pi) ** 0.75
+            sr, sg, sb = _sample_stops(stops, _hash_unit(k * 53 + 7), smooth)
+            sparks.append((pos, fade, sr, sg, sb))
+
+        for i in range(n):
+            u = i / denom
+            r, g, b = _sample_stops(stops, u, smooth)
+            # Low bed brighter toward bottom (u -> 1)
+            bed = 0.12 + 0.20 * (u * u)
+            rr = r * bed
+            gg = g * bed
+            bb = b * bed
+            for pos, fade, sr, sg, sb in sparks:
+                d = i - pos
+                if -2.5 <= d <= 2.5:
+                    glow = math.exp(-(d * d) / 0.85) * fade
+                    rr += (sr * 0.85 + 255.0 * 0.15) * glow
+                    gg += (sg * 0.85 + 200.0 * 0.15) * glow
+                    bb += sb * 0.85 * glow
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+
+    elif motion == "rain":
+        # 14 independent 1-LED droplets gliding downward (0 -> n-1) with fading trails
+        drop_count = 14
+        drops: list[tuple[float, float, float, float, float]] = []
+        for k in range(drop_count):
+            rate = (0.28 + _hash_unit(k * 29 + 13) * 0.38) * spd
+            phase = (t * rate + _hash_unit(k * 47 + 3)) % 1.0
+            pos = phase * (n + 12) - 4.0
+            trail_len = 5.0 + _hash_unit(k * 61 + 17) * 7.0
+            dr, dg, db = _sample_stops(stops, _hash_unit(k * 71 + 2), smooth)
+            drops.append((pos, trail_len, dr, dg, db))
+
+        for i in range(n):
+            u = i / denom
+            r, g, b = _sample_stops(stops, u, smooth)
+            rr = r * 0.10
+            gg = g * 0.10
+            bb = b * 0.10
+            for pos, trail_len, dr, dg, db in drops:
+                behind = pos - i  # positive above the falling droplet head
+                if -0.7 <= behind <= trail_len * 2.5:
+                    if behind < 0.6:
+                        glow = math.exp(-(behind * behind) / 0.45)
+                        rr += (dr * 0.75 + 255.0 * 0.25) * glow
+                        gg += (dg * 0.75 + 255.0 * 0.25) * glow
+                        bb += (db * 0.75 + 255.0 * 0.25) * glow
+                    else:
+                        glow = math.exp(-behind / trail_len) * 0.78
+                        rr += dr * glow
+                        gg += dg * glow
+                        bb += db * glow
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+
+    elif motion == "prism":
+        t_shift = t * spd * 0.18
+        t_wave = t * spd * 1.1
+        t_shim = t * spd * 2.1
+        for i in range(n):
+            u = i / denom
+            u_shifted = u + 0.18 * math.sin(u * _TWO_PI * 2.0 + t_wave) + t_shift
+            r, g, b = _sample_cyclic(stops, u_shifted, smooth, looped)
+            shimmer = 0.76 + 0.24 * math.sin(u * _TWO_PI * 5.0 - t_shim)
+            off = i * 3
+            buf[off] = _clamp_byte(r * shimmer * bright)
+            buf[off + 1] = _clamp_byte(g * shimmer * bright)
+            buf[off + 2] = _clamp_byte(b * shimmer * bright)
+
+    elif motion == "sound":
+        lvl = max(0, min(255, int(mic_level)))
+        pk = max(lvl, max(0, min(255, int(mic_peak))))
+        beat = bool(mic_beat)
+        if lvl == 0 and pk == 0 and not beat:
+            # Gentle breathing idle pulse when silent
+            idle = 0.20 + 0.25 * (0.5 + 0.5 * math.cos(t * spd * 1.3))
+            ww_val = base_ww * idle
+            cw_val = base_cw * idle
+            for i in range(n):
+                r, g, b = _sample_stops(stops, i / denom, smooth)
+                off = i * 3
+                buf[off] = _clamp_byte(r * idle * bright)
+                buf[off + 1] = _clamp_byte(g * idle * bright)
+                buf[off + 2] = _clamp_byte(b * idle * bright)
+        else:
+            lvl_f = lvl / 255.0
+            pk_f = pk / 255.0
+            bar_h = 0.08 + 0.92 * lvl_f
+            beat_boost = 0.35 if beat else 0.0
+            if beat:
+                ww_val = min(float(WHITE_CH_CAP), base_ww * 1.25)
+                cw_val = min(float(WHITE_CH_CAP), base_cw * 1.25)
+            for i in range(n):
+                u = i / denom
+                y = 1.0 - u  # 0 at bottom, 1 at top
+                r, g, b = _sample_stops(stops, u, smooth)
+                if y <= bar_h:
+                    level = 0.65 + 0.35 * (y / max(0.05, bar_h))
+                    rr = r * level + 255.0 * beat_boost * 0.5
+                    gg = g * level + 255.0 * beat_boost * 0.5
+                    bb = b * level + 255.0 * beat_boost * 0.5
+                else:
+                    # Smooth falloff above crest
+                    fall = math.exp(-(y - bar_h) * 20.0)
+                    rr = r * (0.06 + 0.55 * fall)
+                    gg = g * (0.06 + 0.55 * fall)
+                    bb = b * (0.06 + 0.55 * fall)
+                # Crisp peak-hold marker dot
+                peak_d = abs(y - pk_f)
+                if peak_d < 0.025 and pk_f > 0.05:
+                    dot = 1.0 - (peak_d / 0.025)
+                    rr += (r * 0.4 + 255.0 * 0.6) * dot
+                    gg += (g * 0.4 + 255.0 * 0.6) * dot
+                    bb += (b * 0.4 + 255.0 * 0.6) * dot
+                off = i * 3
+                buf[off] = _clamp_byte(rr * bright)
+                buf[off + 1] = _clamp_byte(gg * bright)
+                buf[off + 2] = _clamp_byte(bb * bright)
+
+    ww_out = max(0, min(WHITE_CH_CAP, round(ww_val)))
+    cw_out = max(0, min(WHITE_CH_CAP, round(cw_val)))
+    return bytes(buf), ww_out, cw_out
+
+
+def _bytes_to_hex_list(rgb_bytes: bytes) -> list[str]:
+    return [
+        f"#{rgb_bytes[i]:02x}{rgb_bytes[i + 1]:02x}{rgb_bytes[i + 2]:02x}"
+        for i in range(0, len(rgb_bytes), 3)
+    ]
+
+
+def render_stream_preview_frames(spec: StreamSpec, num_pixels: int = 24) -> dict[str, Any]:
+    """Render card SVG preview frames for a `StreamSpec`."""
+    norm = normalize_stream_spec(spec)
+    # Render preview at full brightness so dim looks stay legible in the card SVG
+    preview_spec = norm.with_brightness(100)
+    n = max(1, min(DEFAULT_NUM_PIXELS, int(num_pixels)))
+    white_blend = {"warm": norm.warm_white, "cold": norm.cold_white}
+
+    if norm.motion == "still":
+        rgb, _, _ = render_stream_frame(preview_spec, 0.0, num_pixels=n)
+        return {
+            "fps": PREVIEW_FPS,
+            "loop_ms": 0,
+            "frames": [_bytes_to_hex_list(rgb)],
+            "approximate": False,
+            "white_blend": white_blend,
+        }
+
+    frame_count = 60  # 3.0 s loop at 20 fps
+    loop_ms = round(frame_count * 1000 / PREVIEW_FPS)
+    frames: list[list[str]] = []
+    for f in range(frame_count):
+        t_s = f / PREVIEW_FPS
+        if norm.motion == "sound":
+            # Synthetic audio envelope for visual preview on the card
+            wave = 0.5 + 0.5 * math.sin(t_s * _TWO_PI * 1.0)
+            lvl = round(45 + 175 * wave)
+            pk = min(255, lvl + 35)
+            beat = (f % 15) == 0
+            rgb, _, _ = render_stream_frame(
+                preview_spec, t_s, mic_level=lvl, mic_peak=pk, mic_beat=beat, num_pixels=n
+            )
+        else:
+            rgb, _, _ = render_stream_frame(preview_spec, t_s, num_pixels=n)
+        frames.append(_bytes_to_hex_list(rgb))
+
+    return {
+        "fps": PREVIEW_FPS,
+        "loop_ms": loop_ms,
+        "frames": frames,
+        "approximate": False,
+        "white_blend": white_blend,
+    }
+
+
+def stream_spec_fallback_frames(lamp: LibreveeLamp, spec: StreamSpec) -> list[bytes]:
+    """Build valid 20-byte fallback frames (for storage/stock replay) representing `spec`."""
+    norm = normalize_stream_spec(spec)
+    n = max(1, lamp.segment_count)
+    denom = float(max(1, n - 1))
+    out: list[bytes] = [fr.master_brightness(norm.brightness)]
+
+    # Group segments with identical sampled colors into single mask frames
+    grouped: dict[Rgb, list[int]] = {}
+    for i in range(n):
+        r, g, b = _sample_stops(norm.stops, i / denom, norm.smooth)
+        rgb = (_clamp_byte(r), _clamp_byte(g), _clamp_byte(b))
+        grouped.setdefault(rgb, []).append(i)
+
+    all_black = all(rgb == (0, 0, 0) for rgb in grouped)
+    if all_black and (norm.warm_white > 0 or norm.cold_white > 0):
+        ratio = norm.cold_white / max(1, norm.warm_white + norm.cold_white)
+        kelvin = round(
+            lamp.model.min_kelvin + ratio * (lamp.model.max_kelvin - lamp.model.min_kelvin)
+        )
+        if lamp.model.zones:
+            out.append(fr.side_color(pal.kelvin_to_rgb(kelvin), kelvin, lamp.all_segments_mask))
+        else:
+            out.append(lamp.h6072_color_frame((0, 0, 0), kelvin, lamp.all_segments_mask))
+    else:
+        for rgb, indices in grouped.items():
+            mask = lamp.segment_mask(indices)
+            if lamp.model.zones:
+                out.append(fr.side_color(rgb, None, mask))
+            else:
+                out.append(lamp.h6072_color_frame(rgb, None, mask))
+    out.append(fr.gradient(norm.smooth))
+    return out
+
+
+# -- Live Async Stream Runner ---------------------------------------------------------
+
+
+class StreamRunner:
+    """Manages the live 35 fps 132-LED + dual-white animation loop for one `LibreveeLamp`."""
+
+    def __init__(self, lamp: LibreveeLamp, *, fps: float = DEFAULT_FPS) -> None:
+        self._lamp = lamp
+        self._fps = max(1.0, float(fps))
+        self._spec: StreamSpec | None = None
+        self._name: str | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._wake = asyncio.Event()
+        self._frame_sent = asyncio.Event()
+        self._spec_gen: int = 0
+        self._sent_gen: int = 0
+        self._start_time: float = 0.0
+        self._logged_error: bool = False
+
+    @property
+    def active_spec(self) -> StreamSpec | None:
+        return self._spec
+
+    @property
+    def active_name(self) -> str | None:
+        return self._name
+
+    @property
+    def active(self) -> bool:
+        return self._spec is not None and self._task is not None and not self._task.done()
+
+    @property
+    def started_at(self) -> float:
+        return self._start_time
+
+    async def _wait_for_gen(self, target_gen: int, timeout: float = 0.5) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while self._sent_gen < target_gen and self._task is not None and not self._task.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            self._frame_sent.clear()
+            if self._sent_gen >= target_gen or self._task is None or self._task.done():
+                break
+            try:
+                await asyncio.wait_for(self._frame_sent.wait(), timeout=remaining)
+            except TimeoutError:
+                break
+
+    async def async_start(self, spec: StreamSpec, name: str | None = None) -> None:
+        """Start streaming `spec`, or swap it in-place with zero dark flicker if already active."""
+        norm = normalize_stream_spec(spec)
+        self._spec = norm
+        self._name = name
+        self._spec_gen += 1
+        target_gen = self._spec_gen
+        if self._task is None or self._task.done():
+            self._start_time = asyncio.get_running_loop().time()
+            self._logged_error = False
+            self._task = self._lamp.hass.async_create_background_task(
+                self._run(), f"librevee-stream-{self._lamp.device_id}"
+            )
+        else:
+            self._wake.set()
+        await self._wait_for_gen(target_gen)
+
+    async def async_update_brightness(self, pct: int) -> StreamSpec | None:
+        """Update brightness of the active stream in-place without stopping it."""
+        if self._spec is None:
+            return None
+        updated = self._spec.with_brightness(pct)
+        self._spec = updated
+        self._spec_gen += 1
+        target_gen = self._spec_gen
+        self._wake.set()
+        await self._wait_for_gen(target_gen)
+        return updated
+
+    def cancel_now(self) -> bool:
+        """Synchronously stop the stream task immediately (used from @callback handlers like RF)."""
+        was_active = self._spec is not None or (self._task is not None and not self._task.done())
+        self._spec_gen += 1
+        self._spec = None
+        self._name = None
+        task = self._task
+        self._task = None
+        self._wake.set()
+        if task is not None and not task.done():
+            task.cancel()
+        self._frame_sent.set()
+        return was_active
+
+    async def async_stop(self, *, send_stop: bool = True) -> None:
+        """Stop the streaming task cleanly and optionally release the controller E0 lease."""
+        was_active = self._spec is not None or (self._task is not None and not self._task.done())
+        self._spec_gen += 1
+        self._spec = None
+        self._name = None
+        task = self._task
+        self._task = None
+        self._wake.set()
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._frame_sent.set()
+        if send_stop and was_active:
+            try:
+                await self._lamp._async_send_stream_stop()
+            except Exception as err:  # noqa: BLE001 - swallow disconnect errors on shutdown
+                _LOGGER.debug("Skipping lamp_stream_stop for %s: %s", self._lamp.name, err)
+
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        frame_interval = 1.0 / self._fps
+        try:
+            while self._spec is not None:
+                spec = self._spec
+                gen = self._spec_gen
+                if not self._lamp.connected:
+                    _LOGGER.debug("Stopping 132-LED stream on %s: lamp disconnected", self._lamp.name)
+                    break
+                tick_start = loop.time()
+                t_s = tick_start - self._start_time
+                num_px = self._lamp.controller_num_pixels or DEFAULT_NUM_PIXELS
+                pixels, ww, cw = render_stream_frame(
+                    spec,
+                    t_s,
+                    mic_level=self._lamp.microphone_level or 0,
+                    mic_peak=self._lamp.microphone_peak or 0,
+                    mic_beat=bool(self._lamp.microphone_beat),
+                    num_pixels=num_px,
+                )
+                lease_ms = STILL_LEASE_MS if spec.motion == "still" else ACTIVE_LEASE_MS
+                try:
+                    await self._lamp._async_send_stream_frame(pixels, ww, cw, lease_ms)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    if not self._lamp.connected:
+                        _LOGGER.debug(
+                            "Stopping 132-LED stream on %s after disconnect: %s",
+                            self._lamp.name,
+                            err,
+                        )
+                        break
+                    if not self._logged_error:
+                        _LOGGER.warning(
+                            "Transient 132-LED stream error on %s (will retry): %s",
+                            self._lamp.name,
+                            err,
+                        )
+                        self._logged_error = True
+                    if self._spec_gen != gen:
+                        continue
+                    self._sent_gen = max(self._sent_gen, gen)
+                    self._frame_sent.set()
+                    self._wake.clear()
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=0.25)
+                    except TimeoutError:
+                        pass
+                    continue
+                else:
+                    self._logged_error = False
+                    if self._spec_gen != gen:
+                        # A newer spec arrived while this frame was in flight: render it immediately!
+                        continue
+                    self._sent_gen = max(self._sent_gen, gen)
+                    self._frame_sent.set()
+
+                if self._spec is None:
+                    break
+                if self._spec_gen != gen:
+                    continue
+                target_dt = STILL_KEEPALIVE_S if self._spec.motion == "still" else frame_interval
+                elapsed = loop.time() - tick_start
+                sleep_s = max(0.005, target_dt - elapsed)
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=sleep_s)
+                except TimeoutError:
+                    pass
+        finally:
+            self._frame_sent.set()
+            if self._task is asyncio.current_task():
+                self._task = None
+                if self._spec is not None and not self._lamp.connected:
+                    self._spec = None
+                    self._name = None
+                    self._lamp._on_stream_stopped_unexpectedly()

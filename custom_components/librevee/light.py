@@ -349,6 +349,7 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             "microphone_level",
             "microphone_peak",
             "microphone_beat",
+            "active_stream",
         }
     )
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
@@ -431,6 +432,7 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             attrs["microphone_level"] = self.lamp.microphone_level
             attrs["microphone_peak"] = self.lamp.microphone_peak
             attrs["microphone_beat"] = self.lamp.microphone_beat
+            attrs["active_stream"] = s.active_stream
         if self.lamp.model.zones:
             attrs["zones"] = self.lamp.zone_attributes()
         else:
