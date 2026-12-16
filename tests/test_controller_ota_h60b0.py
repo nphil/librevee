@@ -702,6 +702,52 @@ class TestEncryptedProtocolAndInterlocks:
 
         asyncio.run(_run())
 
+    def test_erase_bootguard_log_recovery_clears_stale_rollback_log(self) -> None:
+        """After a BootGuard rollback the log still ends in 6 unconfirmed 0xFE bytes: a re-flashed Bank B
+        would roll back again on its first boot. The opt-in recovery mode must clear exactly that."""
+
+        async def _run() -> None:
+            img = make_synthetic_image(size=0x4500, fw_ver=0)
+            chip = FakeH60B0OtaChip(running_bank="A", running_version=2)
+            chip.flash[ota.BOOTGUARD_LOG_PHYS : ota.BOOTGUARD_LOG_PHYS + 6] = b"\xFE" * 6
+            sess = ota.ControllerOtaH60B0Session(chip, HANDLES, dry_run=False)
+            chip.session = sess
+            await sess.perform_handshake()
+            probe = await sess.probe()
+            res = await sess.flash_image(
+                img, probe, write_chunk_size=240, read_chunk_size=240,
+                expect_running_version=2, expect_target_bank="B",
+                erase_bootguard_log=True, packet_delay=0,
+            )
+            assert res.erased_end_addr == ota.BANK_B_BASE + ota.BANK_SIZE
+            assert chip.flash[0xD1000:0xD2000] == b"\xFF" * 0x1000
+            assert chip.flash[0xD2000:0xD2100] == b"\x5C" * 0x100           # settings untouched
+            assert chip.flash[0xFF000:0xFF004] == b"FREQ"
+            assert all(lo >= ota.BANK_B_BASE and hi <= 0xD2000 for lo, hi in chip.erased_ranges)
+            assert chip.reboot_scheduled is True
+
+            # Refused for a Bank A target and together with the all-0xFF pre-check; nothing is erased.
+            chip_a = FakeH60B0OtaChip(running_bank="B", running_version=3)
+            sess_a = ota.ControllerOtaH60B0Session(chip_a, HANDLES, dry_run=False)
+            chip_a.session = sess_a
+            await sess_a.perform_handshake()
+            probe_a = await sess_a.probe()
+            with pytest.raises(ota.OtaSafetyError, match="only allowed with Bank B"):
+                await sess_a.flash_image(
+                    img, probe_a, write_chunk_size=240, read_chunk_size=240,
+                    expect_running_version=3, expect_target_bank="A",
+                    erase_bootguard_log=True, packet_delay=0,
+                )
+            with pytest.raises(ota.OtaSafetyError, match="mutually exclusive"):
+                await sess_a.flash_image(
+                    img, probe_a, write_chunk_size=240, read_chunk_size=240,
+                    expect_running_version=3, expect_target_bank="A",
+                    erase_bootguard_log=True, check_bootguard_sector=True, packet_delay=0,
+                )
+            assert chip_a.erased_ranges == []
+
+        asyncio.run(_run())
+
     def test_watchdog_timeouts_lost_ack_and_disconnect_aborts(self) -> None:
         async def _run() -> None:
             # 1. Rejects cmd_timeout >= 3.8s in --flash mode
