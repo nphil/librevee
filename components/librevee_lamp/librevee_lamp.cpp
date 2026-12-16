@@ -52,6 +52,9 @@ void LibreveeLamp::setup() {
 }
 
 void LibreveeLamp::dump_config() {
+  const char *lan_str = this->lan_api_mode_ == core::LanApiMode::FULL
+                            ? "FULL"
+                            : (this->lan_api_mode_ == core::LanApiMode::STREAM_ONLY ? "STREAM_ONLY" : "off");
   ESP_LOGCONFIG(TAG,
                 "Librevee lamp (%s):\n"
                 "  Boot handshake: %s\n"
@@ -65,10 +68,9 @@ void LibreveeLamp::dump_config() {
                 "  Flash backup: %s\n"
                 "  Payload logging: %s",
                 this->profile_->sku, YESNO(this->boot_handshake_), YESNO(this->answer_requests_),
-                this->wifi_hard_.c_str(), this->wifi_soft_.c_str(), this->state_poll_ms_,
-                this->lan_api_ ? "ENABLED" : "off", YESNO(this->probe_patched_), YESNO(this->razer_direct_),
-                this->stream_lease_ms_, this->flash_.configured() ? "configured" : "off",
-                this->log_payloads_ ? "ON (private)" : "off");
+                this->wifi_hard_.c_str(), this->wifi_soft_.c_str(), this->state_poll_ms_, lan_str,
+                YESNO(this->probe_patched_), YESNO(this->razer_direct_), this->stream_lease_ms_,
+                this->flash_.configured() ? "configured" : "off", this->log_payloads_ ? "ON (private)" : "off");
 }
 
 void LibreveeLamp::loop() {
@@ -82,7 +84,7 @@ void LibreveeLamp::loop() {
   this->update_link_(now);
   this->run_patch_(now);
   this->run_zone_refresh_(now);
-  if (this->lan_api_)
+  if (this->lan_api_mode_ != core::LanApiMode::DISABLED)
     this->lan_loop_(now);
   this->process_tx_(now);
   this->flash_.loop(now);
@@ -161,16 +163,19 @@ void LibreveeLamp::handle_frame_(uint8_t cmd, const uint8_t *p, size_t len, uint
       this->on_state_(cmd, p, len, now);
       break;
     case RX_PASSTHROUGH_BLOB:
-      // Opaque blob the stock chip hands back as `status.pt`. Cached only.
-      if (len <= 128)
+      // Opaque blob the stock chip hands back as `status.pt`. Cached and pushed to state_json.
+      if (len <= 128) {
         this->pt_blob_.assign(p, p + len);
-      else
+        if (this->light_.valid)
+          this->publish_light_();
+      } else {
         this->stats_.rx_malformed++;
+      }
       break;
     case RX_APP_REPLY:
     case RX_APP_REPLY_UPLOAD:
-      // Replies to app frames. The LAN API has no reply channel for them; ignored on purpose.
-      this->stats_.rx_ignored++;
+      // Replies to 20-byte app frames (0x63/0x64). Exposed locally over ESPHome API when configured.
+      this->publish_pt_reply_(p, len);
       break;
     case RX_TIME_REQUEST:
       if (this->answer_requests_ && this->time_valid_())
@@ -467,7 +472,9 @@ bool LibreveeLamp::writes_ready_() const { return this->status_ready_(); }
 
 bool LibreveeLamp::lan_open_sockets_() {
   auto make = [](uint16_t port) -> std::unique_ptr<socket::Socket> {
-    auto s = socket::socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    // Loop-monitored socket hooks LwIP's receive callback to wake Application::loop() immediately
+    // (< 1 ms instead of waiting up to the 16 ms loop_interval).
+    auto s = socket::socket_loop_monitored(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (s == nullptr)
       return nullptr;
     int enable = 1;
@@ -591,6 +598,10 @@ void LibreveeLamp::lan_handle_(const uint8_t *data, size_t len, const struct soc
     case LanCmd::COLORWC:
     case LanCmd::PT_REAL:
     case LanCmd::RAZER: {
+      if (this->lan_api_mode_ == core::LanApiMode::STREAM_ONLY && req.cmd != LanCmd::RAZER) {
+        this->stats_.lan_rejected++;
+        return;
+      }
       if (!this->writes_ready_()) {
         this->stats_.lan_not_ready++;
         return;
@@ -640,20 +651,177 @@ void LibreveeLamp::publish_identity_() {
 }
 
 void LibreveeLamp::publish_light_() {
-  if (this->light_ts_ == nullptr)
-    return;
-  char text[64];
-  if (!this->light_.on)
-    snprintf(text, sizeof(text), "off (%u%%)", this->light_.brightness);
-  else if (this->light_.kelvin != 0)
-    snprintf(text, sizeof(text), "on %u%% %uK", this->light_.brightness, this->light_.kelvin);
-  else
-    snprintf(text, sizeof(text), "on %u%% rgb(%u,%u,%u)", this->light_.brightness, this->light_.r, this->light_.g,
-             this->light_.b);
-  if (this->last_light_ != text) {
-    this->last_light_ = text;
-    this->light_ts_->publish_state(text);
+  if (this->light_ts_ != nullptr) {
+    char text[64];
+    if (!this->light_.on)
+      snprintf(text, sizeof(text), "off (%u%%)", this->light_.brightness);
+    else if (this->light_.kelvin != 0)
+      snprintf(text, sizeof(text), "on %u%% %uK", this->light_.brightness, this->light_.kelvin);
+    else
+      snprintf(text, sizeof(text), "on %u%% rgb(%u,%u,%u)", this->light_.brightness, this->light_.r, this->light_.g,
+               this->light_.b);
+    if (this->last_light_ != text) {
+      this->last_light_ = text;
+      this->light_ts_->publish_state(text);
+    }
   }
+  if (this->state_json_ts_ != nullptr) {
+    static const uint8_t FALLBACK[] = {0xBB, 0x01, 0x00, 0xB2, 0x00, 0x08};
+    std::string pt = core::base64_encode(this->pt_blob_.empty() ? FALLBACK : this->pt_blob_.data(),
+                                         this->pt_blob_.empty() ? sizeof(FALLBACK) : this->pt_blob_.size());
+    char jbuf[512];
+    size_t n = core::format_state_json(jbuf, sizeof(jbuf), this->light_, pt);
+    if (n != 0 && this->last_state_json_ != jbuf) {
+      this->last_state_json_.assign(jbuf, n);
+      this->state_json_ts_->publish_state(this->last_state_json_);
+    }
+  }
+  this->sync_esphome_light_();
+}
+
+void LibreveeLamp::sync_esphome_light_() {
+#ifdef USE_LIGHT
+  if (this->light_state_ == nullptr || !this->light_.valid)
+    return;
+  auto values = this->light_state_->current_values;
+  values.set_state(this->light_.on);
+  uint8_t b = this->light_.brightness;
+  if (b < 1)
+    b = 1;
+  if (b > 100)
+    b = 100;
+  values.set_brightness(static_cast<float>(b) / 100.0f);
+  if (this->light_.kelvin != 0) {
+    values.set_color_mode(light::ColorMode::COLOR_TEMPERATURE);
+    values.set_color_temperature_kelvin(static_cast<float>(this->light_.kelvin));
+  } else {
+    values.set_color_mode(light::ColorMode::RGB);
+    values.set_red(static_cast<float>(this->light_.r) / 255.0f);
+    values.set_green(static_cast<float>(this->light_.g) / 255.0f);
+    values.set_blue(static_cast<float>(this->light_.b) / 255.0f);
+  }
+  this->light_state_->set_external_state(values);
+#endif
+}
+
+void LibreveeLamp::publish_pt_reply_(const uint8_t *p, size_t len) {
+  if (this->pt_reply_ts_ == nullptr)
+    return;
+  std::string encoded = core::format_pt_reply_b64(p, len);
+  if (!encoded.empty())
+    this->pt_reply_ts_->publish_state(encoded);
+}
+
+// --- direct ESPHome control commands --------------------------------------------------------------
+
+bool LibreveeLamp::send_turn(bool on) {
+  if (!this->writes_ready_()) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  this->queue_(core::TX_TURN, {static_cast<uint8_t>(on ? 1 : 0)});
+  return true;
+}
+
+bool LibreveeLamp::send_brightness(int32_t value) {
+  if (!this->writes_ready_() || value < 1 || value > 100) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  this->queue_(core::TX_BRIGHTNESS, {static_cast<uint8_t>(value)});
+  return true;
+}
+
+bool LibreveeLamp::send_colorwc(int32_t r, int32_t g, int32_t b, int32_t kelvin) {
+  if (!this->writes_ready_()) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  core::LanRequest req;
+  req.cmd = core::LanCmd::COLORWC;
+  req.has_r = req.has_g = req.has_b = true;
+  req.r = r;
+  req.g = g;
+  req.b = b;
+  req.has_kelvin = true;
+  req.kelvin = kelvin;
+  std::vector<core::Outgoing> frames;
+  if (core::translate_write(req, frames, *this->profile_) != core::Reject::NONE) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  for (auto &f : frames)
+    this->queue_(f.cmd, std::move(f.payload));
+  return true;
+}
+
+bool LibreveeLamp::send_pt_real(const std::vector<std::string> &commands) {
+  if (!this->writes_ready_() || commands.empty()) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  core::LanRequest req;
+  req.cmd = core::LanCmd::PT_REAL;
+  req.has_command = true;
+  req.command = commands;
+  std::vector<core::Outgoing> frames;
+  if (core::translate_write(req, frames, *this->profile_) != core::Reject::NONE) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  for (auto &f : frames)
+    this->queue_(f.cmd, std::move(f.payload));
+  return true;
+}
+
+bool LibreveeLamp::send_razer(const std::string &pt_b64) {
+  if (!this->writes_ready_() || pt_b64.empty()) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  core::LanRequest req;
+  req.cmd = core::LanCmd::RAZER;
+  req.has_pt = true;
+  req.pt = pt_b64;
+  std::vector<core::Outgoing> frames;
+  if (core::translate_write(req, frames, *this->profile_) != core::Reject::NONE) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  if (this->razer_direct_ && this->gate_.stream_ok()) {
+    this->lan_razer_direct_(frames[0].payload);
+    return true;
+  }
+  for (auto &f : frames) {
+    this->last_razer_ms_ = millis();
+    if (f.payload[3] == 0xB1 && f.payload.size() > 4)
+      this->razer_active_ = f.payload[4] != 0;
+    else if (f.payload[3] == 0xB0)
+      this->razer_active_ = true;
+    bool latest_wins = f.payload[3] == 0xB0;
+    this->queue_(f.cmd, std::move(f.payload), latest_wins);
+  }
+  return true;
+}
+
+bool LibreveeLamp::send_gradient(bool on) {
+  if (!this->writes_ready_()) {
+    this->stats_.api_rejected++;
+    return false;
+  }
+  uint8_t frame[20];
+  core::build_gradient_frame(on, frame);
+  this->queue_(core::TX_APP_FRAMES, std::vector<uint8_t>(frame, frame + sizeof(frame)));
+  if (this->gradient_switch_ != nullptr)
+    this->gradient_switch_->publish_state(on);
+  return true;
+}
+
+void LibreveeLamp::request_state() {
+  if (!this->identity_ok_())
+    return;
+  this->mark_request_(millis());
+  this->queue_(core::TX_STATE_REQUEST, {});
 }
 
 void LibreveeLamp::publish_stats_(uint32_t now) {

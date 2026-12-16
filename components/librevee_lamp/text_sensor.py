@@ -14,6 +14,8 @@ DEPENDENCIES = ["librevee_lamp"]
 CONF_CONTROLLER_VERSION = "controller_version"
 CONF_DEVICE_ID = "device_id"
 CONF_REPORTED_LIGHT_STATE = "reported_light_state"
+CONF_STATE_JSON = "state_json"
+CONF_PT_REPLY = "pt_reply"
 CONF_LINK_STATS = "link_stats"
 CONF_FLASH_BACKUP_STATUS = "flash_backup_status"
 CONF_BOOT_GUARD_STATUS = "boot_guard_status"
@@ -30,6 +32,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_CONTROLLER_VERSION): _schema("mdi:chip"),
         cv.Optional(CONF_DEVICE_ID): _schema("mdi:identifier"),
         cv.Optional(CONF_REPORTED_LIGHT_STATE): _schema("mdi:lightbulb-question-outline"),
+        cv.Optional(CONF_STATE_JSON): _schema("mdi:code-json"),
+        cv.Optional(CONF_PT_REPLY): _schema("mdi:message-reply-text-outline"),
         cv.Optional(CONF_LINK_STATS): _schema("mdi:counter"),
         cv.Optional(CONF_FLASH_BACKUP_STATUS): _schema("mdi:content-save-outline"),
         cv.Optional(CONF_BOOT_GUARD_STATUS): _schema("mdi:shield-refresh-outline"),
@@ -44,6 +48,8 @@ async def to_code(config):
         (CONF_CONTROLLER_VERSION, "set_controller_version_text_sensor"),
         (CONF_DEVICE_ID, "set_device_id_text_sensor"),
         (CONF_REPORTED_LIGHT_STATE, "set_light_state_text_sensor"),
+        (CONF_STATE_JSON, "set_state_json_text_sensor"),
+        (CONF_PT_REPLY, "set_pt_reply_text_sensor"),
         (CONF_LINK_STATS, "set_link_stats_text_sensor"),
         (CONF_FLASH_BACKUP_STATUS, "set_flash_backup_text_sensor"),
         (CONF_BOOT_GUARD_STATUS, "set_boot_guard_text_sensor"),

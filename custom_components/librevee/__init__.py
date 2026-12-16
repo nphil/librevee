@@ -28,18 +28,22 @@ from .const import (
     CONF_DEVICE_ID,
     CONF_ENABLE_MQTT_HUB,
     CONF_ENABLE_OTA_ENDPOINT,
+    CONF_ESPHOME_NOISE_PSK,
     CONF_HOST,
     CONF_LAMP_NAME,
     CONF_MIGRATION,
     CONF_MQTT_HOST,
     CONF_MQTT_PORT,
     CONF_SKU,
+    CONF_TRANSPORT,
     CONF_VERSIONS,
     DEFAULT_ENABLE_MQTT_HUB,
     DEFAULT_ENABLE_OTA_ENDPOINT,
     DEFAULT_MQTT_HOST,
     DEFAULT_MQTT_PORT,
+    DEFAULT_TRANSPORT,
     DOMAIN,
+    TRANSPORT_ESPHOME,
 )
 from .ai import DATA_KEY as AI_DATA_KEY, AiManager
 from .ai.providers import AiSettings
@@ -151,10 +155,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[AI_DATA_KEY].configure(None)
         return True
     if isinstance(entry.runtime_data, LibreveeLamp):
+        lamp = entry.runtime_data
         unload_ok = await hass.config_entries.async_unload_platforms(entry, LAMP_PLATFORMS)
         if unload_ok:
-            await entry.runtime_data.async_stop()
-            await async_release_client(hass)
+            await lamp.async_stop()
+            if lamp._client is not None:
+                await async_release_client(hass)
         return unload_ok
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
@@ -182,14 +188,21 @@ async def _async_get_looks(hass: HomeAssistant) -> LooksStore:
 
 
 async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up one Govee LAN lamp (see models.MODELS)."""
+    """Set up one Govee lamp (over Govee LAN UDP or encrypted Librevee ESPHome)."""
     data = entry.data
-    try:
-        client = await async_acquire_client(hass)
-    except OSError as err:
-        raise ConfigEntryNotReady(
-            f"Cannot listen on UDP port 4002 for the Govee LAN API ({err}); retrying"
-        ) from err
+    options = dict(entry.options)
+    use_esphome = (
+        options.get(CONF_TRANSPORT, DEFAULT_TRANSPORT) == TRANSPORT_ESPHOME
+        and bool(str(options.get(CONF_ESPHOME_NOISE_PSK, "")).strip())
+    )
+    client = None
+    if not use_esphome:
+        try:
+            client = await async_acquire_client(hass)
+        except OSError as err:
+            raise ConfigEntryNotReady(
+                f"Cannot listen on UDP port 4002 for the Govee LAN API ({err}); retrying"
+            ) from err
 
     @callback
     def _host_changed(host: str) -> None:
@@ -204,19 +217,25 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             host=data[CONF_HOST],
             client=client,
             looks=await _async_get_looks(hass),
-            options=dict(entry.options),
+            options=options,
             versions=data.get(CONF_VERSIONS),
             on_host_changed=_host_changed,
         )
     except Exception:
-        await async_release_client(hass)
+        if client is not None:
+            await async_release_client(hass)
         raise
     try:
         if not lamp.model.verified:
             _LOGGER.warning(
                 "%s (%s) is an untested Librevee model: only power, brightness and colour are sent", lamp.name, lamp.sku
             )
-        await lamp.async_start()
+        try:
+            await lamp.async_start()
+        except ImportError as err:
+            raise ConfigEntryNotReady(
+                "ESPHome API client (aioesphomeapi) is not installed; enable the ESPHome integration or restart Home Assistant"
+            ) from err
         first_setup = not lamp.state.migrated
         snapshot = data.get(CONF_MIGRATION)
         if first_setup and snapshot is None:
@@ -262,7 +281,8 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await _async_register_card(hass, CARD_LIGHT_URL)
     except Exception:
         await lamp.async_stop()
-        await async_release_client(hass)
+        if client is not None:
+            await async_release_client(hass)
         raise
     return True
 

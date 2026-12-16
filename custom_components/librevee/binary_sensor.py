@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
@@ -10,6 +12,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import TRANSPORT_ESPHOME
 
 from .entity import LibreveeEntity, register_platform_devices
 from .hub import LibreveeHub
@@ -73,5 +77,11 @@ class LampConnectedSensor(LampEntity, BinarySensorEntity):
         return self.lamp.connected
 
     @property
-    def extra_state_attributes(self) -> dict[str, str]:
-        return {"host": self.lamp.host}
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attrs: dict[str, Any] = {
+            "host": self.lamp.host,
+            "transport": self.lamp.transport_mode,
+        }
+        if self.lamp.transport_mode == TRANSPORT_ESPHOME:
+            attrs["udp_stream"] = self.lamp.udp_stream_enabled
+        return attrs

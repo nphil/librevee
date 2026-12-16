@@ -14,7 +14,7 @@ import re
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.components import socket, time as time_, uart
+from esphome.components import ota, socket, time as time_, uart
 from esphome import automation
 import esphome.final_validate as fv
 from esphome.const import CONF_ID, CONF_PORT, CONF_TIME_ID
@@ -53,12 +53,50 @@ CONF_BOOT_GUARD = "boot_guard"
 CONF_MAX_FAILED_BOOTS = "max_failed_boots"
 CONF_CONFIRM_AFTER = "confirm_after"
 CONF_REQUIRE_WIFI = "require_wifi"
+CONF_PRESERVE_FALLBACK_ON_OTA = "preserve_fallback_on_ota"
+CONF_POWER = "power"
+CONF_VALUE = "value"
+CONF_R = "r"
+CONF_G = "g"
+CONF_B = "b"
+CONF_KELVIN = "kelvin"
+CONF_COMMANDS = "commands"
+CONF_PT = "pt"
 
 librevee_lamp_ns = cg.esphome_ns.namespace("librevee_lamp")
+core_ns = librevee_lamp_ns.namespace("core")
+LanApiMode = core_ns.enum("LanApiMode", is_class=True)
+LAN_API_MODES = {
+    "off": LanApiMode.DISABLED,
+    "stream_only": LanApiMode.STREAM_ONLY,
+    "full": LanApiMode.FULL,
+}
 LibreveeLamp = librevee_lamp_ns.class_("LibreveeLamp", cg.Component, uart.UARTDevice)
 BootGuardComponent = librevee_lamp_ns.class_("BootGuardComponent", cg.Component)
 StreamAction = librevee_lamp_ns.class_("StreamAction", automation.Action, cg.Parented.template(LibreveeLamp))
 StreamStopAction = librevee_lamp_ns.class_("StreamStopAction", automation.Action, cg.Parented.template(LibreveeLamp))
+TurnAction = librevee_lamp_ns.class_("TurnAction", automation.Action, cg.Parented.template(LibreveeLamp))
+BrightnessAction = librevee_lamp_ns.class_("BrightnessAction", automation.Action, cg.Parented.template(LibreveeLamp))
+ColorWcAction = librevee_lamp_ns.class_("ColorWcAction", automation.Action, cg.Parented.template(LibreveeLamp))
+PtRealAction = librevee_lamp_ns.class_("PtRealAction", automation.Action, cg.Parented.template(LibreveeLamp))
+RazerAction = librevee_lamp_ns.class_("RazerAction", automation.Action, cg.Parented.template(LibreveeLamp))
+RequestStateAction = librevee_lamp_ns.class_(
+    "RequestStateAction", automation.Action, cg.Parented.template(LibreveeLamp)
+)
+
+
+def _validate_lan_api(value):
+    if isinstance(value, bool):
+        return "full" if value else "off"
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("false", "no", "0", "off"):
+            return "off"
+        if v in ("true", "yes", "1", "full"):
+            return "full"
+        if v in ("stream_only", "stream"):
+            return "stream_only"
+    raise cv.Invalid("lan_api must be off/false, stream_only, or full/true")
 
 
 def _match(pattern: str, msg: str):
@@ -102,6 +140,9 @@ BOOT_GUARD_SCHEMA = cv.Schema(
         ),
         # Also wait for Wi-Fi before confirming. Off: a router outage must never roll the lamp back.
         cv.Optional(CONF_REQUIRE_WIFI, default=False): cv.boolean,
+        # Re-validate the previous working slot after an ESPHome OTA completes (only on serial-selecting
+        # bootloaders when the new build has a strictly higher serial), preserving A/B rollback across updates.
+        cv.Optional(CONF_PRESERVE_FALLBACK_ON_OTA, default=True): cv.boolean,
     }
 )
 
@@ -113,7 +154,7 @@ def _poll_interval(value):
 
 
 def _consume_sockets(config):
-    if config[CONF_LAN_API]:
+    if config[CONF_LAN_API] != "off":
         socket.consume_sockets(2, "librevee_lamp", socket.SocketType.UDP)(config)
     if CONF_FLASH_BACKUP in config:
         socket.consume_sockets(1, "librevee_lamp_backup", socket.SocketType.TCP_LISTEN)(config)
@@ -124,7 +165,7 @@ def _consume_sockets(config):
 def _check_options(config):
     if config[CONF_PROBE_PATCHED_CONTROLLER] and config[CONF_MODEL] != "h60b0":
         raise cv.Invalid(f"{CONF_PROBE_PATCHED_CONTROLLER} is only for model h60b0 (the patched controller is the uplighter's)")
-    if config[CONF_LAN_API] and not config[CONF_BOOT_HANDSHAKE]:
+    if config[CONF_LAN_API] != "off" and not config[CONF_BOOT_HANDSHAKE]:
         raise cv.Invalid(
             f"{CONF_LAN_API} needs {CONF_BOOT_HANDSHAKE}: the controller identity and state "
             "are read through it before any write is accepted"
@@ -172,8 +213,8 @@ CONFIG_SCHEMA = cv.All(
             ),
             # Private: logs up to 48 payload bytes of every frame at INFO. For bench captures only.
             cv.Optional(CONF_LOG_PAYLOADS, default=False): cv.boolean,
-            # Stage 2. Off by default.
-            cv.Optional(CONF_LAN_API, default=False): cv.boolean,
+            # Stage 2. Off by default. Accepts off/false, stream_only, or full/true.
+            cv.Optional(CONF_LAN_API, default="off"): _validate_lan_api,
             cv.Optional(CONF_RAZER_IDLE_TIMEOUT, default="10s"): cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(min=TimePeriod(seconds=2), max=TimePeriod(minutes=2)),
@@ -215,6 +256,9 @@ async def to_code(config):
         cg.add(guard.set_max_failed(bg[CONF_MAX_FAILED_BOOTS]))
         cg.add(guard.set_confirm_after_ms(bg[CONF_CONFIRM_AFTER]))
         cg.add(guard.set_require_wifi(bg[CONF_REQUIRE_WIFI]))
+        cg.add(guard.set_preserve_fallback_on_ota(bg[CONF_PRESERVE_FALLBACK_ON_OTA]))
+        if bg[CONF_PRESERVE_FALLBACK_ON_OTA]:
+            ota.request_ota_state_listeners()
 
     await cg.past_safe_mode()
 
@@ -231,7 +275,7 @@ async def to_code(config):
         cg.add(var.set_wifi_hard(config[CONF_WIFI_VERSION_HARD]))
     cg.add(var.set_wifi_soft(config[CONF_WIFI_VERSION_SOFT]))
     cg.add(var.set_log_payloads(config[CONF_LOG_PAYLOADS]))
-    cg.add(var.set_lan_api(config[CONF_LAN_API]))
+    cg.add(var.set_lan_api_mode(LAN_API_MODES[config[CONF_LAN_API]]))
     cg.add(var.set_razer_lease_ms(config[CONF_RAZER_IDLE_TIMEOUT]))
     cg.add(var.set_probe_patched_controller(config[CONF_PROBE_PATCHED_CONTROLLER]))
     cg.add(var.set_razer_direct(config[CONF_RAZER_DIRECT]))
@@ -285,6 +329,105 @@ async def stream_to_code(config, action_id, template_arg, args):
     synchronous=True,
 )
 async def stream_stop_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+@automation.register_action(
+    "librevee_lamp.turn",
+    TurnAction,
+    cv.Schema({cv.GenerateID(): cv.use_id(LibreveeLamp), cv.Required(CONF_POWER): cv.templatable(cv.boolean)}),
+    synchronous=True,
+)
+async def turn_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_on(await cg.templatable(config[CONF_POWER], args, cg.bool_)))
+    return var
+
+
+@automation.register_action(
+    "librevee_lamp.brightness",
+    BrightnessAction,
+    cv.Schema(
+        {cv.GenerateID(): cv.use_id(LibreveeLamp), cv.Required(CONF_VALUE): cv.templatable(cv.int_range(min=1, max=100))}
+    ),
+    synchronous=True,
+)
+async def brightness_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_value(await cg.templatable(config[CONF_VALUE], args, cg.int32)))
+    return var
+
+
+@automation.register_action(
+    "librevee_lamp.colorwc",
+    ColorWcAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(LibreveeLamp),
+            cv.Optional(CONF_R, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+            cv.Optional(CONF_G, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+            cv.Optional(CONF_B, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+            cv.Optional(CONF_KELVIN, default=0): cv.templatable(cv.int_range(min=0, max=9000)),
+        }
+    ),
+    synchronous=True,
+)
+async def colorwc_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    for key in (CONF_R, CONF_G, CONF_B, CONF_KELVIN):
+        cg.add(getattr(var, f"set_{key}")(await cg.templatable(config[key], args, cg.int32)))
+    return var
+
+
+@automation.register_action(
+    "librevee_lamp.pt_real",
+    PtRealAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(LibreveeLamp),
+            cv.Required(CONF_COMMANDS): cv.templatable(cv.ensure_list(cv.string)),
+        }
+    ),
+    synchronous=True,
+)
+async def pt_real_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cmds = config[CONF_COMMANDS]
+    if cg.is_template(cmds):
+        cmds = await cg.templatable(cmds, args, cg.std_vector.template(cg.std_string))
+    else:
+        quoted = ", ".join(f'"{c}"' for c in cmds)
+        cmds = cg.RawExpression(f"std::vector<std::string>{{{quoted}}}")
+    cg.add(var.set_commands(cmds))
+    return var
+
+
+@automation.register_action(
+    "librevee_lamp.razer",
+    RazerAction,
+    cv.Schema({cv.GenerateID(): cv.use_id(LibreveeLamp), cv.Required(CONF_PT): cv.templatable(cv.string)}),
+    synchronous=True,
+)
+async def razer_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_pt(await cg.templatable(config[CONF_PT], args, cg.std_string)))
+    return var
+
+
+@automation.register_action(
+    "librevee_lamp.request_state",
+    RequestStateAction,
+    cv.Schema({cv.GenerateID(): cv.use_id(LibreveeLamp)}),
+    synchronous=True,
+)
+async def request_state_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
     return var

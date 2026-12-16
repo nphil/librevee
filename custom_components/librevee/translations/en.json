@@ -64,7 +64,12 @@
       "invalid_url": "Enter an address that starts with http:// or https://.",
       "model_required": "Enter the model name.",
       "entity_required": "Choose an AI Task entity or a conversation agent.",
-      "entity_wrong_kind": "That entity does not match the provider: use an ai_task entity for AI Task and a conversation agent for the conversation provider."
+      "entity_wrong_kind": "That entity does not match the provider: use an ai_task entity for AI Task and a conversation agent for the conversation provider.",
+      "esphome_key_required": "Enter the lamp's ESPHome API encryption key.",
+      "invalid_esphome_key": "The encryption key must be a 32-byte base64 ESPHome Noise key (44 characters).",
+      "esphome_missing": "ESPHome client support (aioesphomeapi) is not installed in this Home Assistant environment.",
+      "esphome_cannot_connect": "Could not connect to the lamp's ESPHome API. Check the port and encryption key.",
+      "esphome_missing_actions": "Connected to ESPHome, but the lamp firmware is missing the Librevee lamp_* actions. Update the lamp firmware first."
     },
     "abort": {
       "already_configured": "Librevee is already configured.",
@@ -75,14 +80,18 @@
     "step": {
       "init": {
         "title": "Librevee options",
-        "description": "Hub: local MQTT broker, HTTP OTA endpoint, card-only mode. Lamp: how often the lamp is asked for its state. AI looks: the model behind the light card's AI looks (an AI Task entity or a conversation agent with \"Control Home Assistant\" switched off; an OpenAI-compatible server is advanced); saving sends one small test request. {control_warning}",
+        "description": "Hub: local MQTT broker, HTTP OTA endpoint, card-only mode. Lamp: choose Govee LAN (UDP) or Librevee ESPHome (encrypted, instant state push + optional fast UDP streaming), and polling/segment settings. AI looks: the model behind the light card's AI looks (an AI Task entity or a conversation agent with \"Control Home Assistant\" switched off; an OpenAI-compatible server is advanced); saving sends one small test request. {control_warning}",
         "data": {
           "enable_mqtt_hub": "Enable local MQTT hub",
           "mqtt_host": "MQTT bind address",
           "mqtt_port": "MQTT port",
           "enable_ota_endpoint": "Enable HTTP /ota endpoint",
-          "poll_interval": "Status check interval (seconds)",
+          "transport": "Connection protocol",
+          "poll_interval": "Status check interval (seconds, Govee LAN mode)",
           "segment_count": "Segments (H6072, 1 to 8)",
+          "esphome_port": "ESPHome API port (default 6053)",
+          "esphome_noise_psk": "ESPHome API encryption key",
+          "udp_stream": "Fast UDP streaming (port 4003) for smooth real-time effects",
           "ai_kind": "Provider",
           "ai_base_url": "Advanced: server address (OpenAI-compatible, ending in /v1)",
           "ai_model": "Advanced: model name",
@@ -100,7 +109,12 @@
       "invalid_url": "Enter an address that starts with http:// or https://.",
       "model_required": "Enter the model name.",
       "entity_required": "Choose an AI Task entity or a conversation agent.",
-      "entity_wrong_kind": "That entity does not match the provider: use an ai_task entity for AI Task and a conversation agent for the conversation provider."
+      "entity_wrong_kind": "That entity does not match the provider: use an ai_task entity for AI Task and a conversation agent for the conversation provider.",
+      "esphome_key_required": "Enter the lamp's ESPHome API encryption key.",
+      "invalid_esphome_key": "The encryption key must be a 32-byte base64 ESPHome Noise key (44 characters).",
+      "esphome_missing": "ESPHome client support (aioesphomeapi) is not installed in this Home Assistant environment.",
+      "esphome_cannot_connect": "Could not connect to the lamp's ESPHome API. Check the port and encryption key.",
+      "esphome_missing_actions": "Connected to ESPHome, but the lamp firmware is missing the Librevee lamp_* actions. Update the lamp firmware first."
     }
   },
   "services": {
@@ -225,6 +239,12 @@
         "json_schema": "JSON schema",
         "json_object": "JSON object",
         "none": "Off"
+      }
+    },
+    "lamp_transport": {
+      "options": {
+        "lan": "Govee LAN (UDP — stock or custom firmware)",
+        "esphome": "Librevee ESPHome (encrypted, instant state push)"
       }
     }
   }

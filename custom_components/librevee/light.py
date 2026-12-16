@@ -23,6 +23,7 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 import voluptuous as vol
 
+from .const import TRANSPORT_ESPHOME
 from .entity import LibreveeEntity, register_platform_devices
 from .frames import parse_frame
 from .hub import LibreveeHub
@@ -287,10 +288,15 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         s = self.lamp.state
+        source = (
+            "esphome_push"
+            if self.lamp.transport_mode == TRANSPORT_ESPHOME
+            else "devStatus"
+        )
         if self.lamp.model.basic:
-            return {"state_source": "devStatus", "experimental": not self.lamp.model.verified}
+            return {"state_source": source, "experimental": not self.lamp.model.verified}
         attrs: dict[str, Any] = {
-            "state_source": "last_set" if self.lamp.model.zones else "devStatus",
+            "state_source": "last_set" if self.lamp.model.zones else source,
             "active_look": s.active and {"kind": s.active["kind"], "name": s.active["name"]},
             "looks": self.lamp.looks_by_kind(),
             "music_on": s.music_on,

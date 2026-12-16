@@ -15,6 +15,10 @@
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 #include "esphome/core/defines.h"
+#ifdef USE_LIGHT
+#include "esphome/components/light/light_output.h"
+#include "esphome/components/light/light_state.h"
+#endif
 #ifdef USE_TIME
 #include "esphome/components/time/real_time_clock.h"
 #endif
@@ -64,7 +68,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_wifi_hard(const std::string &v) { this->wifi_hard_ = v; }
   void set_wifi_soft(const std::string &v) { this->wifi_soft_ = v; }
   void set_log_payloads(bool v) { this->log_payloads_ = v; }
-  void set_lan_api(bool v) { this->lan_api_ = v; }
+  void set_lan_api_mode(core::LanApiMode mode) { this->lan_api_mode_ = mode; }
+  void set_lan_api(bool v) { this->lan_api_mode_ = v ? core::LanApiMode::FULL : core::LanApiMode::DISABLED; }
   void set_razer_lease_ms(uint32_t v) { this->razer_lease_ms_ = v; }
   void set_flash_backup(const std::string &token, uint16_t port, uint32_t window_ms) {
     this->flash_.configure(token, port, window_ms);
@@ -78,6 +83,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_controller_version_text_sensor(text_sensor::TextSensor *s) { this->version_ts_ = s; }
   void set_device_id_text_sensor(text_sensor::TextSensor *s) { this->device_id_ts_ = s; }
   void set_light_state_text_sensor(text_sensor::TextSensor *s) { this->light_ts_ = s; }
+  void set_state_json_text_sensor(text_sensor::TextSensor *s) { this->state_json_ts_ = s; }
+  void set_pt_reply_text_sensor(text_sensor::TextSensor *s) { this->pt_reply_ts_ = s; }
   void set_link_stats_text_sensor(text_sensor::TextSensor *s) { this->stats_ts_ = s; }
   void set_flash_backup_text_sensor(text_sensor::TextSensor *s) { this->flash_ts_ = s; }
   void set_boot_guard(BootGuardComponent *g) { this->guard_ = g; }
@@ -87,10 +94,24 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_microphone_peak_sensor(sensor::Sensor *s) { this->mic_peak_ = s; }
   void set_microphone_beat_binary_sensor(binary_sensor::BinarySensor *s) { this->mic_beat_ = s; }
   void set_microphone_switch(switch_::Switch *s) { this->mic_switch_ = s; }
+  void set_gradient_switch(switch_::Switch *s) { this->gradient_switch_ = s; }
   void set_zone_switch(uint8_t zone, switch_::Switch *s) { this->zone_switch_[zone - 1] = s; }
+#ifdef USE_LIGHT
+  void set_light_state(light::LightState *s) { this->light_state_ = s; }
+#endif
+  const core::Profile *profile() const { return this->profile_; }
 
   void start_flash_backup();
   void rollback_to_stock();
+
+  // Direct encrypted ESPHome control commands (all validated and serialized on the controller queue)
+  bool send_turn(bool on);
+  bool send_brightness(int32_t value);
+  bool send_colorwc(int32_t r, int32_t g, int32_t b, int32_t kelvin);
+  bool send_pt_real(const std::vector<std::string> &commands);
+  bool send_razer(const std::string &pt_b64);
+  bool send_gradient(bool on);
+  void request_state();
 
   /// Direct frame stream (patched controller only): 24 ring bytes (8 x RGB), two ripple channels,
   /// warm and cold white. Refused, with a counter, unless the controller answered E3 as patched.
@@ -137,6 +158,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   // Presentation
   void publish_identity_();
   void publish_light_();
+  void sync_esphome_light_();
+  void publish_pt_reply_(const uint8_t *p, size_t len);
   void publish_stats_(uint32_t now);
   void log_payload_(const char *dir, uint8_t cmd, const uint8_t *p, size_t len);
   void on_link_change_(bool ok, uint32_t now);
@@ -161,7 +184,7 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   std::string wifi_hard_;  // empty until setup(): the profile's own version
   std::string wifi_soft_{"9.00.01"};
   bool log_payloads_{false};
-  bool lan_api_{false};
+  core::LanApiMode lan_api_mode_{core::LanApiMode::DISABLED};
   bool probe_patched_{false};
   bool razer_direct_{true};
   uint32_t stream_lease_ms_{core::StreamPlanner::DEFAULT_LEASE_MS};
@@ -173,6 +196,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   text_sensor::TextSensor *version_ts_{nullptr};
   text_sensor::TextSensor *device_id_ts_{nullptr};
   text_sensor::TextSensor *light_ts_{nullptr};
+  text_sensor::TextSensor *state_json_ts_{nullptr};
+  text_sensor::TextSensor *pt_reply_ts_{nullptr};
   text_sensor::TextSensor *stats_ts_{nullptr};
   text_sensor::TextSensor *flash_ts_{nullptr};
   text_sensor::TextSensor *guard_ts_{nullptr};
@@ -182,6 +207,10 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   sensor::Sensor *mic_peak_{nullptr};
   binary_sensor::BinarySensor *mic_beat_{nullptr};
   switch_::Switch *mic_switch_{nullptr};
+  switch_::Switch *gradient_switch_{nullptr};
+#ifdef USE_LIGHT
+  light::LightState *light_state_{nullptr};
+#endif
 
   // Controller link
   core::FrameParser parser_;
@@ -242,6 +271,7 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   std::string last_version_;
   std::string last_stats_;
   std::string last_light_;
+  std::string last_state_json_;
   uint32_t last_stats_ms_{0};
 
   FlashBackupServer flash_;
@@ -271,6 +301,116 @@ class ZoneSwitch : public switch_::Switch, public Parented<LibreveeLamp> {
 class MicrophoneSwitch : public switch_::Switch, public Parented<LibreveeLamp> {
  protected:
   void write_state(bool state) override { this->parent_->set_microphone(state); }
+};
+
+/// Segment blending (gradient) toggle (`33 A3 <0|1>`), verified on H6072 and H60B0 controllers.
+class GradientSwitch : public switch_::Switch, public Parented<LibreveeLamp> {
+ protected:
+  void write_state(bool state) override { this->parent_->send_gradient(state); }
+};
+
+#ifdef USE_LIGHT
+/// Native ESPHome RGB + colour-temperature light entity for standalone ESPHome users (no custom HA
+/// integration required). Syncs two-way with controller reports (0xC1/0xC2/0xC3).
+class LampLightOutput : public light::LightOutput, public Parented<LibreveeLamp> {
+ public:
+  light::LightTraits get_traits() override {
+    auto traits = light::LightTraits();
+    traits.set_supported_color_modes({light::ColorMode::RGB, light::ColorMode::COLOR_TEMPERATURE});
+    const core::Profile *p = this->parent_->profile();
+    uint16_t min_k = (p != nullptr && p->min_kelvin > 0) ? p->min_kelvin : 2000;
+    uint16_t max_k = (p != nullptr && p->max_kelvin > min_k) ? p->max_kelvin : 9000;
+    traits.set_min_mireds(1000000.0f / static_cast<float>(max_k));
+    traits.set_max_mireds(1000000.0f / static_cast<float>(min_k));
+    return traits;
+  }
+
+  void setup_state(light::LightState *state) override { this->parent_->set_light_state(state); }
+
+  void write_state(light::LightState *state) override {
+    bool on = false;
+    state->current_values_as_binary(&on);
+    if (!on) {
+      this->parent_->send_turn(false);
+      return;
+    }
+    this->parent_->send_turn(true);
+    float br = state->current_values.get_brightness();
+    int32_t bri_pct = static_cast<int32_t>(br * 100.0f + 0.5f);
+    if (bri_pct < 1)
+      bri_pct = 1;
+    if (bri_pct > 100)
+      bri_pct = 100;
+    this->parent_->send_brightness(bri_pct);
+
+    if (state->current_values.get_color_mode() == light::ColorMode::COLOR_TEMPERATURE) {
+      float mireds = state->current_values.get_color_temperature();
+      int32_t kelvin = mireds > 0.0f ? static_cast<int32_t>(1000000.0f / mireds + 0.5f) : 2700;
+      const core::Profile *p = this->parent_->profile();
+      if (p != nullptr) {
+        if (kelvin < p->min_kelvin)
+          kelvin = p->min_kelvin;
+        if (kelvin > p->max_kelvin)
+          kelvin = p->max_kelvin;
+      }
+      this->parent_->send_colorwc(0, 0, 0, kelvin);
+    } else {
+      float r = state->current_values.get_red();
+      float g = state->current_values.get_green();
+      float b = state->current_values.get_blue();
+      int32_t ri = static_cast<int32_t>(r * 255.0f + 0.5f);
+      int32_t gi = static_cast<int32_t>(g * 255.0f + 0.5f);
+      int32_t bi = static_cast<int32_t>(b * 255.0f + 0.5f);
+      if (ri == 0 && gi == 0 && bi == 0) {
+        ri = 255;
+        gi = 255;
+        bi = 255;
+      }
+      this->parent_->send_colorwc(ri, gi, bi, 0);
+    }
+  }
+};
+#endif
+
+template<typename... Ts> class TurnAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(bool, on)
+  void play(const Ts &...x) override { this->parent_->send_turn(this->on_.value(x...)); }
+};
+
+template<typename... Ts> class BrightnessAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(int32_t, value)
+  void play(const Ts &...x) override { this->parent_->send_brightness(this->value_.value(x...)); }
+};
+
+template<typename... Ts> class ColorWcAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(int32_t, r)
+  TEMPLATABLE_VALUE(int32_t, g)
+  TEMPLATABLE_VALUE(int32_t, b)
+  TEMPLATABLE_VALUE(int32_t, kelvin)
+  void play(const Ts &...x) override {
+    this->parent_->send_colorwc(this->r_.value(x...), this->g_.value(x...), this->b_.value(x...),
+                                this->kelvin_.value(x...));
+  }
+};
+
+template<typename... Ts> class PtRealAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(std::vector<std::string>, commands)
+  void play(const Ts &...x) override { this->parent_->send_pt_real(this->commands_.value(x...)); }
+};
+
+template<typename... Ts> class RazerAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(std::string, pt)
+  void play(const Ts &...x) override { this->parent_->send_razer(this->pt_.value(x...)); }
+};
+
+template<typename... Ts> class RequestStateAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  void play(const Ts &...x) override { this->parent_->request_state(); }
 };
 
 template<typename... Ts> class StreamAction : public Action<Ts...>, public Parented<LibreveeLamp> {

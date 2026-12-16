@@ -937,9 +937,55 @@ inline size_t format_status_reply(char *buf, size_t cap, const LightState &s, co
   return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
 }
 
+/// LAN UDP API mode (UDP 4001/4003). `STREAM_ONLY` keeps discovery, status and low-latency
+/// Razer streaming open while refusing unauthenticated power/colour/ptReal writes.
+/// (Uses `DISABLED` rather than `OFF` because Realtek AmebaZ2's `basic_types.h` defines `#define OFF 0`.)
+enum class LanApiMode : uint8_t { DISABLED = 0, STREAM_ONLY = 1, FULL = 2 };
+
 inline size_t format_online_reply(char *buf, size_t cap) {
   int n = snprintf(buf, cap, "{\"msg\":{\"cmd\":\"online\",\"data\":{}}}");
   return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
+}
+
+/// Compact structured state snapshot pushed over the ESPHome API whenever the controller reports
+/// 0xC1 / 0xC2 / 0xC3 / 0x03. Matches the devStatus keys plus controller mode and cached pt blob.
+inline size_t format_state_json(char *buf, size_t cap, const LightState &s, const std::string &pt_b64) {
+  int n = snprintf(buf, cap,
+                   "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,\"pt\":\"%s\"}",
+                   s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str());
+  return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
+}
+
+/// Encodes N x 20-byte controller app-reply frames (0x63 / 0x64) as comma-separated base64 strings
+/// (up to 10 frames so the ESPHome text sensor stays bounded). Returns empty if len is not a non-zero
+/// multiple of 20.
+inline std::string format_pt_reply_b64(const uint8_t *p, size_t len) {
+  if (len == 0 || (len % 20) != 0)
+    return "";
+  size_t count = len / 20;
+  if (count > 10)
+    count = 10;
+  std::string out;
+  out.reserve(count * 29);
+  for (size_t i = 0; i < count; i++) {
+    if (i != 0)
+      out.push_back(',');
+    out += base64_encode(p + i * 20, 20);
+  }
+  return out;
+}
+
+/// Builds the 20-byte `33 A3 <0|1> ... xor` segment-blending (gradient) command frame verified on
+/// both H6072 and H60B0 controllers.
+inline void build_gradient_frame(bool on, uint8_t out[20]) {
+  memset(out, 0, 20);
+  out[0] = 0x33;
+  out[1] = 0xA3;
+  out[2] = on ? 1 : 0;
+  uint8_t x = 0;
+  for (size_t i = 0; i < 19; i++)
+    x ^= out[i];
+  out[19] = x;
 }
 
 // --- H60B0 zones ----------------------------------------------------------------------------------
@@ -1617,6 +1663,68 @@ class BootGuard {
     if (this->state_ != GuardState::ARMED && this->state_ != GuardState::CONFIRMED)
       return false;
     return this->roll_back_() == GuardState::ROLLED_BACK;
+  }
+
+  /// Checks whether it is safe to re-validate `loaded_slot` right after LibreTiny's `lt_ota_switch(false)`
+  /// invalidated it during an ESPHome OTA, keeping the previous working firmware as an A/B rollback fallback.
+  /// Strictly requires:
+  ///   1. A serial-number-selecting bootloader (`is_serial_switch == true`).
+  ///   2. Valid non-overlapping slot geometry inside `[window_start, window_end]`.
+  ///   3. The newly written `target` slot is valid (`+0xE8 == 0x02`), matches `loaded`'s 32-byte key block,
+  ///      has a valid sub-image chain fitting inside `slot_len`, and has `target_serial > loaded_serial`.
+  ///   4. `loaded_slot` currently has `+0xE8 == 0x00` (just invalidated by `lt_ota_switch(false)`).
+  static bool should_preserve_fallback(FlashIo &io, const GuardConfig &cfg, uint8_t loaded_slot,
+                                       bool is_serial_switch) {
+    if (!is_serial_switch || (loaded_slot != 1 && loaded_slot != 2))
+      return false;
+    if (cfg.slot_len < 0x10000 || cfg.slot_len % GUARD_SECTOR != 0 || cfg.start[1] % GUARD_SECTOR != 0 ||
+        cfg.start[2] % GUARD_SECTOR != 0 || cfg.window_start % GUARD_SECTOR != 0 || cfg.window_end <= cfg.window_start)
+      return false;
+    uint8_t target_slot = static_cast<uint8_t>(3 - loaded_slot);
+    uint32_t cur_off = cfg.start[loaded_slot];
+    uint32_t tgt_off = cfg.start[target_slot];
+    uint64_t cur_end = static_cast<uint64_t>(cur_off) + cfg.slot_len;
+    uint64_t tgt_end = static_cast<uint64_t>(tgt_off) + cfg.slot_len;
+    if (cur_off < cfg.window_start || cur_end > cfg.window_end || tgt_off < cfg.window_start ||
+        tgt_end > cfg.window_end)
+      return false;
+    if (!(cur_end <= tgt_off || tgt_end <= cur_off))
+      return false;
+
+    uint8_t cur_type = 0, tgt_type = 0;
+    uint8_t cur_key[IMG_KEY_LEN], tgt_key[IMG_KEY_LEN];
+    uint8_t cur_sn_b[4], tgt_sn_b[4];
+    if (!io.read(cur_off + IMG_TYPE_OFFSET, &cur_type, 1) || !io.read(tgt_off + IMG_TYPE_OFFSET, &tgt_type, 1) ||
+        !io.read(cur_off + IMG_KEY_OFFSET, cur_key, IMG_KEY_LEN) ||
+        !io.read(tgt_off + IMG_KEY_OFFSET, tgt_key, IMG_KEY_LEN) ||
+        !io.read(cur_off + IMG_SERIAL_OFFSET, cur_sn_b, 4) || !io.read(tgt_off + IMG_SERIAL_OFFSET, tgt_sn_b, 4))
+      return false;
+    if (cur_type != 0x00 || tgt_type != IMG_TYPE_VALID)
+      return false;
+    if (memcmp(cur_key, tgt_key, IMG_KEY_LEN) != 0)
+      return false;
+    uint32_t cur_sn = le32(cur_sn_b);
+    uint32_t tgt_sn = le32(tgt_sn_b);
+    if (tgt_sn <= cur_sn)
+      return false;
+
+    // Verify target slot sub-image chain fits cleanly inside slot_len.
+    uint32_t hdr = IMG_FIRST_HDR;
+    for (int i = 0; i < IMG_MAX_SUB; i++) {
+      uint8_t h[8];
+      if (static_cast<uint64_t>(hdr) + IMG_HDR_LEN > cfg.slot_len || !io.read(tgt_off + hdr, h, 8))
+        return false;
+      uint32_t len = le32(h), next = le32(h + 4);
+      uint64_t sub_end = static_cast<uint64_t>(hdr) + IMG_HDR_LEN + len + IMG_HASH_LEN;
+      if (sub_end > cfg.slot_len)
+        return false;
+      if (next == 0 || next == 0xFFFFFFFFu)
+        return true;
+      if (static_cast<uint64_t>(hdr) + next <= hdr || static_cast<uint64_t>(hdr) + next >= 0xFFFFFFFFull)
+        return false;
+      hdr += next;
+    }
+    return false;
   }
 
   GuardState state() const { return this->state_; }

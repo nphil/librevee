@@ -21,12 +21,22 @@ from homeassistant.util.color import color_temperature_to_rgb
 
 from . import frames as fr
 from .const import (
+    CONF_ESPHOME_NOISE_PSK,
+    CONF_ESPHOME_PORT,
     CONF_POLL_INTERVAL,
     CONF_SEGMENT_COUNT,
+    CONF_TRANSPORT,
+    CONF_UDP_STREAM,
+    DEFAULT_ESPHOME_PORT,
     DEFAULT_H6072_SEGMENTS,
     DEFAULT_LAMP_POLL_INTERVAL_S,
+    DEFAULT_TRANSPORT,
+    DEFAULT_UDP_STREAM,
     SIGNAL_LAMP_UPDATE,
+    TRANSPORT_ESPHOME,
+    TRANSPORT_LAN,
 )
+from .esphome_transport import EsphomeLampTransport
 from .lan import (
     LanClient,
     LanDevice,
@@ -179,7 +189,7 @@ class LibreveeLamp:
         sku: str,
         name: str,
         host: str,
-        client: LanClient,
+        client: LanClient | None = None,
         looks: LooksStore,
         options: dict[str, Any] | None = None,
         versions: dict[str, str] | None = None,
@@ -187,6 +197,7 @@ class LibreveeLamp:
         auto_fetch_scenes: bool = True,
         rediscover_interval: float = REDISCOVER_INTERVAL_S,
         lan_kwargs: dict[str, Any] | None = None,
+        esphome_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.hass = hass
         self.device_id = device_id
@@ -211,18 +222,37 @@ class LibreveeLamp:
         self.reported: dict[str, Any] = {}
         self.preview = LampPreview(self)
         self.signal = f"{SIGNAL_LAMP_UPDATE}_{device_id}"
-        self._lan = LanLamp(
-            client,
-            host,
-            device_id=device_id,
-            poll_interval=float(
-                self.options.get(CONF_POLL_INTERVAL, DEFAULT_LAMP_POLL_INTERVAL_S)
-            ),
-            on_status=self._handle_status,
-            on_connected=self._handle_connected,
-            on_seen=self._handle_seen,
-            **(lan_kwargs or {}),
-        )
+        self._lan: LanLamp | EsphomeLampTransport
+        if self.transport_mode == TRANSPORT_ESPHOME:
+            self._lan = EsphomeLampTransport(
+                hass,
+                host,
+                port=int(self.options.get(CONF_ESPHOME_PORT, DEFAULT_ESPHOME_PORT)),
+                noise_psk=str(self.options.get(CONF_ESPHOME_NOISE_PSK, "")),
+                device_id=device_id,
+                sku=sku,
+                udp_stream=self.udp_stream_enabled,
+                udp_client=client,
+                on_status=self._handle_status,
+                on_connected=self._handle_connected,
+                on_seen=self._handle_seen,
+                **(esphome_kwargs or {}),
+            )
+        else:
+            if client is None:
+                raise ValueError("LanClient is required when transport is Govee LAN")
+            self._lan = LanLamp(
+                client,
+                host,
+                device_id=device_id,
+                poll_interval=float(
+                    self.options.get(CONF_POLL_INTERVAL, DEFAULT_LAMP_POLL_INTERVAL_S)
+                ),
+                on_status=self._handle_status,
+                on_connected=self._handle_connected,
+                on_seen=self._handle_seen,
+                **(lan_kwargs or {}),
+            )
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -277,6 +307,19 @@ class LibreveeLamp:
     @property
     def connected(self) -> bool:
         return self._lan.connected
+
+    @property
+    def transport_mode(self) -> str:
+        if (
+            self.options.get(CONF_TRANSPORT, DEFAULT_TRANSPORT) == TRANSPORT_ESPHOME
+            and str(self.options.get(CONF_ESPHOME_NOISE_PSK, "")).strip()
+        ):
+            return TRANSPORT_ESPHOME
+        return TRANSPORT_LAN
+
+    @property
+    def udp_stream_enabled(self) -> bool:
+        return bool(self.options.get(CONF_UDP_STREAM, DEFAULT_UDP_STREAM))
 
     @property
     def segment_count(self) -> int:
@@ -344,6 +387,8 @@ class LibreveeLamp:
             self._ensure_rediscovery()
 
     def _ensure_rediscovery(self) -> None:
+        if self._client is None:
+            return
         if self._rediscover_task is None or self._rediscover_task.done():
             self._rediscover_task = self.hass.async_create_background_task(
                 self._async_rediscover(), f"librevee-rediscover-{self.device_id}"

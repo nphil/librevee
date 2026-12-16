@@ -1,18 +1,18 @@
-# Govee LAN lamps (H6072 Lyra, H60B0 Uplighter; H6095 projector, experimental)
+# Govee lamps (H6072 Lyra, H60B0 Uplighter; H6095 projector, experimental)
 
-Librevee controls these lamps over Govee's **LAN API** (UDP on the local network). Enable *LAN Control* once in the Govee app. Routine lamp commands require no cloud, firmware change or Bluetooth. Scene and palette downloads, remote artwork and optional non-local AI providers can use the internet. For release status, hardware evidence and open work see the [lighting handoff](HANDOFF.md).
+Librevee controls these lamps either over Govee's **LAN API** (UDP on stock or custom firmware) or, for lamps running Librevee's ESPHome Wi-Fi firmware, over **encrypted ESPHome native API** (`aioesphomeapi`, instant state push) with optional **fast UDP port-4003 streaming** for high-rate effects. For stock lamps, enable *LAN Control* once in the Govee app. Routine lamp commands require no cloud, firmware change or Bluetooth. Scene and palette downloads, remote artwork and optional non-local AI providers can use the internet. For release status, hardware evidence and open work see the [lighting handoff](HANDOFF.md).
 
-Code: `custom_components/librevee/` (`lan.py`, `frames.py`, `lamp.py`, `scenes.py`, `looks.py`, `migration.py`, plus the entity platforms; `ai/` and `palettes/` for generated looks and palette libraries). Protocol background: [`devices/`](devices/README.md).
+Code: `custom_components/librevee/` (`lan.py`, `esphome_transport.py`, `frames.py`, `lamp.py`, `scenes.py`, `looks.py`, `migration.py`, plus the entity platforms; `ai/` and `palettes/` for generated looks and palette libraries). Protocol background: [`devices/`](devices/README.md).
 
 ## Setup
 
 **Settings → Devices & services → Add integration → Librevee → Govee LAN lamp.** Pick a lamp the scan found, or choose "Enter an IP address". One config entry per lamp; the heater hub entry is separate and untouched. The device identifier is the Govee device id from the scan reply.
 
 - **Name:** the device name is what entity ids are made from (`light.<name>`, `select.<name>_scene`, ...). If the old `govee` integration still has a device with the same identifier, its name (user-set name wins), area and any user-set entity names and icons are offered/copied on first setup. This happens once and sends nothing to the lamp.
-- **Options:** status check interval (default 30 s) and, for the H6072, the number of segments (1 to 8, default 8).
-- **IP changes:** while a lamp is silent, Librevee scans again every 60 s and follows it to a new address. A scan reply is matched by **device id**, so a lamp that moved is found even if its old address now belongs to another device.
+- **Options:** connection protocol (**Govee LAN (UDP)** or **Librevee ESPHome (encrypted, instant state push)**), status check interval (default 30 s, Govee LAN mode), H6072 segment count (1 to 8, default 8), and for ESPHome mode the API port (default 6053), 32-byte Noise encryption key, and **Fast UDP streaming (port 4003)** toggle (default on). Switching protocols happens in-place without changing `unique_id`, entity IDs, looks, automations, or the Librevee Light Card. Saving ESPHome mode validates the key format and tests the live connection + `lamp_*` actions first.
+- **IP changes:** while a lamp is silent in Govee LAN mode, Librevee scans again every 60 s and follows it to a new address (matched by **device id**). In ESPHome mode, `aioesphomeapi.ReconnectLogic` handles automatic reconnection.
 - **Entity ids:** they are fixed to the old Govee ones (`light.<name>`, `light.<name>_side`, `switch.<name>_side_light`, ...; `lamp_entity_specs()` in `models.py` is the full list). Librevee creates the registry entries with those ids itself before the platforms add entities, so an assigned area or Home Assistant's newer naming (2026.12 adds the area) never changes them. Ids you rename later are left alone. If an id is still held by something else (typically the old Govee entities), Librevee does **not** fall back to `_2`: it logs a warning, raises a Repairs notice (`entity_ids_taken`) and fixes the id on the next reload once the other entity is gone.
-- **Port 4002:** the shared UDP client opens both sockets or none. If the port cannot be bound (another program uses it exclusively) a configured lamp stays in "retrying" (`ConfigEntryNotReady`) and the config flow says it cannot listen (`cannot_listen`) instead of showing an empty list.
+- **Port 4002:** in Govee LAN mode, the shared UDP client opens both sockets or none; if port 4002 cannot be bound, setup retries (`ConfigEntryNotReady`) and discovery reports `cannot_listen`. Lamps in **ESPHome mode** do not bind port 4002 at all (fast UDP streaming sends from an ephemeral socket directly to port 4003).
 
 ## H6095 Star Light Projector (experimental)
 
@@ -51,7 +51,7 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 | `switch.<lamp>_gradient` | yes | | Smooth colour blend between segments (`33 A3 <0\|1>`); last-set (`assumed_state`). Also toggled inside the card under Studio → Build it by hand |
 | `select.<lamp>_music_mode`, `switch.<lamp>_music_mode`, `number.<lamp>_music_sensitivity` | yes | | Music mode (H6072: `33 05 0F` single-frame modes; H60B0: `33 05 13`; untested on hardware, see below) |
 | `button.<lamp>_refresh_scenes` | yes | | Re-download the scene list |
-| `binary_sensor.<lamp>_connected` | yes | | Link state; `host` attribute |
+| `binary_sensor.<lamp>_connected` | yes | | Link state; attributes: `host`, `transport` (`lan` or `esphome`), and `udp_stream` (when `esphome`) |
 | `sensor.<lamp>_wi_fi_firmware`, `_controller_firmware` | yes | | Diagnostic; hardware versions as attributes |
 
 **Two-of-three rule (H60B0).** The lamp lights at most two of ripple, side and bottom. Librevee mirrors the exact rule decoded from controller firmware `1.00.15` (`0x0100B9F4`): when two zones are on and a third is switched on, turning ripple or side on switches bottom off, and turning bottom on switches ripple off. Two zones (for example side + bottom, the grow-light pair) stay on together; the model never shows three zones on.
