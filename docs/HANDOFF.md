@@ -1,6 +1,6 @@
 # Librevee lighting handoff
 
-**Checkpoint: 15 December 2026.** Both floor lamps work locally in Home Assistant (HA) on their **original firmware**. Both replacement Wi-Fi builds compile. Neither has run on a lamp. The blocker is **recovery after a failed boot without opening the lamp**, not fitting the software into the chip. Keep the working LAN integration in service.
+**Checkpoint: 15 December 2026.** The **H6072 Lyra** is now running **ESPHome Stage 1 (listen-only, `lan_api: false`, Boot Guard active and confirmed healthy)** wirelessly installed via the Amazon Root CA 1 local bridge, with its **full 2 MiB Wi-Fi flash** (partition table, bootloader, stock `2.06.99` in OTA1, calibration, and high sectors) backed up double-read verified locally. The **H60B0 Uplighter** remains in Home Assistant on **stock firmware**. Keep the working LAN integration in service.
 
 On the original checkout, also read `captures/HANDOFF.md` (private, intentionally not in Git). It records the installed versions, entity names, migration checks, design preferences, backup fingerprints, open checks and the deferred Home Assistant batch. The next firmware session's brief is `captures/next-session-firmware-study-prompt.md`. On a fresh clone, do not infer what is installed from the manifest, or expect the private captures, compiled images or local edits to be present.
 
@@ -43,7 +43,7 @@ Each lamp has two independent computers. The **Wi-Fi module** talks to HA and re
 
 | Target | Stock Wi-Fi | ESPHome package | Configured size limit | Wireless delivery hypothesis |
 |---|---|---:|---:|---|
-| [H6072](devices/esphome-lamps.md#h6072-build) | 2.06.02 (stock re-install `2.06.99` live-verified) | 596,996 bytes (with Boot Guard) | 917,504 bytes | **Live-verified on real H6072 hardware (2026-12-15, stock `2.06.02 → 2.06.99`):** `tools/h6072_ble_provision.py` (`0xA1 0x11` -> UART `0xC4` custom `baseUrl`) + `tools/h6072_local_ota_bridge.py` (Amazon Root CA 1 HTTPS `:443` registration, TLS MQTT `:8883` `channelType: 0` rollback, HTTP `:80` Range OTA). ESPHome itself is still **not** installed. |
+| [H6072](devices/esphome-lamps.md#h6072-build) | 2.06.99 (stock untouched in OTA1) | 596,996 bytes (Stage 1 listen-only + Boot Guard, running in OTA2) | 917,504 bytes (verified from real partition table) | **Live-verified end-to-end on H6072 hardware (2026-12-15):** stock `2.06.02 → 2.06.99` and `2.06.99 → ESPHome 2.07.00` via `tools/h6072_ble_provision.py` + `tools/h6072_local_ota_bridge.py`. ESPHome booted on first try, UART `PA14/PA13` 115200 locked onto controller `2.04.10` with 0 errors, Boot Guard confirmed healthy, and full 2 MiB Wi-Fi flash backed up double-read verified. Future updates use native ESPHome OTA. |
 | [H60B0](devices/esphome-lamps.md#h60b0-matter-ota-route) | 1.06.24 | 596,612 bytes (local profile) | 1,753,088 bytes | Stock code contains a Matter update client. No live proof of custom-image acceptance, successful boot or rollback. |
 
 The local builds used ESPHome 2026.11.3 and LibreTiny 1.14.0. Both passed packaging size and integrity checks. Slot limits are **build assumptions**, not measured partitions. The shared component handles model-specific startup and serial reports; the LAN command server is off by default. Default startup can still send queries. Listening only on the serial link does not imply zero flash writes.
