@@ -463,8 +463,8 @@ inline bool app_frame_xor_ok(const uint8_t *f) {
 /// Anything else (factory, motor, reset and update families) is refused at the LAN boundary.
 inline bool app_frame_family_allowed(uint8_t first) { return first == 0x33 || first == 0xA3 || first == 0xAA; }
 
-static constexpr size_t MAX_RAZER_PACKET = 255;
-static constexpr uint8_t RAZER_B0 = 0xB0;  // [gradient, count, RGB x count]
+static constexpr size_t MAX_RAZER_PACKET = 410;  // up to 132 RGB points (5 + 2 + 396 = 403 B)
+static constexpr uint8_t RAZER_B0 = 0xB0;        // [gradient, count, RGB x count]
 static constexpr uint8_t RAZER_B1 = 0xB1;  // [0 exit / 1 enter]
 static constexpr uint8_t RAZER_B3 = 0xB3;  // [0] state query
 
@@ -832,9 +832,11 @@ enum class Reject : uint8_t {
 
 /// Validates a parsed LAN write and turns it into controller frames (0x86, 0x87, 0x88, 0x83, 0x30).
 /// No range is passed on unchecked: the stock chip forwards whatever integer it was given. The
-/// profile sets the Kelvin range and the razer colour limit of the lamp model.
+/// profile sets the Kelvin range and the razer colour limit of the lamp model; `razer_max_override`
+/// allows a patched controller (e.g. H6072 with 132 pixels) to accept more B0 points when routing
+/// directly to E0.
 inline Reject translate_write(const LanRequest &req, std::vector<Outgoing> &out,
-                              const Profile &profile = PROFILE_H6072) {
+                              const Profile &profile = PROFILE_H6072, uint8_t razer_max_override = 0) {
   out.clear();
   switch (req.cmd) {
     case LanCmd::TURN: {
@@ -897,7 +899,8 @@ inline Reject translate_write(const LanRequest &req, std::vector<Outgoing> &out,
         return Reject::RAZER;
       uint8_t buf[MAX_RAZER_PACKET];
       int n = base64_decode(req.pt, buf, sizeof(buf));
-      if (n < 0 || !razer_packet_ok(buf, static_cast<size_t>(n), profile.razer_max_points))
+      uint8_t max_pts = razer_max_override != 0 ? razer_max_override : profile.razer_max_points;
+      if (n < 0 || !razer_packet_ok(buf, static_cast<size_t>(n), max_pts))
         return Reject::RAZER;
       Outgoing o;
       o.cmd = TX_RAZER;
@@ -948,11 +951,22 @@ inline size_t format_online_reply(char *buf, size_t cap) {
 }
 
 /// Compact structured state snapshot pushed over the ESPHome API whenever the controller reports
-/// 0xC1 / 0xC2 / 0xC3 / 0x03. Matches the devStatus keys plus controller mode and cached pt blob.
-inline size_t format_state_json(char *buf, size_t cap, const LightState &s, const std::string &pt_b64) {
-  int n = snprintf(buf, cap,
-                   "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,\"pt\":\"%s\"}",
-                   s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str());
+/// 0xC1 / 0xC2 / 0xC3 / 0x03. Matches the devStatus keys plus controller mode and cached pt blob,
+/// and includes patched-controller metadata once E3 has confirmed a patched controller.
+inline size_t format_state_json(char *buf, size_t cap, const LightState &s, const std::string &pt_b64,
+                                bool patched = false, uint8_t patch_caps = 0, uint8_t num_pixels = 0) {
+  int n;
+  if (patched) {
+    n = snprintf(buf, cap,
+                 "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,"
+                 "\"pt\":\"%s\",\"patched\":true,\"patch_caps\":%u,\"num_pixels\":%u}",
+                 s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str(),
+                 static_cast<unsigned>(patch_caps), static_cast<unsigned>(num_pixels));
+  } else {
+    n = snprintf(buf, cap,
+                 "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,\"pt\":\"%s\"}",
+                 s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str());
+  }
   return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
 }
 
@@ -1164,6 +1178,8 @@ static constexpr uint8_t TX_E_STREAM = 0xE0;
 static constexpr uint8_t RX_E_MIC_REPORT = 0xE1;
 static constexpr uint8_t TXRX_E_MIC_CONTROL = 0xE2;
 static constexpr uint8_t TXRX_E_PROBE = 0xE3;
+static constexpr uint8_t TXRX_E_BAUD = 0xE4;
+static constexpr uint8_t RX_E_RF_KEY = 0xE5;
 static constexpr uint8_t PATCH_CAP_STREAM = 0x01;
 static constexpr uint8_t PATCH_CAP_MIC = 0x02;
 static constexpr uint8_t PATCH_CAP_EFFECT_GATE = 0x04;
@@ -1171,6 +1187,16 @@ static constexpr uint8_t PATCH_CAP_BAUD_SWITCH = 0x08;
 static constexpr uint8_t PATCH_CAP_RF_PUSH = 0x10;
 static constexpr uint8_t PATCH_MIN_PROTOCOL = 2;
 static constexpr size_t STREAM_PAYLOAD_LEN = 32;
+
+// H6072 Patch 2 (132-LED RGB + dual-white PWM) E0 constants (tools/controller_patch_h6072.py).
+static constexpr uint8_t H6072_NUM_PIXELS = 132;
+static constexpr size_t H6072_RGB_BYTES = H6072_NUM_PIXELS * 3;          // 396
+static constexpr size_t H6072_STREAM_PAYLOAD_LEN = 8 + H6072_RGB_BYTES;  // 404
+static constexpr uint16_t H6072_RGB_PIXEL_CAP = 490;
+static constexpr uint16_t H6072_WHITE_CH_CAP = 2399;
+static constexpr uint16_t H6072_WHITE_SUM_CAP = 3118;
+static constexpr uint32_t H6072_RGB_TOTAL_MAX = H6072_NUM_PIXELS * H6072_RGB_PIXEL_CAP;  // 64680
+static constexpr uint32_t H6072_PSU_CAP_UNITS = 1024;
 
 class PatchGate {
  public:
@@ -1477,6 +1503,532 @@ class MicControl {
   uint8_t max_reports_per_s_{0};
   uint32_t last_ms_{0};
 };
+
+// --- H6072 Patch 2: 132-LED + dual-white E0 stream, E4 baud switch, E5 RF remote push ----------------
+
+/// One H6072 Patch 2 E0 frame: 132 RGB pixels (396 bytes, R/G/B order) plus warm & cold white PWM
+/// (0..2399 each). Hardware caps match tools/controller_patch_h6072.py (`Lcmd_e0`).
+struct H6072StreamFrame {
+  uint8_t pixels[H6072_RGB_BYTES]{};
+  uint16_t ww{0};
+  uint16_t cw{0};
+};
+
+/// H6072 Patch 2 E0 payload (404 bytes):
+///   [0..1]   seq (u16 LE)
+///   [2..3]   lease_ms (u16 LE; 0 releases active E0 lease and restores stock)
+///   [4..5]   ww (u16 LE, 0..2399 warm white PWM)
+///   [6..7]   cw (u16 LE, 0..2399 cold white PWM)
+///   [8..403] pixels (132 x RGB = 396 bytes)
+/// Strictly gated on `gate.stream_ok() && gate.num_pixels() == 132`. Enforces the exact same
+/// per-pixel RGB cap (490), dual-white channel/sum caps (2399 / 3118), and combined PSU cap (1024)
+/// as the controller firmware so Wi-Fi and controller always agree on safe power limits.
+inline bool build_h6072_stream_payload(const PatchGate &gate, const uint8_t *pixels_rgb, uint16_t ww, uint16_t cw,
+                                       uint16_t seq, uint16_t lease_ms, std::vector<uint8_t> &out) {
+  out.clear();
+  if (!gate.stream_ok() || gate.num_pixels() != H6072_NUM_PIXELS)
+    return false;
+  if (lease_ms > gate.max_lease_ms())
+    lease_ms = gate.max_lease_ms();
+
+  out.assign(H6072_STREAM_PAYLOAD_LEN, 0);
+  out[0] = static_cast<uint8_t>(seq);
+  out[1] = static_cast<uint8_t>(seq >> 8);
+  out[2] = static_cast<uint8_t>(lease_ms);
+  out[3] = static_cast<uint8_t>(lease_ms >> 8);
+  if (lease_ms == 0)
+    return true;
+  if (pixels_rgb == nullptr) {
+    out.clear();
+    return false;
+  }
+
+  uint32_t w_warm = ww > H6072_WHITE_CH_CAP ? H6072_WHITE_CH_CAP : ww;
+  uint32_t w_cold = cw > H6072_WHITE_CH_CAP ? H6072_WHITE_CH_CAP : cw;
+  uint32_t w_sum = w_warm + w_cold;
+  if (w_sum > H6072_WHITE_SUM_CAP) {
+    w_warm = (w_warm * H6072_WHITE_SUM_CAP) / w_sum;
+    w_cold = (w_cold * H6072_WHITE_SUM_CAP) / w_sum;
+  }
+
+  uint8_t *dst = &out[8];
+  uint32_t rgb_total = 0;
+  for (size_t i = 0; i < H6072_RGB_BYTES; i += 3) {
+    uint32_t r = pixels_rgb[i];
+    uint32_t g = pixels_rgb[i + 1];
+    uint32_t b = pixels_rgb[i + 2];
+    uint32_t s = r + g + b;
+    if (s > H6072_RGB_PIXEL_CAP) {
+      r = (r * H6072_RGB_PIXEL_CAP) / s;
+      g = (g * H6072_RGB_PIXEL_CAP) / s;
+      b = (b * H6072_RGB_PIXEL_CAP) / s;
+      s = r + g + b;
+    }
+    dst[i] = static_cast<uint8_t>(r);
+    dst[i + 1] = static_cast<uint8_t>(g);
+    dst[i + 2] = static_cast<uint8_t>(b);
+    rgb_total += s;
+  }
+
+  uint32_t load_rgb = (rgb_total << 10) / H6072_RGB_TOTAL_MAX;
+  uint32_t load_w = ((w_warm + w_cold) << 10) / H6072_WHITE_SUM_CAP;
+  uint32_t total_load = load_rgb + load_w;
+  if (total_load > H6072_PSU_CAP_UNITS) {
+    w_warm = (w_warm << 10) / total_load;
+    w_cold = (w_cold << 10) / total_load;
+    for (size_t i = 0; i < H6072_RGB_BYTES; i++)
+      dst[i] = static_cast<uint8_t>((static_cast<uint32_t>(dst[i]) << 10) / total_load);
+  }
+
+  out[4] = static_cast<uint8_t>(w_warm);
+  out[5] = static_cast<uint8_t>(w_warm >> 8);
+  out[6] = static_cast<uint8_t>(w_cold);
+  out[7] = static_cast<uint8_t>(w_cold >> 8);
+  return true;
+}
+
+inline bool build_h6072_stream_payload(const PatchGate &gate, const H6072StreamFrame &f, uint16_t seq,
+                                       uint16_t lease_ms, std::vector<uint8_t> &out) {
+  return build_h6072_stream_payload(gate, f.pixels, f.ww, f.cw, seq, lease_ms, out);
+}
+
+/// Maps a validated razer B0 packet (1..132 points + optional gradient flag) smoothly onto all 132
+/// H6072 pixels. White channels stay 0. With 132 points it copies 1:1; with fewer, stepped when
+/// gradient == 0 and linearly interpolated across 131 steps when gradient == 1.
+inline bool razer_to_h6072_stream(const uint8_t *pkt, size_t n, H6072StreamFrame &out) {
+  if (!razer_packet_ok(pkt, n, H6072_NUM_PIXELS) || pkt[3] != RAZER_B0)
+    return false;
+  bool gradient = pkt[4] != 0;
+  unsigned count = pkt[5];
+  const uint8_t *col = pkt + 6;
+  out.ww = 0;
+  out.cw = 0;
+  if (count == H6072_NUM_PIXELS) {
+    memcpy(out.pixels, col, H6072_RGB_BYTES);
+    return true;
+  }
+  constexpr unsigned LAST = H6072_NUM_PIXELS - 1;  // 131
+  for (unsigned i = 0; i < H6072_NUM_PIXELS; i++) {
+    for (unsigned c = 0; c < 3; c++) {
+      unsigned v;
+      if (!gradient || count == 1) {
+        v = col[(i * count / H6072_NUM_PIXELS) * 3 + c];
+      } else {
+        unsigned pos = i * (count - 1);
+        unsigned lo = pos / LAST;
+        unsigned frac = pos % LAST;
+        unsigned hi = lo + 1 < count ? lo + 1 : lo;
+        v = (col[lo * 3 + c] * (LAST - frac) + col[hi * 3 + c] * frac + LAST / 2) / LAST;
+      }
+      out.pixels[i * 3 + c] = static_cast<uint8_t>(v);
+    }
+  }
+  return true;
+}
+
+/// Paces H6072 404-byte E0 frames according to the active UART baud rate:
+///   - 115200 baud: 412 B wire time = 35.8 ms -> min interval 40 ms (25 fps)
+///   - 230400 baud: 412 B wire time = 17.9 ms -> min interval 25 ms (40 fps)
+///   - >= 460800 baud: 412 B wire time <= 8.9 ms -> min interval 20 ms (50 fps cap)
+/// Newest frame wins while waiting; `stop()` emits one lease-0 frame to restore stock cleanly.
+class H6072StreamPlanner {
+ public:
+  static constexpr uint32_t MIN_INTERVAL_SLOW_MS = 40;
+  static constexpr uint32_t MIN_INTERVAL_MED_MS = 25;
+  static constexpr uint32_t MIN_INTERVAL_FAST_MS = 20;
+  static constexpr uint16_t DEFAULT_LEASE_MS = 300;
+  enum class Submit : uint8_t { ACCEPTED, NOT_PATCHED, NOT_READY };
+
+  static constexpr uint32_t min_interval_for_baud(uint32_t baud) {
+    return baud >= 460800 ? MIN_INTERVAL_FAST_MS : baud >= 230400 ? MIN_INTERVAL_MED_MS : MIN_INTERVAL_SLOW_MS;
+  }
+
+  void set_lease(uint16_t ms) { lease_ms_ = ms; }
+  void set_min_interval_ms(uint32_t ms) {
+    min_interval_ms_ = ms < MIN_INTERVAL_FAST_MS ? MIN_INTERVAL_FAST_MS : ms;
+  }
+  uint32_t min_interval_ms() const { return min_interval_ms_; }
+
+  Submit submit(const PatchGate &gate, bool ready, const H6072StreamFrame &f, uint16_t lease_override = 0) {
+    if (!gate.stream_ok() || gate.num_pixels() != H6072_NUM_PIXELS) {
+      rejected_stock_++;
+      return Submit::NOT_PATCHED;
+    }
+    if (!ready) {
+      rejected_not_ready_++;
+      return Submit::NOT_READY;
+    }
+    if (pending_)
+      coalesced_++;
+    pending_ = true;
+    stop_pending_ = false;
+    frame_ = f;
+    lease_override_ = lease_override;
+    return Submit::ACCEPTED;
+  }
+
+  void stop() {
+    pending_ = false;
+    if (lease_open_)
+      stop_pending_ = true;
+  }
+
+  /// Called when the controller itself already exited E0 (e.g. physical RF remote key press).
+  void on_controller_released() {
+    pending_ = false;
+    stop_pending_ = false;
+    lease_open_ = false;
+  }
+
+  void reset() {
+    pending_ = false;
+    stop_pending_ = false;
+    lease_open_ = false;
+  }
+
+  bool poll(const PatchGate &gate, uint32_t now, std::vector<uint8_t> &out) {
+    if (!pending_ && !stop_pending_)
+      return false;
+    if (!gate.stream_ok() || gate.num_pixels() != H6072_NUM_PIXELS) {
+      reset();
+      return false;
+    }
+    if (ever_sent_ && now - last_send_ms_ < min_interval_ms_)
+      return false;
+    if (stop_pending_) {
+      if (!build_h6072_stream_payload(gate, nullptr, 0, 0, seq_++, 0, out))
+        return false;
+      stop_pending_ = false;
+      lease_open_ = false;
+      stops_++;
+    } else {
+      uint16_t lease = lease_override_ != 0 ? lease_override_ : lease_ms_;
+      if (!build_h6072_stream_payload(gate, frame_, seq_++, lease, out))
+        return false;
+      pending_ = false;
+      lease_open_ = true;
+      sent_++;
+    }
+    ever_sent_ = true;
+    last_send_ms_ = now;
+    return true;
+  }
+
+  bool lease_open() const { return lease_open_; }
+  bool active_or_pending() const { return pending_ || stop_pending_ || lease_open_; }
+  bool idle_for(uint32_t now, uint32_t ms) const {
+    return !pending_ && !stop_pending_ && (!ever_sent_ || now - last_send_ms_ >= ms);
+  }
+  uint32_t sent() const { return sent_; }
+  uint32_t stops() const { return stops_; }
+  uint32_t coalesced() const { return coalesced_; }
+  uint32_t rejected_stock() const { return rejected_stock_; }
+  uint32_t rejected_not_ready() const { return rejected_not_ready_; }
+
+ private:
+  H6072StreamFrame frame_;
+  bool pending_{false};
+  bool stop_pending_{false};
+  bool lease_open_{false};
+  bool ever_sent_{false};
+  uint16_t lease_ms_{DEFAULT_LEASE_MS};
+  uint16_t lease_override_{0};
+  uint16_t seq_{0};
+  uint32_t min_interval_ms_{MIN_INTERVAL_SLOW_MS};
+  uint32_t last_send_ms_{0};
+  uint32_t sent_{0}, stops_{0}, coalesced_{0}, rejected_stock_{0}, rejected_not_ready_{0};
+};
+
+// --- E4 high-speed UART0 baud switching --------------------------------------------------------------
+
+/// Maps UART baud rate to the FR801xH ROM baud table index used by Patch 2 `E4`.
+/// Returns 0 for unsupported rates.
+inline uint8_t baud_to_e4_index(uint32_t baud) {
+  switch (baud) {
+    case 115200:
+      return 8;
+    case 230400:
+      return 9;
+    case 460800:
+      return 10;
+    case 921600:
+      return 11;
+    default:
+      return 0;
+  }
+}
+
+inline uint32_t e4_index_to_baud(uint8_t idx) {
+  switch (idx) {
+    case 8:
+      return 115200;
+    case 9:
+      return 230400;
+    case 10:
+      return 460800;
+    case 11:
+      return 921600;
+    default:
+      return 0;
+  }
+}
+
+/// On-demand UART0 baud rate coordinator for Patch 2 (`E4`).
+/// Stays at 115200 while idle. When `want_fast` is true and `gate.baud_switch_ok()`, negotiates
+/// `E4 [target_idx]` on 115200, switches local UART only after receiving the controller's `E4` ACK,
+/// sends a lightweight `E3` keepalive every 500 ms while at fast baud (so two round-trips fit
+/// inside the 1500 ms RX silence window), drops cleanly back to 115200 via `E4 [8]` after 500 ms
+/// of idle, and forces an immediate local revert to 115200 if no controller frame is heard for
+/// 1500 ms (safely before the controller's 2000 ms auto-revert) or if an E4 switch stalls unsent.
+class BaudManager {
+ public:
+  static constexpr uint32_t BASE_BAUD = 115200;
+  static constexpr uint8_t BASE_IDX = 8;
+  static constexpr uint32_t SWITCH_UP_TIMEOUT_MS = 300;
+  static constexpr uint32_t SWITCH_DOWN_TIMEOUT_MS = 200;
+  static constexpr uint32_t QUEUE_TIMEOUT_MS = 500;
+  static constexpr uint32_t IDLE_REVERT_MS = 500;
+  static constexpr uint32_t KEEPALIVE_MS = 500;
+  static constexpr uint32_t RX_SILENCE_REVERT_MS = 1500;
+  static constexpr uint32_t COOLDOWN_MS = 5000;
+
+  enum class State : uint8_t { BASE, SWITCHING_UP, FAST, SWITCHING_DOWN };
+  enum class Action : uint8_t { NONE, SEND_E4, SEND_KEEPALIVE, APPLY_BAUD };
+
+  /// Configures the optional target fast baud (0 or 115200 disables fast baud).
+  void configure(uint32_t fast_baud) {
+    uint8_t idx = baud_to_e4_index(fast_baud);
+    if (idx > BASE_IDX) {
+      target_baud_ = fast_baud;
+      target_idx_ = idx;
+    } else {
+      target_baud_ = 0;
+      target_idx_ = 0;
+    }
+  }
+
+  bool enabled() const { return target_baud_ > BASE_BAUD; }
+  State state() const { return state_; }
+  uint32_t current_baud() const { return current_baud_; }
+  uint32_t target_baud() const { return target_baud_; }
+  bool is_fast() const { return state_ == State::FAST; }
+  bool is_switching() const { return state_ == State::SWITCHING_UP || state_ == State::SWITCHING_DOWN; }
+  bool e4_tx_sent() const { return e4_sent_; }
+
+  void on_rx(uint32_t now) { last_rx_ms_ = now; }
+  void on_e4_tx_sent(uint32_t now) {
+    e4_sent_ = true;
+    req_ms_ = now;
+  }
+
+  /// Called on link loss, identity conflict or shutdown: resets to BASE and tells caller whether
+  /// local UART hardware must be reverted to 115200.
+  bool force_base(uint32_t now) {
+    bool need_apply = current_baud_ != BASE_BAUD;
+    state_ = State::BASE;
+    current_baud_ = BASE_BAUD;
+    e4_sent_ = false;
+    cooldown_active_ = true;
+    cooldown_start_ms_ = now;
+    if (need_apply)
+      reverts_++;
+    return need_apply;
+  }
+
+  /// Periodic step. Returns what the UART adapter should do right now.
+  /// `tx_out` is populated with the 1-byte baud index when returning `Action::SEND_E4`.
+  Action poll(const PatchGate &gate, uint32_t now, bool want_fast, std::vector<uint8_t> &tx_out) {
+    tx_out.clear();
+    if (!enabled() || !gate.baud_switch_ok()) {
+      if (current_baud_ != BASE_BAUD) {
+        force_base(now);
+        return Action::APPLY_BAUD;
+      }
+      state_ = State::BASE;
+      e4_sent_ = false;
+      return Action::NONE;
+    }
+
+    switch (state_) {
+      case State::BASE: {
+        if (!want_fast)
+          return Action::NONE;
+        if (cooldown_active_ && now - cooldown_start_ms_ < COOLDOWN_MS)
+          return Action::NONE;
+        cooldown_active_ = false;
+        state_ = State::SWITCHING_UP;
+        e4_sent_ = false;
+        req_ms_ = now;
+        tx_out.assign(1, target_idx_);
+        return Action::SEND_E4;
+      }
+      case State::SWITCHING_UP: {
+        uint32_t limit = e4_sent_ ? SWITCH_UP_TIMEOUT_MS : QUEUE_TIMEOUT_MS;
+        if (now - req_ms_ >= limit) {
+          state_ = State::BASE;
+          e4_sent_ = false;
+          cooldown_active_ = true;
+          cooldown_start_ms_ = now;
+          failures_++;
+        }
+        return Action::NONE;
+      }
+      case State::FAST: {
+        if (want_fast) {
+          idle_since_valid_ = false;
+        } else if (!idle_since_valid_) {
+          idle_since_valid_ = true;
+          idle_since_ms_ = now;
+        }
+        // Fail-safe: revert locally before the controller's 2000 ms auto-revert if controller went silent.
+        if (now - last_rx_ms_ >= RX_SILENCE_REVERT_MS) {
+          force_base(now);
+          return Action::APPLY_BAUD;
+        }
+        // Clean idle drop back to 115200 once streaming has been idle for IDLE_REVERT_MS.
+        if (idle_since_valid_ && now - idle_since_ms_ >= IDLE_REVERT_MS) {
+          state_ = State::SWITCHING_DOWN;
+          e4_sent_ = false;
+          req_ms_ = now;
+          tx_out.assign(1, BASE_IDX);
+          return Action::SEND_E4;
+        }
+        // Periodic lightweight E3 ping keeps controller's 2000 ms timer & Wi-Fi's RX liveness fresh.
+        if (now - last_keepalive_ms_ >= KEEPALIVE_MS) {
+          last_keepalive_ms_ = now;
+          return Action::SEND_KEEPALIVE;
+        }
+        return Action::NONE;
+      }
+      case State::SWITCHING_DOWN: {
+        uint32_t limit = e4_sent_ ? SWITCH_DOWN_TIMEOUT_MS : QUEUE_TIMEOUT_MS;
+        if (now - req_ms_ >= limit) {
+          state_ = State::BASE;
+          current_baud_ = BASE_BAUD;
+          e4_sent_ = false;
+          cooldown_active_ = true;
+          cooldown_start_ms_ = now;
+          reverts_++;
+          return Action::APPLY_BAUD;
+        }
+        return Action::NONE;
+      }
+    }
+    return Action::NONE;
+  }
+
+  /// Handles an incoming `E4` reply frame. Sets `apply_baud_out` to the new baud rate whenever
+  /// local UART hardware must be reconfigured immediately (0 otherwise).
+  bool on_reply(const PatchGate &gate, const uint8_t *p, size_t len, uint32_t now, uint32_t &apply_baud_out) {
+    apply_baud_out = 0;
+    if (!gate.baud_switch_ok() || len != 1)
+      return false;
+    uint8_t idx = p[0];
+    if (state_ == State::SWITCHING_UP) {
+      if (idx == target_idx_) {
+        state_ = State::FAST;
+        current_baud_ = target_baud_;
+        e4_sent_ = false;
+        idle_since_valid_ = false;
+        last_rx_ms_ = now;
+        last_keepalive_ms_ = now;
+        switches_up_++;
+        apply_baud_out = current_baud_;
+        return true;
+      }
+      state_ = State::BASE;
+      e4_sent_ = false;
+      cooldown_active_ = true;
+      cooldown_start_ms_ = now;
+      failures_++;
+      return true;
+    }
+    if (state_ == State::SWITCHING_DOWN) {
+      state_ = State::BASE;
+      current_baud_ = BASE_BAUD;
+      e4_sent_ = false;
+      if (idx == BASE_IDX)
+        switches_down_++;
+      else
+        failures_++;
+      apply_baud_out = BASE_BAUD;
+      return true;
+    }
+    return false;
+  }
+
+  uint32_t switches_up() const { return switches_up_; }
+  uint32_t switches_down() const { return switches_down_; }
+  uint32_t reverts() const { return reverts_; }
+  uint32_t failures() const { return failures_; }
+
+ private:
+  State state_{State::BASE};
+  uint32_t target_baud_{0};
+  uint8_t target_idx_{0};
+  uint32_t current_baud_{BASE_BAUD};
+  bool e4_sent_{false};
+  bool idle_since_valid_{false};
+  bool cooldown_active_{false};
+  uint32_t req_ms_{0};
+  uint32_t idle_since_ms_{0};
+  uint32_t last_rx_ms_{0};
+  uint32_t last_keepalive_ms_{0};
+  uint32_t cooldown_start_ms_{0};
+  uint32_t switches_up_{0}, switches_down_{0}, reverts_{0}, failures_{0};
+};
+
+// --- E5 RF remote key event push ---------------------------------------------------------------------
+
+struct RfKeyEvent {
+  uint8_t code{0};
+  uint32_t seq{0};
+  char name[20]{};
+};
+
+inline const char *rf_key_name(uint8_t code) {
+  switch (code) {
+    case 0x07:
+      return "power";
+    case 0x01:
+      return "brightness_up";
+    case 0x19:
+      return "brightness_down";
+    case 0x0F:
+      return "cooler";
+    case 0x1A:
+      return "warmer";
+    case 0x0C:
+      return "color_cycle";
+    case 0x09:
+      return "music_cycle";
+    default:
+      return nullptr;
+  }
+}
+
+/// Decodes a controller `E5 [key_code]` RF remote press. Refuses unless `gate.rf_push_ok()` and
+/// `len == 1` with a non-zero key code. Increments `seq_counter` on every valid press so repeated
+/// presses of the same key always produce a distinct event JSON.
+inline bool decode_rf_key(const PatchGate &gate, const uint8_t *p, size_t len, uint32_t &seq_counter,
+                          RfKeyEvent &out) {
+  if (!gate.rf_push_ok() || len != 1 || p[0] == 0)
+    return false;
+  out.code = p[0];
+  out.seq = ++seq_counter;
+  const char *known = rf_key_name(p[0]);
+  if (known != nullptr)
+    snprintf(out.name, sizeof(out.name), "%s", known);
+  else
+    snprintf(out.name, sizeof(out.name), "0x%02X", static_cast<unsigned>(p[0]));
+  return true;
+}
+
+inline size_t format_rf_event_json(char *buf, size_t cap, const RfKeyEvent &ev) {
+  int n = snprintf(buf, cap, "{\"key\":\"%s\",\"code\":%u,\"seq\":%lu}", ev.name, static_cast<unsigned>(ev.code),
+                   static_cast<unsigned long>(ev.seq));
+  return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
+}
 
 // --- boot guard ------------------------------------------------------------------------------
 //

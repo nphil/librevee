@@ -741,3 +741,302 @@ def test_gradient_frame_state_json_and_pt_reply(core) -> None:
     assert out == base64.b64encode(f1).decode() + "," + base64.b64encode(f2).decode()
     # Non-multiple of 20 returns empty
     assert core("ptreply", "", "010203") == [""]
+
+    # Patched state_json metadata (for EsphomeLampTransport immediate discovery)
+    st_patched = json.loads(core("statejson", "", "1", "31", "132")[0])
+    assert st_patched == {
+        "onOff": 1,
+        "brightness": 75,
+        "r": 12,
+        "g": 34,
+        "b": 56,
+        "kelvin": 2700,
+        "mode": 4,
+        "pt": "uwEAsgAI",
+        "patched": True,
+        "patch_caps": 31,
+        "num_pixels": 132,
+    }
+
+
+# ---------------------------------------------------------------------------------------------
+# H6072 Patch 2: 132-LED + dual-white E0, 1..132-pixel Razer upsampling, E5 RF push, E4 baud
+# ---------------------------------------------------------------------------------------------
+
+H6072_PATCHED_E3 = "02031FE80384"  # proto=2, patch_id=3, caps=0x1F, max_lease=1000, num_pixels=132
+
+
+def h6072_script(core, *lines: str) -> list[str]:
+    return core("h6072patch", "\n".join(lines) + "\n")
+
+
+def test_h6072_e0_payload_layout_gating_and_psu_caps(core) -> None:
+    import struct
+
+    # Refused on unprobed / stock controller and on H60B0 (num_pixels == 0 != 132).
+    assert h6072_script(core, "build_solid 10 20 30 100 200 7 300") == ["e0 refused"]
+    assert h6072_script(core, "restart", "probe", "e3 " + PATCHED_E3, "build_solid 10 20 30 100 200 7 300")[-1] == "e0 refused"
+
+    # Accepted on H6072 Patch 2: exact 404-byte layout [seq:u16LE, lease:u16LE, ww:u16LE, cw:u16LE, rgb[396]].
+    out = h6072_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "build_solid 10 20 30 400 500 42 5000")
+    assert out[0] == "e3 accepted"
+    raw = bytes.fromhex(out[1].removeprefix("e0 "))
+    assert len(raw) == 404
+    seq, lease, ww, cw = struct.unpack_from("<HHHH", raw, 0)
+    assert (seq, lease, ww, cw) == (42, 1000, 400, 500)  # lease clamped to max_lease_ms=1000
+    assert raw[8:] == bytes([10, 20, 30]) * 132
+
+    # Lease 0 produces a 404-byte stop frame with zeroed white & pixels.
+    stop_raw = bytes.fromhex(
+        h6072_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "build_solid 255 0 0 1000 1000 9 0")[-1].removeprefix("e0 ")
+    )
+    assert len(stop_raw) == 404
+    assert struct.unpack_from("<HHHH", stop_raw, 0) == (9, 0, 0, 0)
+    assert stop_raw[8:] == bytes(396)
+
+    # Per-pixel RGB cap (<= 490): (255,255,255) sum 765 scales down to <= 490 per pixel.
+    rgb_cap = bytes.fromhex(
+        h6072_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "build_solid 255 255 255 0 0 1 300")[-1].removeprefix("e0 ")
+    )
+    assert rgb_cap[8] + rgb_cap[9] + rgb_cap[10] <= 490
+    assert rgb_cap[8] == rgb_cap[9] == rgb_cap[10] == (255 * 490) // 765
+
+    # White channel cap (<= 2399 each) and sum cap (<= 3118).
+    w_cap = bytes.fromhex(
+        h6072_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "build_solid 0 0 0 4000 4000 2 300")[-1].removeprefix("e0 ")
+    )
+    _, _, ww, cw = struct.unpack_from("<HHHH", w_cap, 0)
+    assert ww <= 2399 and cw <= 2399 and ww + cw <= 3118 and ww == cw
+
+    # Combined PSU cap (load_rgb + load_w <= 1024): full RGB + full dual-white scales both down proportionally.
+    psu_cap = bytes.fromhex(
+        h6072_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "build_solid 255 255 255 2399 2399 3 300")[-1].removeprefix("e0 ")
+    )
+    _, _, ww_p, cw_p = struct.unpack_from("<HHHH", psu_cap, 0)
+    rgb_sum = sum(psu_cap[8:])
+    load_rgb = (rgb_sum << 10) // (132 * 490)
+    load_w = ((ww_p + cw_p) << 10) // 3118
+    assert load_rgb + load_w <= 1024
+    assert ww_p > 0 and rgb_sum > 0
+
+
+def test_h6072_planner_pacing_and_stop(core) -> None:
+    import struct
+
+    up = ["restart", "probe", "e3 " + H6072_PATCHED_E3, "t 1000"]
+
+    # Default 115200 baud pacing: 40 ms minimum interval (25 fps).
+    out = h6072_script(
+        core, *up,
+        "submit_solid 10 0 0 0 0 0", "poll",
+        "t 1020", "submit_solid 20 0 0 0 0 0", "poll",  # blocked (< 40 ms)
+        "t 1039", "poll",                                # still blocked
+        "t 1040", "poll",                                # emitted at 40 ms
+    )
+    assert out[1:] == [
+        "submit ACCEPTED",
+        out[2],
+        "submit ACCEPTED",
+        "e0 none",
+        "e0 none",
+        out[6],
+    ]
+    assert struct.unpack_from("<H", bytes.fromhex(out[2].removeprefix("e0 ")), 0)[0] == 0
+    assert struct.unpack_from("<H", bytes.fromhex(out[6].removeprefix("e0 ")), 0)[0] == 1
+
+    # Fast 460800 baud pacing: 20 ms minimum interval (50 fps).
+    out_fast = h6072_script(
+        core, *up, "baudrate 460800",
+        "submit_solid 10 0 0 0 0 500", "poll",
+        "t 1019", "submit_solid 30 0 0 0 0 500", "poll",
+        "t 1020", "poll",
+    )
+    assert out_fast[4] == "e0 none"
+    f2 = bytes.fromhex(out_fast[5].removeprefix("e0 "))
+    assert struct.unpack_from("<HH", f2, 0) == (1, 500)
+
+    # Stop emits one lease-0 frame, then nothing; on_controller_released skips spurious stop.
+    out_stop = h6072_script(core, *up, "submit_solid 10 0 0 0 0 0", "poll", "t 1050", "stop", "poll", "t 1100", "poll")
+    stop_frame = bytes.fromhex(out_stop[3].removeprefix("e0 "))
+    assert struct.unpack_from("<HH", stop_frame, 0) == (1, 0)
+    assert out_stop[4] == "e0 none"
+
+    out_rel = h6072_script(core, *up, "submit_solid 10 0 0 0 0 0", "poll", "released", "t 1050", "stop", "poll")
+    assert out_rel[-1] == "e0 none"
+
+
+def test_h6072_razer_upsampling_and_lan_override(core) -> None:
+    up = ["restart", "probe", "e3 " + H6072_PATCHED_E3]
+
+    # 1 point fills all 132 pixels.
+    out1 = h6072_script(core, *up, "razer " + razer_b0([(11, 22, 33)], gradient=0).hex())
+    px1 = bytes.fromhex(out1[1].removeprefix("pixels "))
+    assert len(px1) == 396 and px1 == bytes([11, 22, 33]) * 132
+
+    # 2 points stepped (gradient=0): first 66 pixels color 0, last 66 pixels color 1.
+    out2s = h6072_script(core, *up, "razer " + razer_b0([(0, 0, 0), (131, 200, 100)], gradient=0).hex())
+    px2s = bytes.fromhex(out2s[1].removeprefix("pixels "))
+    assert px2s[: 66 * 3] == bytes([0, 0, 0]) * 66
+    assert px2s[66 * 3 :] == bytes([131, 200, 100]) * 66
+
+    # 2 points blended (gradient=1): exact endpoints + monotonic smooth ramp across all 132 pixels.
+    out2g = h6072_script(core, *up, "razer " + razer_b0([(0, 0, 0), (131, 0, 255)], gradient=1).hex())
+    px2g = bytes.fromhex(out2g[1].removeprefix("pixels "))
+    assert px2g[:3] == bytes([0, 0, 0])
+    assert px2g[-3:] == bytes([131, 0, 255])
+    # Red channel ramps 0..131 in exact 1-per-pixel steps.
+    assert [px2g[i * 3] for i in range(132)] == list(range(132))
+
+    # Full 132-point packet copies 1:1.
+    pts132 = [(i, (i * 2) & 0xFF, 255 - i) for i in range(132)]
+    pkt132 = razer_b0(pts132, gradient=1)
+    out132 = h6072_script(core, *up, "razer " + pkt132.hex())
+    px132 = bytes.fromhex(out132[1].removeprefix("pixels "))
+    assert px132 == b"".join(bytes(c) for c in pts132)
+
+    # LAN translate_write accepts 132-point B0 with razer_max_override=132 (patched), refuses without (stock).
+    msg132 = json.dumps(razer_message(pkt132))
+    assert core("lan", msg132, "h6072") == [f"reject {REJECT_RAZER}"]
+    assert core("lan", msg132, "h6072", "132") == ["frame 30 " + pkt132.hex().upper()]
+
+    # Non-B0 packets are rejected by razer_to_h6072_stream.
+    assert h6072_script(core, *up, "razer " + razer_packet(0xB1, b"\x00").hex())[-1] == "razer invalid"
+
+
+def test_h6072_e5_rf_key_decoding(core) -> None:
+    # Refused on stock and on H60B0 (caps=0x07 lacks RF_PUSH bit 0x10).
+    assert h6072_script(core, "e5 07") == ["rf refused"]
+    assert h6072_script(core, "restart", "probe", "e3 " + PATCHED_E3, "e5 07")[-1] == "rf refused"
+
+    # All 7 known keys + unknown hex + repeated presses increment seq monotonically.
+    keys = [
+        ("07", "power", 0x07),
+        ("01", "brightness_up", 0x01),
+        ("01", "brightness_up", 0x01),
+        ("19", "brightness_down", 0x19),
+        ("0F", "cooler", 0x0F),
+        ("1A", "warmer", 0x1A),
+        ("0C", "color_cycle", 0x0C),
+        ("09", "music_cycle", 0x09),
+        ("2A", "0x2A", 0x2A),
+    ]
+    cmds = ["restart", "probe", "e3 " + H6072_PATCHED_E3] + [f"e5 {hx}" for hx, _, _ in keys] + ["e5 00", "e5 0701"]
+    out = h6072_script(core, *cmds)
+    assert out[0] == "e3 accepted"
+    for idx, (_, name, code) in enumerate(keys, start=1):
+        ev = json.loads(out[idx].removeprefix("rf "))
+        assert ev == {"key": name, "code": code, "seq": idx}
+    assert out[-2:] == ["rf refused", "rf refused"]
+
+
+def test_h6072_e4_baud_manager_state_machine(core) -> None:
+    # Disabled (fast_baud=0) or stock/H60B0 (no BAUD_SWITCH cap) never sends E4.
+    assert h6072_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "bcfg 0", "bpoll 1")[-1] == "bpoll NONE BASE 115200"
+    assert h6072_script(core, "restart", "probe", "e3 " + PATCHED_E3, "bcfg 460800", "bpoll 1")[-1] == "bpoll NONE BASE 115200"
+
+    # Happy path: switch up to 460800 (idx 0x0A), keepalive at +500 ms, idle drop back to 115200 (idx 0x08).
+    up = ["restart", "probe", "e3 " + H6072_PATCHED_E3, "bcfg 460800", "t 1000"]
+    out = h6072_script(
+        core, *up,
+        "bpoll 0",                  # idle -> stay BASE
+        "bpoll 1",                  # stream starts -> SEND_E4 0A
+        "bsent",
+        "t 1010", "be4 0A",         # controller ACK -> FAST 460800
+        "t 1400", "bpoll 1",        # active streaming, < 500 ms -> NONE
+        "t 1510", "bpoll 1",        # +500 ms -> SEND_KEEPALIVE (E3)
+        "t 1515", "brx",            # controller replied -> RX fresh
+        "t 1700", "bpoll 0",        # stream stopped -> start idle timer
+        "t 2199", "bpoll 0",        # < 500 ms idle -> stay FAST (and +500 ms keepalive fires)
+        "t 2200", "bpoll 0",        # 500 ms idle -> SEND_E4 08
+        "bsent",
+        "t 2205", "be4 08",         # controller ACK -> BASE 115200
+    )
+    assert out[1:] == [
+        "bpoll NONE BASE 115200",
+        "bpoll SEND_E4 SWITCHING_UP 115200 0A",
+        "be4 handled FAST apply=460800 cur=460800",
+        "bpoll NONE FAST 460800",
+        "bpoll SEND_KEEPALIVE FAST 460800",
+        "bpoll NONE FAST 460800",
+        "bpoll SEND_KEEPALIVE FAST 460800",
+        "bpoll SEND_E4 SWITCHING_DOWN 460800 08",
+        "be4 handled BASE apply=115200 cur=115200",
+    ]
+
+    # One missed keepalive reply survives cleanly: 500 ms keepalive interval fits 2 round-trips inside 1500 ms silence cap.
+    out_drop1 = h6072_script(
+        core, *up,
+        "bpoll 1", "bsent", "t 1010", "be4 0A",
+        "t 1510", "bpoll 1",        # 1st keepalive sent (imagine lost: no brx)
+        "t 2010", "bpoll 1",        # 2nd keepalive sent at +1000 ms (still < 1500 ms silence)
+        "t 2020", "brx",            # 2nd keepalive reply arrives -> RX liveness refreshed
+        "t 2510", "bpoll 1",        # stays FAST (would have reverted at 2510 without 2nd keepalive!)
+    )
+    assert out_drop1[3:] == [
+        "bpoll SEND_KEEPALIVE FAST 460800",
+        "bpoll SEND_KEEPALIVE FAST 460800",
+        "bpoll SEND_KEEPALIVE FAST 460800",
+    ]
+
+    # Silence fail-safe: in FAST with no RX for 1500 ms -> reverts locally to 115200 BEFORE controller's 2000 ms timeout.
+    out_sil = h6072_script(
+        core, *up,
+        "bpoll 1", "bsent", "t 1010", "be4 0A",
+        "t 2509", "bpoll 1",
+        "t 2510", "bpoll 1",        # 1500 ms since last RX -> APPLY_BAUD 115200
+        "t 3000", "bpoll 1",        # inside 5000 ms cooldown -> stays BASE
+        "t 7510", "bpoll 1",        # after 5000 ms cooldown -> retries SEND_E4 0A
+    )
+    assert out_sil[3:] == [
+        "bpoll SEND_KEEPALIVE FAST 460800",
+        "bpoll APPLY_BAUD BASE 115200",
+        "bpoll NONE BASE 115200",
+        "bpoll SEND_E4 SWITCHING_UP 115200 0A",
+    ]
+
+    # E4 NACK (0xFF) or timeout (300 ms after tx) falls back to BASE with cooldown.
+    out_nack = h6072_script(core, *up, "bpoll 1", "bsent", "t 1010", "be4 FF", "t 1100", "bpoll 1")
+    assert out_nack[2:] == ["be4 handled BASE apply=0 cur=115200", "bpoll NONE BASE 115200"]
+
+    out_tmo = h6072_script(core, *up, "bpoll 1", "bsent", "t 1300", "bpoll 1", "t 1400", "bpoll 1")
+    assert out_tmo[2:] == ["bpoll NONE BASE 115200", "bpoll NONE BASE 115200"]
+
+    # SWITCHING_DOWN ACK lost -> local revert after 200 ms.
+    out_down_tmo = h6072_script(
+        core, *up,
+        "bpoll 1", "bsent", "t 1010", "be4 0A",
+        "t 1100", "bpoll 0", "t 1600", "bpoll 0", "bsent",
+        "t 1799", "bpoll 0",
+        "t 1800", "bpoll 0",
+    )
+    assert out_down_tmo[-2:] == ["bpoll NONE SWITCHING_DOWN 460800", "bpoll APPLY_BAUD BASE 115200"]
+
+    # Unsent E4 (!e4_sent_) queue-stall fallback timeout (500 ms) in SWITCHING_UP and SWITCHING_DOWN:
+    # prevents any deadlock if E4 is ever dropped or delayed in the TX queue.
+    out_up_unsent = h6072_script(
+        core, *up,
+        "bpoll 1",                  # SEND_E4 0A, no bsent!
+        "t 1499", "bpoll 1",        # < 500 ms -> still SWITCHING_UP
+        "t 1500", "bpoll 1",        # >= 500 ms -> aborts cleanly to BASE 115200 with cooldown
+        "t 2000", "bpoll 1",        # still in cooldown -> stays BASE
+    )
+    assert out_up_unsent[1:] == [
+        "bpoll SEND_E4 SWITCHING_UP 115200 0A",
+        "bpoll NONE SWITCHING_UP 115200",
+        "bpoll NONE BASE 115200",
+        "bpoll NONE BASE 115200",
+    ]
+
+    out_down_unsent = h6072_script(
+        core, *up,
+        "bpoll 1", "bsent", "t 1010", "be4 0A",
+        "t 1100", "bpoll 0",        # idle starts
+        "t 1600", "bpoll 0",        # SEND_E4 08 (SWITCHING_DOWN), no bsent!
+        "t 2099", "bpoll 0",        # < 500 ms -> still SWITCHING_DOWN at 460800
+        "t 2100", "bpoll 0",        # >= 500 ms -> APPLY_BAUD reverts locally to BASE 115200!
+    )
+    assert out_down_unsent[-3:] == [
+        "bpoll SEND_E4 SWITCHING_DOWN 460800 08",
+        "bpoll NONE SWITCHING_DOWN 460800",
+        "bpoll APPLY_BAUD BASE 115200",
+    ]

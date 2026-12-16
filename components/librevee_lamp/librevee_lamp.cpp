@@ -10,6 +10,10 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#ifdef USE_LIBRETINY
+#include "esphome/components/uart/uart_component_libretiny.h"
+#include <Serial.h>
+#endif
 
 namespace esphome {
 namespace librevee_lamp {
@@ -36,6 +40,10 @@ void LibreveeLamp::setup() {
     this->wifi_hard_ = this->profile_->wifi_hard;
   this->handshake_.start(this->profile_, this->boot_ms_);
   this->planner_.set_lease(this->stream_lease_ms_);
+  this->h6072_planner_.set_lease(this->stream_lease_ms_);
+  this->h6072_planner_.set_min_interval_ms(
+      core::H6072StreamPlanner::min_interval_for_baud(core::BaudManager::BASE_BAUD));
+  this->baud_.configure(this->fast_baud_);
   if (this->link_ok_bs_ != nullptr)
     this->link_ok_bs_->publish_state(false);
   if (this->flash_ts_ != nullptr && this->flash_.configured())
@@ -65,11 +73,12 @@ void LibreveeLamp::dump_config() {
                 "  Patched controller probe (E3): %s\n"
                 "  Razer over direct frames when patched: %s\n"
                 "  Stream lease: %" PRIu32 " ms\n"
+                "  Fast UART baud (E4): %" PRIu32 " (0 = off)\n"
                 "  Flash backup: %s\n"
                 "  Payload logging: %s",
                 this->profile_->sku, YESNO(this->boot_handshake_), YESNO(this->answer_requests_),
                 this->wifi_hard_.c_str(), this->wifi_soft_.c_str(), this->state_poll_ms_, lan_str,
-                YESNO(this->probe_patched_), YESNO(this->razer_direct_), this->stream_lease_ms_,
+                YESNO(this->probe_patched_), YESNO(this->razer_direct_), this->stream_lease_ms_, this->fast_baud_,
                 this->flash_.configured() ? "configured" : "off", this->log_payloads_ ? "ON (private)" : "off");
 }
 
@@ -161,6 +170,7 @@ void LibreveeLamp::handle_frame_(uint8_t cmd, const uint8_t *p, size_t len, uint
   using namespace core;
   this->have_frame_ = true;
   this->request_pending_ = false;
+  this->baud_.on_rx(now);
   ESP_LOGV(TAG, "RX %02X len=%u", cmd, static_cast<unsigned>(len));
   this->log_payload_("RX", cmd, p, len);
 
@@ -230,7 +240,7 @@ void LibreveeLamp::handle_frame_(uint8_t cmd, const uint8_t *p, size_t len, uint
                static_cast<unsigned>(len));
       break;
     default:
-      if (this->probe_patched_ && this->on_patch_frame_(cmd, p, len))
+      if (this->probe_patched_ && this->on_patch_frame_(cmd, p, len, now))
         break;
       this->stats_.rx_unknown++;
       this->stats_.last_unknown_cmd = cmd;
@@ -253,7 +263,10 @@ void LibreveeLamp::on_identity_(const uint8_t *p, size_t len) {
       this->identity_conflict_ = true;
       this->gate_.reset();
       this->planner_.reset();
+      this->h6072_planner_.reset();
       this->mic_.reset();
+      if (this->baud_.force_base(millis()))
+        this->apply_uart_baud_(core::BaudManager::BASE_BAUD);
       ESP_LOGE(TAG, "Controller identity changed; LAN writes stay blocked until reboot");
     }
     return;
@@ -279,8 +292,10 @@ void LibreveeLamp::on_state_(uint8_t cmd, const uint8_t *p, size_t len, uint32_t
   }
   if (this->light_.valid) {
     this->state_ms_ = now;
-    if (!this->light_.on)
+    if (!this->light_.on) {
       this->planner_.stop();
+      this->h6072_planner_.stop();
+    }
     if (cmd == core::RX_STATE && this->profile_->zones)
       this->on_zones_(p, len);
     this->publish_light_();
@@ -427,7 +442,7 @@ void LibreveeLamp::send_epoch_() {
 #endif
 }
 
-void LibreveeLamp::queue_(uint8_t cmd, std::vector<uint8_t> payload, bool latest_wins) {
+bool LibreveeLamp::queue_(uint8_t cmd, std::vector<uint8_t> payload, bool latest_wins, bool priority) {
   if (latest_wins && !this->tx_.empty()) {
     // Razer data frames: only the newest unsent B0 packet matters.
     core::Outgoing &last = this->tx_.back();
@@ -436,28 +451,54 @@ void LibreveeLamp::queue_(uint8_t cmd, std::vector<uint8_t> payload, bool latest
     if (same) {
       this->tx_bytes_ = this->tx_bytes_ - last.payload.size() + payload.size();
       last.payload = std::move(payload);
-      return;
+      return true;
     }
   }
-  if (this->tx_.size() >= TX_QUEUE_MAX_ITEMS || this->tx_bytes_ + payload.size() > TX_QUEUE_MAX_BYTES) {
+  bool full = this->tx_.size() >= TX_QUEUE_MAX_ITEMS || this->tx_bytes_ + payload.size() > TX_QUEUE_MAX_BYTES;
+  if (full && priority) {
+    // Priority control frames (E4 baud switch, fast-baud E3 keepalive): first evict any expendable
+    // queued E0 stream frame, and allow up to 2 reserved control slots so bursty traffic can never
+    // drop a baud transition or keepalive.
+    for (auto it = this->tx_.begin(); it != this->tx_.end(); ++it) {
+      if (it->cmd == core::TX_E_STREAM) {
+        this->tx_bytes_ -= it->payload.size();
+        this->tx_.erase(it);
+        break;
+      }
+    }
+    full = this->tx_.size() >= TX_QUEUE_MAX_ITEMS + 2 ||
+           this->tx_bytes_ + payload.size() > TX_QUEUE_MAX_BYTES + 64;
+  }
+  if (full) {
     this->stats_.tx_dropped++;
     ESP_LOGW(TAG, "Controller TX queue full; dropped 0x%02X", cmd);
-    return;
+    return false;
   }
   core::Outgoing o;
   o.cmd = cmd;
   this->tx_bytes_ += payload.size();
   o.payload = std::move(payload);
   this->tx_.push_back(std::move(o));
+  return true;
 }
 
 void LibreveeLamp::process_tx_(uint32_t now) {
-  if (this->tx_.empty() || now - this->last_tx_ms_ < TX_SPACING_MS)
+  if (this->tx_.empty())
+    return;
+  // Hold non-E4 traffic while waiting for the controller's E4 ACK and UART baud switch.
+  if (this->baud_.is_switching() && this->baud_.e4_tx_sent())
     return;
   core::Outgoing &o = this->tx_.front();
+  uint32_t spacing = TX_SPACING_MS;
+  if (o.cmd == core::TX_E_STREAM && o.payload.size() == core::H6072_STREAM_PAYLOAD_LEN)
+    spacing = this->h6072_planner_.min_interval_ms();
+  if (now - this->last_tx_ms_ < spacing)
+    return;
   size_t n = core::build_frame(o.cmd, o.payload.data(), o.payload.size(), this->tx_buf_, sizeof(this->tx_buf_));
   if (n != 0) {
     this->write_array(this->tx_buf_, n);
+    if (o.cmd == core::TXRX_E_BAUD)
+      this->baud_.on_e4_tx_sent(millis());
     this->stats_.tx_frames++;
     ESP_LOGV(TAG, "TX %02X len=%u", o.cmd, static_cast<unsigned>(o.payload.size()));
     this->log_payload_("TX", o.cmd, o.payload.data(), o.payload.size());
@@ -625,7 +666,9 @@ void LibreveeLamp::lan_handle_(const uint8_t *data, size_t len, const struct soc
         return;
       }
       std::vector<Outgoing> frames;
-      if (translate_write(req, frames, *this->profile_) != Reject::NONE) {
+      uint8_t razer_max =
+          (req.cmd == LanCmd::RAZER && this->razer_direct_ && this->is_h6072_stream_()) ? core::H6072_NUM_PIXELS : 0;
+      if (translate_write(req, frames, *this->profile_, razer_max) != Reject::NONE) {
         this->stats_.lan_rejected++;
         return;
       }
@@ -688,7 +731,8 @@ void LibreveeLamp::publish_light_() {
     std::string pt = core::base64_encode(this->pt_blob_.empty() ? FALLBACK : this->pt_blob_.data(),
                                          this->pt_blob_.empty() ? sizeof(FALLBACK) : this->pt_blob_.size());
     char jbuf[512];
-    size_t n = core::format_state_json(jbuf, sizeof(jbuf), this->light_, pt);
+    size_t n = core::format_state_json(jbuf, sizeof(jbuf), this->light_, pt, this->gate_.patched(), this->gate_.caps(),
+                                       this->gate_.num_pixels());
     if (n != 0 && this->last_state_json_ != jbuf) {
       this->last_state_json_.assign(jbuf, n);
       this->state_json_ts_->publish_state(this->last_state_json_);
@@ -764,7 +808,8 @@ bool LibreveeLamp::send_colorwc(int32_t r, int32_t g, int32_t b, int32_t kelvin)
   req.has_kelvin = true;
   req.kelvin = kelvin;
   std::vector<core::Outgoing> frames;
-  if (core::translate_write(req, frames, *this->profile_) != core::Reject::NONE) {
+  uint8_t razer_max = (this->razer_direct_ && this->is_h6072_stream_()) ? core::H6072_NUM_PIXELS : 0;
+  if (core::translate_write(req, frames, *this->profile_, razer_max) != core::Reject::NONE) {
     this->stats_.api_rejected++;
     return false;
   }
@@ -783,7 +828,8 @@ bool LibreveeLamp::send_pt_real(const std::vector<std::string> &commands) {
   req.has_command = true;
   req.command = commands;
   std::vector<core::Outgoing> frames;
-  if (core::translate_write(req, frames, *this->profile_) != core::Reject::NONE) {
+  uint8_t razer_max = (this->razer_direct_ && this->is_h6072_stream_()) ? core::H6072_NUM_PIXELS : 0;
+  if (core::translate_write(req, frames, *this->profile_, razer_max) != core::Reject::NONE) {
     this->stats_.api_rejected++;
     return false;
   }
@@ -802,7 +848,8 @@ bool LibreveeLamp::send_razer(const std::string &pt_b64) {
   req.has_pt = true;
   req.pt = pt_b64;
   std::vector<core::Outgoing> frames;
-  if (core::translate_write(req, frames, *this->profile_) != core::Reject::NONE) {
+  uint8_t razer_max = (this->razer_direct_ && this->is_h6072_stream_()) ? core::H6072_NUM_PIXELS : 0;
+  if (core::translate_write(req, frames, *this->profile_, razer_max) != core::Reject::NONE) {
     this->stats_.api_rejected++;
     return false;
   }
@@ -875,7 +922,10 @@ void LibreveeLamp::on_link_change_(bool ok, uint32_t now) {
   // A controller that was gone may have reset or been swapped: nothing about it is known any more.
   // An open stream lease lapses by itself, and the microphone is off after every controller reset.
   this->planner_.reset();
+  this->h6072_planner_.reset();
   this->mic_.reset();
+  if (!ok && this->baud_.force_base(now))
+    this->apply_uart_baud_(core::BaudManager::BASE_BAUD);
   if (ok)
     this->gate_.restart(now);
   else
@@ -890,11 +940,34 @@ void LibreveeLamp::run_patch_(uint32_t now) {
     this->queue_(core::TXRX_E_PROBE, {});
   }
   std::vector<uint8_t> payload;
+  bool want_fast = this->is_h6072_stream_() && this->h6072_planner_.active_or_pending();
+  switch (this->baud_.poll(this->gate_, now, want_fast, payload)) {
+    case core::BaudManager::Action::SEND_E4:
+      if (!this->queue_(core::TXRX_E_BAUD, std::move(payload), false, true)) {
+        if (this->baud_.force_base(now))
+          this->apply_uart_baud_(core::BaudManager::BASE_BAUD);
+      }
+      break;
+    case core::BaudManager::Action::SEND_KEEPALIVE:
+      this->queue_(core::TXRX_E_PROBE, {}, false, true);
+      break;
+    case core::BaudManager::Action::APPLY_BAUD:
+      this->apply_uart_baud_(this->baud_.current_baud());
+      break;
+    case core::BaudManager::Action::NONE:
+      break;
+  }
+  payload.clear();
   if (this->mic_.poll(this->gate_, now, payload))
     this->queue_(core::TXRX_E_MIC_CONTROL, std::move(payload));
   payload.clear();
-  if (this->planner_.poll(this->gate_, now, payload))
-    this->queue_(core::TX_E_STREAM, std::move(payload), true);
+  if (!this->baud_.is_switching()) {
+    if (this->h6072_planner_.poll(this->gate_, now, payload))
+      this->queue_(core::TX_E_STREAM, std::move(payload), true);
+    payload.clear();
+    if (this->planner_.poll(this->gate_, now, payload))
+      this->queue_(core::TX_E_STREAM, std::move(payload), true);
+  }
 
   // The switch is the user's choice. If the controller turns out to be stock, or never confirms,
   // drop it back to off instead of showing a state that is not true.
@@ -909,18 +982,28 @@ void LibreveeLamp::run_patch_(uint32_t now) {
   this->publish_patch_(now);
 }
 
-bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len) {
+bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len, uint32_t now) {
   switch (cmd) {
-    case core::TXRX_E_PROBE:
+    case core::TXRX_E_PROBE: {
+      bool was_patched = this->gate_.patched();
+      uint8_t old_caps = this->gate_.caps();
+      uint8_t old_px = this->gate_.num_pixels();
       if (this->gate_.on_probe_reply(p, len)) {
-        ESP_LOGI(TAG, "Patched controller: protocol %u, patch %u, capabilities 0x%02X, lease limit %u ms",
-                 this->gate_.protocol(), this->gate_.patch_id(), this->gate_.caps(), this->gate_.max_lease_ms());
+        if (!was_patched || old_caps != this->gate_.caps() || old_px != this->gate_.num_pixels()) {
+          ESP_LOGI(TAG,
+                   "Patched controller: protocol %u, patch %u, capabilities 0x%02X, lease limit %u ms, pixels %u",
+                   this->gate_.protocol(), this->gate_.patch_id(), this->gate_.caps(), this->gate_.max_lease_ms(),
+                   this->gate_.num_pixels());
+          if (this->light_.valid)
+            this->publish_light_();
+        }
       } else {
         this->stats_.rx_ignored++;
         ESP_LOGW(TAG, "Controller answered E3 with an unusable reply (%u B); E-commands stay off",
                  static_cast<unsigned>(len));
       }
       return true;
+    }
     case core::TXRX_E_MIC_CONTROL:
       if (this->mic_.on_reply(this->gate_, p, len)) {
         ESP_LOGI(TAG, "Microphone reports %s (controller limit %u/s)", this->mic_.confirmed() ? "on" : "off",
@@ -939,9 +1022,66 @@ bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len) {
         this->stats_.rx_ignored++;
       return true;
     }
+    case core::TXRX_E_BAUD: {
+      uint32_t new_baud = 0;
+      if (this->baud_.on_reply(this->gate_, p, len, now, new_baud)) {
+        if (new_baud != 0)
+          this->apply_uart_baud_(new_baud);
+      } else {
+        this->stats_.rx_ignored++;
+      }
+      return true;
+    }
+    case core::RX_E_RF_KEY: {
+      core::RfKeyEvent ev;
+      if (core::decode_rf_key(this->gate_, p, len, this->rf_seq_, ev)) {
+        // Controller already released any active E0 lease when an RF remote key was pressed.
+        this->h6072_planner_.on_controller_released();
+        this->publish_rf_event_(ev);
+      } else {
+        this->stats_.rx_ignored++;
+      }
+      return true;
+    }
     default:
       return false;
   }
+}
+
+void LibreveeLamp::publish_rf_event_(const core::RfKeyEvent &ev) {
+  ESP_LOGI(TAG, "RF remote key: %s (0x%02X, seq %" PRIu32 ")", ev.name, ev.code, ev.seq);
+  if (this->rf_key_ts_ != nullptr)
+    this->rf_key_ts_->publish_state(ev.name);
+  if (this->rf_event_ts_ != nullptr) {
+    char jbuf[96];
+    if (core::format_rf_event_json(jbuf, sizeof(jbuf), ev) != 0)
+      this->rf_event_ts_->publish_state(jbuf);
+  }
+}
+
+bool LibreveeLamp::apply_uart_baud_(uint32_t baud) {
+  this->h6072_planner_.set_min_interval_ms(core::H6072StreamPlanner::min_interval_for_baud(baud));
+#ifdef USE_LIBRETINY
+  auto *lt_uart = static_cast<uart::LibreTinyUARTComponent *>(this->parent_);
+  if (lt_uart == nullptr || lt_uart->get_hw_serial_number() < 0 || lt_uart->get_hw_serial() == nullptr)
+    return false;
+  this->flush();
+  delayMicroseconds(200);
+  auto *ser = static_cast<SerialClass *>(lt_uart->get_hw_serial());
+  ser->configure(baud, lt_uart->get_config());
+  {
+    InterruptLock lock;
+    uint8_t dummy = 0;
+    while (this->available() > 0 && this->read_byte(&dummy)) {
+    }
+  }
+  this->parser_.reset();
+  ESP_LOGI(TAG, "Controller UART0 switched to %" PRIu32 " baud", baud);
+  return true;
+#else
+  (void) baud;
+  return false;
+#endif
 }
 
 void LibreveeLamp::publish_microphone_(uint8_t level, uint8_t peak, bool beat) {
@@ -969,15 +1109,21 @@ void LibreveeLamp::publish_patch_(uint32_t now) {
     case State::STOCK:
       snprintf(text, sizeof(text), "stock (no E3 answer): E-commands off");
       break;
-    case State::PATCHED:
+    case State::PATCHED: {
+      uint32_t s_sent = this->is_h6072_stream_() ? this->h6072_planner_.sent() : this->planner_.sent();
+      uint32_t s_stop = this->is_h6072_stream_() ? this->h6072_planner_.stops() : this->planner_.stops();
+      uint32_t s_drop = this->is_h6072_stream_() ? this->h6072_planner_.coalesced() : this->planner_.coalesced();
+      uint32_t s_rej = this->is_h6072_stream_()
+                           ? (this->h6072_planner_.rejected_stock() + this->h6072_planner_.rejected_not_ready())
+                           : (this->planner_.rejected_stock() + this->planner_.rejected_not_ready());
       snprintf(text, sizeof(text),
-               "patched protocol %u id %u caps 0x%02X lease %u ms | stream %" PRIu32 " stop %" PRIu32 " drop %" PRIu32
-               " rej %" PRIu32 " | mic %s",
-               this->gate_.protocol(), this->gate_.patch_id(), this->gate_.caps(), this->gate_.max_lease_ms(),
-               this->planner_.sent(), this->planner_.stops(), this->planner_.coalesced(),
-               this->planner_.rejected_stock() + this->planner_.rejected_not_ready(),
+               "patched proto %u id %u caps 0x%02X px %u lease %u ms baud %" PRIu32 " | stream %" PRIu32
+               " stop %" PRIu32 " drop %" PRIu32 " rej %" PRIu32 " | mic %s",
+               this->gate_.protocol(), this->gate_.patch_id(), this->gate_.caps(), this->gate_.num_pixels(),
+               this->gate_.max_lease_ms(), this->baud_.current_baud(), s_sent, s_stop, s_drop, s_rej,
                this->mic_.confirmed() ? "on" : "off");
       break;
+    }
   }
   if (this->last_patch_ != text) {
     this->last_patch_ = text;
@@ -1019,21 +1165,72 @@ bool LibreveeLamp::stream_frame(const std::vector<int32_t> &ring, int32_t ripple
   return this->submit_stream_(f);
 }
 
-void LibreveeLamp::stream_stop() { this->planner_.stop(); }
+bool LibreveeLamp::submit_h6072_stream_(const core::H6072StreamFrame &f, uint16_t lease_override) {
+  if (this->h6072_planner_.submit(this->gate_, this->stream_ready_(), f, lease_override) ==
+      core::H6072StreamPlanner::Submit::ACCEPTED)
+    return true;
+  uint32_t now = millis();
+  if (now - this->last_stream_warn_ms_ >= 10000) {
+    this->last_stream_warn_ms_ = now;
+    ESP_LOGW(TAG, "H6072 stream frame refused: %s",
+             this->is_h6072_stream_() ? "lamp not ready or off" : "controller is not H6072 Patch 2");
+  }
+  return false;
+}
+
+bool LibreveeLamp::stream_frame_h6072(const std::string &pixels_b64, int32_t ww, int32_t cw, int32_t lease_ms) {
+  if (lease_ms == 0) {
+    if (!this->is_h6072_stream_()) {
+      this->stats_.api_rejected++;
+      return false;
+    }
+    this->stream_stop();
+    return true;
+  }
+  if (ww < 0 || ww > core::H6072_WHITE_CH_CAP || cw < 0 || cw > core::H6072_WHITE_CH_CAP || lease_ms < -1 ||
+      lease_ms > 1000) {
+    this->stats_.api_rejected++;
+    ESP_LOGW(TAG, "stream_h6072: ww/cw must be 0..2399 and lease_ms -1..1000; frame ignored");
+    return false;
+  }
+  core::H6072StreamFrame f;
+  int decoded = core::base64_decode(pixels_b64, f.pixels, core::H6072_RGB_BYTES);
+  if (decoded != static_cast<int>(core::H6072_RGB_BYTES)) {
+    this->stats_.api_rejected++;
+    ESP_LOGW(TAG, "stream_h6072: pixels_b64 must decode to exactly 396 bytes (got %d); frame ignored", decoded);
+    return false;
+  }
+  f.ww = static_cast<uint16_t>(ww);
+  f.cw = static_cast<uint16_t>(cw);
+  uint16_t lease_override = lease_ms > 0 ? static_cast<uint16_t>(lease_ms) : 0;
+  return this->submit_h6072_stream_(f, lease_override);
+}
+
+void LibreveeLamp::stream_stop() {
+  this->planner_.stop();
+  this->h6072_planner_.stop();
+}
 
 void LibreveeLamp::lan_razer_direct_(const std::vector<uint8_t> &packet) {
-  // On a patched controller, LAN razer packets drive the ring through E0 instead of the stock
-  // stream mode: B0 colours become a frame, B1 exit ends the lease, B3 has nothing to ask.
+  // On a patched controller, LAN razer packets drive the LEDs through E0 instead of the stock
+  // stream mode: B0 colours become an E0 frame (132-pixel on H6072, 8-ring on H60B0), B1 exit
+  // ends the lease with lease_ms = 0, and B3 has nothing to ask.
   switch (packet[3]) {
     case core::RAZER_B0: {
-      core::StreamFrame f;
-      if (core::razer_to_stream(packet.data(), packet.size(), *this->profile_, f))
-        this->submit_stream_(f);
+      if (this->is_h6072_stream_()) {
+        core::H6072StreamFrame f;
+        if (core::razer_to_h6072_stream(packet.data(), packet.size(), f))
+          this->submit_h6072_stream_(f);
+      } else {
+        core::StreamFrame f;
+        if (core::razer_to_stream(packet.data(), packet.size(), *this->profile_, f))
+          this->submit_stream_(f);
+      }
       break;
     }
     case core::RAZER_B1:
       if (packet[4] == 0)
-        this->planner_.stop();
+        this->stream_stop();
       break;
     default:
       break;
@@ -1064,6 +1261,23 @@ void LibreveeLamp::on_shutdown() {
       this->write_array(this->tx_buf_, n);
       this->flush();
     }
+  }
+  this->h6072_planner_.stop();
+  payload.clear();
+  if (this->h6072_planner_.poll(this->gate_, millis() + core::H6072StreamPlanner::MIN_INTERVAL_SLOW_MS, payload)) {
+    size_t n = core::build_frame(core::TX_E_STREAM, payload.data(), payload.size(), this->tx_buf_, sizeof(this->tx_buf_));
+    if (n != 0) {
+      this->write_array(this->tx_buf_, n);
+      this->flush();
+    }
+  }
+  if (this->baud_.current_baud() != core::BaudManager::BASE_BAUD) {
+    uint8_t base_idx = core::BaudManager::BASE_IDX;
+    size_t n = core::build_frame(core::TXRX_E_BAUD, &base_idx, 1, this->tx_buf_, sizeof(this->tx_buf_));
+    if (n != 0)
+      this->write_array(this->tx_buf_, n);
+    this->baud_.force_base(millis());
+    this->apply_uart_baud_(core::BaudManager::BASE_BAUD);
   }
 }
 

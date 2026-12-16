@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.util.color import color_temperature_to_rgb
@@ -36,7 +36,10 @@ from .const import (
     TRANSPORT_ESPHOME,
     TRANSPORT_LAN,
 )
-from .esphome_transport import EsphomeLampTransport
+from .esphome_transport import (
+    H6072_WHITE_CH_CAP,
+    EsphomeLampTransport,
+)
 from .lan import (
     LanClient,
     LanDevice,
@@ -57,7 +60,75 @@ SAVE_DELAY_S = 1.0
 STATUS_GRACE_S = 0.5
 REDISCOVER_INTERVAL_S = 60.0
 SIDE_SEGMENTS = 8
+H6072_NUM_PIXELS = 132
+PATCH_CAP_STREAM = 0x01
+PATCH_CAP_MIC = 0x02
+PATCH_CAP_EFFECT_GATE = 0x04
+PATCH_CAP_BAUD_SWITCH = 0x08
+PATCH_CAP_RF_PUSH = 0x10
+EVENT_RF_REMOTE = "librevee_rf_remote"
 Rgb = tuple[int, int, int]
+
+
+def upsample_pixels(
+    colors: list[Rgb],
+    *,
+    count: int = H6072_NUM_PIXELS,
+    gradient: bool = True,
+) -> bytes:
+    """Expand 1..count RGB triples into `count * 3` RGB bytes (smoothly blended or hard bands)."""
+    n = len(colors)
+    if n < 1 or n > count:
+        raise ValueError(f"Expected 1..{count} RGB colors, got {n}")
+    clean: list[Rgb] = []
+    for c in colors:
+        if not isinstance(c, (list, tuple)) or len(c) != 3:
+            raise ValueError(f"Each RGB color must be a 3-item sequence, got {c!r}")
+        clean.append(
+            (
+                max(0, min(255, int(c[0]))),
+                max(0, min(255, int(c[1]))),
+                max(0, min(255, int(c[2]))),
+            )
+        )
+    buf = bytearray(count * 3)
+    if n == 1:
+        r, g, b = clean[0]
+        for i in range(count):
+            off = i * 3
+            buf[off] = r
+            buf[off + 1] = g
+            buf[off + 2] = b
+        return bytes(buf)
+    if n == count:
+        for i, (r, g, b) in enumerate(clean):
+            off = i * 3
+            buf[off] = r
+            buf[off + 1] = g
+            buf[off + 2] = b
+        return bytes(buf)
+    if gradient:
+        denom = count - 1
+        span = n - 1
+        for i in range(count):
+            pos = (i * span) / denom
+            lo = int(pos)
+            hi = min(span, lo + 1)
+            frac = pos - lo
+            c0 = clean[lo]
+            c1 = clean[hi]
+            off = i * 3
+            buf[off] = round(c0[0] + (c1[0] - c0[0]) * frac)
+            buf[off + 1] = round(c0[1] + (c1[1] - c0[1]) * frac)
+            buf[off + 2] = round(c0[2] + (c1[2] - c0[2]) * frac)
+        return bytes(buf)
+    for i in range(count):
+        r, g, b = clean[(i * n) // count]
+        off = i * 3
+        buf[off] = r
+        buf[off + 1] = g
+        buf[off + 2] = b
+    return bytes(buf)
 
 
 def approx_rgb(kelvin: int) -> Rgb:
@@ -229,6 +300,16 @@ class LibreveeLamp:
             hass, STORE_VERSION, f"librevee.lamp_{device_id.replace(':', '').lower()}"
         )
         self.reported: dict[str, Any] = {}
+        self.controller_patched: bool = False
+        self.controller_patch_caps: int = 0
+        self.controller_num_pixels: int | None = None
+        self.last_rf_key: str | None = None
+        self.last_rf_code: int | None = None
+        self.microphone_enabled: bool | None = None
+        self.microphone_level: int | None = None
+        self.microphone_peak: int | None = None
+        self.microphone_beat: bool | None = None
+        self.primary_entity_id: str | None = None
         self.preview = LampPreview(self)
         self.signal = f"{SIGNAL_LAMP_UPDATE}_{device_id}"
         self._lan: LanLamp | EsphomeLampTransport
@@ -246,6 +327,8 @@ class LibreveeLamp:
                 on_connected=self._handle_connected,
                 on_seen=self._handle_seen,
                 on_pt_reply=self._handle_pt_reply,
+                on_rf_event=self._handle_rf_event,
+                on_microphone=self._handle_microphone,
                 **(esphome_kwargs or {}),
             )
         else:
@@ -365,6 +448,28 @@ class LibreveeLamp:
     @callback
     def _handle_status(self, data: dict[str, Any]) -> None:
         self.reported = data
+        if "patched" in data or isinstance(self._lan, EsphomeLampTransport):
+            patched = bool(data.get("patched", False))
+            self.controller_patched = patched
+            if patched:
+                try:
+                    self.controller_patch_caps = int(data.get("patch_caps") or 0)
+                except (TypeError, ValueError):
+                    self.controller_patch_caps = 0
+                try:
+                    num_px = int(data.get("num_pixels") or 0)
+                except (TypeError, ValueError):
+                    num_px = 0
+                self.controller_num_pixels = num_px if num_px > 0 else None
+            else:
+                self.controller_patch_caps = 0
+                self.controller_num_pixels = None
+                self.microphone_enabled = None
+                self.microphone_level = None
+                self.microphone_peak = None
+                self.microphone_beat = None
+                self.last_rf_key = None
+                self.last_rf_code = None
         s = self.state
         loop = asyncio.get_running_loop()
         recent = self._lan.last_command_at
@@ -392,6 +497,10 @@ class LibreveeLamp:
 
     @callback
     def _handle_connected(self, connected: bool) -> None:
+        if not connected:
+            self.microphone_level = None
+            self.microphone_peak = None
+            self.microphone_beat = None
         async_dispatcher_send(self.hass, self.signal)
         if not connected:
             self._ensure_rediscovery()
@@ -1240,6 +1349,147 @@ class LibreveeLamp:
         }
         self._lan.send_frames([frame], key="sleep")
         self.commit()
+
+    @callback
+    def _handle_rf_event(self, payload: dict[str, Any]) -> None:
+        """Record an E5 RF remote button press and fire the `librevee_rf_remote` HA bus event."""
+        key = str(payload.get("key") or "").strip()
+        if not key:
+            return
+        code = int(payload.get("code") or 0)
+        seq = int(payload.get("seq") or 0)
+        self.last_rf_key = key
+        self.last_rf_code = code
+        self.hass.bus.async_fire(
+            EVENT_RF_REMOTE,
+            {
+                "entity_id": self.primary_entity_id,
+                "device_id": self.device_id,
+                "name": self.name,
+                "key": key,
+                "code": code,
+                "seq": seq,
+            },
+        )
+        async_dispatcher_send(self.hass, self.signal)
+
+    @callback
+    def _handle_microphone(self, update: dict[str, Any]) -> None:
+        """Track live opt-in hardware microphone state/levels from a patched controller."""
+        changed = False
+        if "enabled" in update:
+            enabled = bool(update["enabled"])
+            if self.microphone_enabled != enabled:
+                self.microphone_enabled = enabled
+                changed = True
+            if not enabled and (
+                self.microphone_level != 0
+                or self.microphone_peak != 0
+                or self.microphone_beat is not False
+            ):
+                self.microphone_level = 0
+                self.microphone_peak = 0
+                self.microphone_beat = False
+                changed = True
+        if "level" in update and self.microphone_level != update["level"]:
+            self.microphone_level = update["level"]
+            changed = True
+        if "peak" in update and self.microphone_peak != update["peak"]:
+            self.microphone_peak = update["peak"]
+            changed = True
+        if "beat" in update and self.microphone_beat != update["beat"]:
+            self.microphone_beat = update["beat"]
+            changed = True
+        if changed:
+            async_dispatcher_send(self.hass, self.signal)
+
+    async def async_set_microphone(self, enabled: bool) -> None:
+        """Toggle the opt-in hardware microphone on a patched lamp."""
+        if not isinstance(self._lan, EsphomeLampTransport):
+            raise HomeAssistantError(
+                f"{self.name} requires the Librevee ESPHome connection for hardware microphone control"
+            )
+        if not self.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        if not self.controller_patched or not (self.controller_patch_caps & PATCH_CAP_MIC):
+            raise HomeAssistantError(
+                f"{self.name} is not running patched controller firmware with microphone support"
+            )
+        if not self._lan.has_microphone_switch:
+            raise HomeAssistantError(
+                f"{self.name} ESPHome firmware does not expose a microphone switch"
+            )
+        try:
+            await self._lan.async_set_microphone(bool(enabled))
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(f"Could not set microphone on {self.name}: {err}") from err
+        self._handle_microphone({"enabled": bool(enabled)})
+
+    async def async_stream_pixels(
+        self,
+        colors: list[Rgb],
+        *,
+        gradient: bool = True,
+        warm_white: int = 0,
+        cold_white: int = 0,
+        lease_ms: int = 300,
+    ) -> None:
+        """Stream a 132-LED RGB + dual-white PWM frame to a patched H6072 controller."""
+        if not isinstance(self._lan, EsphomeLampTransport):
+            raise HomeAssistantError(
+                f"{self.name} requires the Librevee ESPHome connection for direct pixel streaming"
+            )
+        if not self.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        if not self.controller_patched or not (self.controller_patch_caps & PATCH_CAP_STREAM):
+            raise HomeAssistantError(
+                f"{self.name} is not running patched controller firmware with pixel streaming"
+            )
+        if not self._lan.has_stream_h6072:
+            raise HomeAssistantError(
+                f"{self.name} ESPHome firmware does not expose lamp_stream_h6072"
+            )
+        ww_pct = int(warm_white)
+        cw_pct = int(cold_white)
+        lease = int(lease_ms)
+        if not (0 <= ww_pct <= 100 and 0 <= cw_pct <= 100):
+            raise ServiceValidationError("warm_white and cold_white must be between 0 and 100")
+        if not (50 <= lease <= 1000):
+            raise ServiceValidationError("lease_ms must be between 50 and 1000")
+        try:
+            pixels_rgb = upsample_pixels(colors, count=H6072_NUM_PIXELS, gradient=bool(gradient))
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+        self._user_action()
+        ww_pwm = round(ww_pct * H6072_WHITE_CH_CAP / 100)
+        cw_pwm = round(cw_pct * H6072_WHITE_CH_CAP / 100)
+        try:
+            await self._lan.async_stream_h6072(
+                pixels_rgb, ww=ww_pwm, cw=cw_pwm, lease_ms=lease
+            )
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(f"Could not stream pixels to {self.name}: {err}") from err
+
+    async def async_stop_stream(self) -> None:
+        """Immediately release an active E0 pixel stream lease on a patched lamp."""
+        if not isinstance(self._lan, EsphomeLampTransport):
+            raise HomeAssistantError(
+                f"{self.name} requires the Librevee ESPHome connection for direct pixel streaming"
+            )
+        if not self.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        if not self.controller_patched or not (self.controller_patch_caps & PATCH_CAP_STREAM):
+            raise HomeAssistantError(
+                f"{self.name} is not running patched controller firmware with pixel streaming"
+            )
+        if not self._lan.has_stream_stop:
+            raise HomeAssistantError(
+                f"{self.name} ESPHome firmware does not expose lamp_stream_stop"
+            )
+        try:
+            await self._lan.async_stop_stream()
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(f"Could not stop pixel stream on {self.name}: {err}") from err
 
     # -- gradient (segment blend `33 A3 <0|1>`) -----------------------------------------
 
