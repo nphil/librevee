@@ -2,7 +2,7 @@
 
 Research checkpoint, 2026-12-15. The light controller drives the LEDs, motor and buttons. The [Wi-Fi module](esphome-lamps.md) is a separate computer. Evidence includes the H60B0 1.00.15 application, Freqchip documentation, app classes, a private read-only controller flash and ROM backup, and offline simulation. **Observed** in a file or emulator does not mean installed on hardware. **Inferred** claims need independent confirmation.
 
-**Status update (2026-12-16):** Custom **`BootGuard + Patch 2`** controller firmware is now **live and healthy on BOTH lamps** (H6072 Lyra `v5` on Bank B, `0x73000 = 0xFC`; H60B0 Uplighter `v3` on Bank B, `0xD1000 = 0xFC`), with untouched golden stock images permanently anchored on Bank A (`2.04.10` `v4` on H6072; `1.00.15` `v2` on H60B0). See **§16–§17** below for the final live-verified architecture, safety guards, and BLE OTA uploaders (`tools/controller_ota_h6072.py`, `tools/controller_ota_h60b0.py`). Sections 1–15 preserve the original reverse-engineering evidence.
+**Status update (2026-12-16):** Custom **`BootGuard + Patch 2`** controller firmware is now **live and healthy on BOTH lamps** (H6072 Lyra `v7` on Bank B, `0x73000..0x73001 = fc fc`; H60B0 Uplighter `v3` on Bank B, `0xD1000 = 0xFC`), with untouched golden stock images permanently anchored on Bank A (`2.04.10` `v6` on H6072; `1.00.15` `v2` on H60B0). See **§16–§17** below for the final live-verified architecture, safety guards, and BLE OTA uploaders (`tools/controller_ota_h6072.py`, `tools/controller_ota_h60b0.py`). Sections 1–15 preserve the original reverse-engineering evidence.
 
 Detailed hardware and command maps stay in [`h60b0-light-controller.md`](h60b0-light-controller.md); this document is the plan built on them.
 
