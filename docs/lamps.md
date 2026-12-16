@@ -97,6 +97,8 @@ Each service runs **once per lamp**, however many of its lights are targeted (fo
 | `set_sleep` | `enabled`, `start_brightness`, `duration_minutes` | On-lamp Sleep Fade routine (`33 11`, model-specific layout for H6072 and H60B0). Also inside **Routines & lamp settings** |
 | `sync_hardware` | *(none)* | ESPHome lamps only: queries read-only `AA` frames (`AA A3`, `AA 11`, `AA 12`, plus `AA BA 01` and `AA A5 1..3` on H6072) and updates state from `pt_reply` |
 | `set_microphone` | `enabled` (`true`/`false`) | Patched ESPHome lamps only: toggles opt-in hardware microphone reports (`E2`/`E1`). Also inside the Light Card under **Routines & lamp settings → Custom firmware** |
+| `set_motor` | `mode` (`stock`/`forward`/`reverse`/`pendulum`), `speed_hz` (`15–180`), `osc_period_s` (`2–60`) | Patched H60B0 ESPHome lamps only: direct ripple projector motor control (`E6`, including reverse, pendulum auto-oscillate, and ultra-slow `15–49 Hz` drift) without interrupting active streams. Also inside the Light Card on the Light tab and Studio |
+| `set_power_budget` | `percent` (`100–150`) | Patched H60B0 ESPHome lamps only: opt-in combined 3-zone power budget (`E7`, default `100%` matching stock 24 W PSU; raises combined cap up to `150%` for upgraded power supplies while keeping every individual zone `<= 100%` of its stock hardware ceiling). Also inside **Routines & lamp settings → Custom firmware** |
 | `stream_pixels` | `colors` (1–132 `[r, g, b]` triples), `gradient` (default `true`), `warm_white` (`0–100%`), `cold_white` (`0–100%`), `lease_ms` (`50–1000`, default `300`) | Patched H6072 ESPHome lamps only: streams a 132-LED RGB + dual-white PWM frame over `E0`. Fewer than 132 colours are smoothly upsampled across all 132 LEDs (or divided into crisp bands when `gradient: false`) |
 | `stop_stream` | *(none)* | Patched ESPHome lamps only: immediately releases an active `E0` pixel stream lease and restores normal lighting mode |
 | `send_frames` | `frames` (hex list) | Advanced: send raw frames, paced and batched. A frame is 20 bytes; up to 19 bytes are padded and get the XOR checksum added |
@@ -105,7 +107,8 @@ Each service runs **once per lamp**, however many of its lights are targeted (fo
 
 | Event | Payload fields | Fires when |
 | --- | --- | --- |
-| `librevee_rf_remote` | `entity_id`, `device_id`, `name`, `key`, `code`, `seq` | Each physical RF remote button press pushed over `E5` (`power`, `brightness_up`, `brightness_down`, `cooler`, `warmer`, `color_cycle`, `music_cycle`, or hex code). Initial cached state on connect/reconnect is skipped; repeated presses of the same button carry a new `seq` and always fire. |
+| `librevee_rf_remote` | `entity_id`, `device_id`, `name`, `key`, `code`, `seq` | Patched H6072: each physical RF remote button press pushed over `E5` (`power`, `brightness_up`, `brightness_down`, `cooler`, `warmer`, `color_cycle`, `music_cycle`, or hex code). Initial cached state on connect/reconnect is skipped; repeated presses of the same button carry a new `seq` and always fire. |
+| `librevee_button` | `entity_id`, `device_id`, `name`, `button`, `event`, `btn_id`, `event_id`, `seq` | Patched H60B0: each physical `PB1`/`PB5` button gesture pushed over `E5` (14 gestures: click, double, hold, release, multi-press). Also hands back control immediately by stopping any active stream or preview. |
 
 ## Verified and unverified
 

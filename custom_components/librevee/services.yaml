@@ -284,3 +284,49 @@ stop_stream:
     entity:
       integration: librevee
       domain: light
+
+set_motor:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    mode:
+      required: true
+      default: stock
+      selector:
+        select:
+          options:
+            - stock
+            - forward
+            - reverse
+            - pendulum
+    speed_hz:
+      example: 40
+      selector:
+        number:
+          min: 0
+          max: 180
+          unit_of_measurement: Hz
+    osc_period_s:
+      default: 6
+      selector:
+        number:
+          min: 3
+          max: 60
+          unit_of_measurement: s
+
+set_power_budget:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    percent:
+      required: true
+      default: 100
+      selector:
+        number:
+          min: 100
+          max: 150
+          unit_of_measurement: "%"

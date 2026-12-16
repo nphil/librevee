@@ -30,8 +30,16 @@ DIRECTIONS = ("cw", "ccw", "up", "down")
 PART_ORDER = ("body", "projector", "base")
 ROLES = ("dominant", "secondary", "accent", "highlight")
 MIN_BRIGHTNESS = 5  # the look must stay visible
+H60B0_HD_MIN_BRIGHTNESS = 2  # patched H60B0 2% night-light floor
 NIGHT_BRIGHTNESS = 40  # at night nothing is blinding
 NIGHT_MAX_KELVIN = 4000
+MOTOR_MODES = ("stock", "forward", "reverse", "pendulum")
+_MOTOR_MODE_ALIASES = {"fwd": "forward", "rev": "reverse", "oscillate": "pendulum", "osc": "pendulum"}
+MOTOR_FREQ_MIN = 15
+MOTOR_FREQ_MAX = 180
+MOTOR_OSC_MIN_S = 3
+MOTOR_OSC_MAX_S = 60
+MOTOR_OSC_DEFAULT_S = 6
 # Lit parts of an H60B0 may be any two of three. Preferred pairs, best first.
 PAIR_PREFERENCE = (("body", "projector"), ("body", "base"), ("projector", "base"))
 RIPPLE_SPEED = {"calm": 12, "medium": 30, "lively": 55}
@@ -158,6 +166,38 @@ def _clean_stops(raw_stops: object, limit: int = 16) -> list[dict[str, Any]]:
     return out
 
 
+def _clean_motor(raw: object) -> tuple[dict[str, Any] | None, bool]:
+    """Validate optional H60B0 Patch 2 motor spec `{mode, freq_hz, osc_period_s}`."""
+    if not isinstance(raw, dict):
+        return None, False
+    clamped = False
+    raw_mode = raw.get("mode")
+    if isinstance(raw_mode, str):
+        m = _MOTOR_MODE_ALIASES.get(raw_mode.strip().lower(), raw_mode.strip().lower())
+    elif isinstance(raw_mode, int) and not isinstance(raw_mode, bool):
+        m = MOTOR_MODES[raw_mode] if 0 <= raw_mode < len(MOTOR_MODES) else ""
+    else:
+        m = ""
+    if m not in MOTOR_MODES:
+        m = "stock"
+        clamped = True
+    raw_freq = raw.get("freq_hz") if "freq_hz" in raw else raw.get("speed_hz")
+    freq_in = _int(raw_freq, 0 if m == "stock" else 40)
+    if freq_in <= 0:
+        freq = 0
+        if freq_in < 0:
+            clamped = True
+    else:
+        freq = int(_clamp(freq_in, MOTOR_FREQ_MIN, MOTOR_FREQ_MAX))
+        if freq != freq_in:
+            clamped = True
+    osc_in = _int(raw.get("osc_period_s"), MOTOR_OSC_DEFAULT_S)
+    osc = int(_clamp(osc_in, MOTOR_OSC_MIN_S, MOTOR_OSC_MAX_S))
+    if osc != osc_in:
+        clamped = True
+    return {"mode": m, "freq_hz": freq, "osc_period_s": osc}, clamped
+
+
 def derive_spec(
     *,
     name: str,
@@ -172,6 +212,8 @@ def derive_spec(
     motion: str = "none",
     hd: bool = False,
     white_blend: dict[str, int] | None = None,
+    ripple_white_blend: dict[str, int] | None = None,
+    motor: dict[str, Any] | None = None,
     stops: list[dict[str, Any]] | None = None,
     smooth: bool | None = None,
     speed: int | None = None,
@@ -201,16 +243,36 @@ def derive_spec(
     }
     if "projector" in caps:
         accent = indices[-1] if len(indices) > 1 else 0
-        parts["projector"] = {
-            "on": energy != "calm",
-            "look": {"type": "solid", "colors": [accent]},
-            "motion": {"type": "ripple", "speed": RIPPLE_SPEED.get(energy, 30)},
-        }
-        parts["base"] = {
-            "on": energy == "calm",
-            "look": {"type": "white", "colors": [_warm_index(entries)]},
-            "motion": {"type": "none"},
-        }
+        if hd and sku == "H60B0":
+            # Patched H60B0 blends all 3 zones simultaneously via 35-byte E0 streaming.
+            has_bottom_white = bool(
+                white_blend
+                and (
+                    _int(white_blend.get("warm_white"), 0) > 0
+                    or _int(white_blend.get("cold_white"), 0) > 0
+                )
+            )
+            parts["projector"] = {
+                "on": True,
+                "look": {"type": "solid", "colors": [accent]},
+                "motion": {"type": "ripple", "speed": RIPPLE_SPEED.get(energy, 30)},
+            }
+            parts["base"] = {
+                "on": has_bottom_white or energy == "calm",
+                "look": {"type": "white", "colors": [_warm_index(entries)]},
+                "motion": {"type": "none"},
+            }
+        else:
+            parts["projector"] = {
+                "on": energy != "calm",
+                "look": {"type": "solid", "colors": [accent]},
+                "motion": {"type": "ripple", "speed": RIPPLE_SPEED.get(energy, 30)},
+            }
+            parts["base"] = {
+                "on": energy == "calm",
+                "look": {"type": "white", "colors": [_warm_index(entries)]},
+                "motion": {"type": "none"},
+            }
     out: dict[str, Any] = {
         "v": SPEC_VERSION,
         "name": name,
@@ -229,6 +291,16 @@ def derive_spec(
                 "warm_white": int(_clamp(_int(white_blend.get("warm_white"), 0), 0, 100)),
                 "cold_white": int(_clamp(_int(white_blend.get("cold_white"), 0), 0, 100)),
             }
+        if sku == "H60B0":
+            if ripple_white_blend is not None:
+                out["ripple_white_blend"] = {
+                    "warm_white": int(_clamp(_int(ripple_white_blend.get("warm_white"), 0), 0, 100)),
+                    "cold_white": int(_clamp(_int(ripple_white_blend.get("cold_white"), 0), 0, 100)),
+                }
+            if motor is not None:
+                clean_m, _ = _clean_motor(motor)
+                if clean_m is not None:
+                    out["motor"] = clean_m
         if stops:
             cleaned = _clean_stops(stops)
             if cleaned:
@@ -276,7 +348,8 @@ def validate_spec(
     _assign_roles(entries)
 
     brightness = _int(raw.get("brightness_pct"), 80)
-    clean_brightness = int(_clamp(brightness, MIN_BRIGHTNESS, NIGHT_BRIGHTNESS if night else 100))
+    min_bri = H60B0_HD_MIN_BRIGHTNESS if (hd and sku == "H60B0") else MIN_BRIGHTNESS
+    clean_brightness = int(_clamp(brightness, min_bri, NIGHT_BRIGHTNESS if night else 100))
     if clean_brightness != brightness:
         report["clamped"].append("brightness_pct")
 
@@ -329,7 +402,7 @@ def validate_spec(
             "look": {"type": "gradient", "colors": list(range(len(entries))), "spread": "along"},
             "motion": {"type": "none"},
         }
-    if len(caps) > 1:
+    if len(caps) > 1 and not (hd and sku == "H60B0"):
         lit = [p for p in PART_ORDER if parts.get(p, {}).get("on")]
         keep = lit_pair(lit)
         for p in lit:
@@ -360,6 +433,23 @@ def validate_spec(
             if ww != ww_in or cw != cw_in:
                 report["clamped"].append("white_blend")
             spec["white_blend"] = {"warm_white": ww, "cold_white": cw}
+        if sku == "H60B0":
+            raw_rwb = raw.get("ripple_white_blend")
+            if isinstance(raw_rwb, dict):
+                rww_in = _int(raw_rwb.get("warm_white"), 0)
+                rcw_in = _int(raw_rwb.get("cold_white"), 0)
+                rww = int(_clamp(rww_in, 0, 100))
+                rcw_cap = NIGHT_MAX_COLD_WHITE if night else 100
+                rcw = int(_clamp(rcw_in, 0, rcw_cap))
+                if rww != rww_in or rcw != rcw_in:
+                    report["clamped"].append("ripple_white_blend")
+                spec["ripple_white_blend"] = {"warm_white": rww, "cold_white": rcw}
+            if isinstance(raw.get("motor"), dict):
+                clean_m, m_clamped = _clean_motor(raw["motor"])
+                if clean_m is not None:
+                    spec["motor"] = clean_m
+                    if m_clamped:
+                        report["clamped"].append("motor")
         if "stops" in raw and isinstance(raw.get("stops"), list):
             cleaned_stops = _clean_stops(raw["stops"])
             if cleaned_stops:
@@ -372,13 +462,21 @@ def validate_spec(
             _int(raw_wb.get("warm_white"), 0) > 0 or _int(raw_wb.get("cold_white"), 0) > 0
         ):
             report["dropped"].append("white_blend (this lamp cannot blend RGB and white)")
+        raw_rwb = raw.get("ripple_white_blend")
+        if isinstance(raw_rwb, dict) and (
+            _int(raw_rwb.get("warm_white"), 0) > 0 or _int(raw_rwb.get("cold_white"), 0) > 0
+        ):
+            report["dropped"].append("ripple_white_blend (requires patched H60B0 firmware)")
+        raw_m = raw.get("motor")
+        if isinstance(raw_m, dict) and str(raw_m.get("mode") or "stock").lower() != "stock":
+            report["dropped"].append("motor (requires patched H60B0 firmware)")
     return spec, report
 
 
 # -- what the language model is asked for ---------------------------------------------------
 
 
-def llm_schema(*, hd: bool = False) -> dict[str, Any]:
+def llm_schema(*, hd: bool = False, sku: str = "H6072") -> dict[str, Any]:
     """JSON schema of the small structure a model fills in (everything else is derived)."""
     if not hd:
         return {
@@ -400,63 +498,94 @@ def llm_schema(*, hd: bool = False) -> dict[str, Any]:
             "required": ["name", "reason", "palette", "layout", "energy", "motion", "brightness_pct"],
             "additionalProperties": False,
         }
-    return {
-        "type": "object",
-        "properties": {
-            "name": {"type": "string", "maxLength": 40},
-            "reason": {"type": "string", "maxLength": 90},
-            "palette": {
-                "type": "array",
-                "items": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
-                "minItems": 2,
-                "maxItems": 5,
+    props: dict[str, Any] = {
+        "name": {"type": "string", "maxLength": 40},
+        "reason": {"type": "string", "maxLength": 90},
+        "palette": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+            "minItems": 2,
+            "maxItems": 5,
+        },
+        "layout": {"type": "string", "enum": list(LAYOUTS)},
+        "energy": {"type": "string", "enum": list(ENERGIES)},
+        "motion": {"type": "string", "enum": list(HD_MODEL_MOTIONS)},
+        "brightness_pct": {
+            "type": "integer",
+            "minimum": H60B0_HD_MIN_BRIGHTNESS if sku == "H60B0" else MIN_BRIGHTNESS,
+            "maximum": 100,
+        },
+        "white_blend": {
+            "type": "object",
+            "properties": {
+                "warm_white": {"type": "integer", "minimum": 0, "maximum": 100},
+                "cold_white": {"type": "integer", "minimum": 0, "maximum": 100},
             },
-            "layout": {"type": "string", "enum": list(LAYOUTS)},
-            "energy": {"type": "string", "enum": list(ENERGIES)},
-            "motion": {"type": "string", "enum": list(HD_MODEL_MOTIONS)},
-            "brightness_pct": {"type": "integer", "minimum": MIN_BRIGHTNESS, "maximum": 100},
-            "white_blend": {
+            "required": ["warm_white", "cold_white"],
+            "additionalProperties": False,
+        },
+        "stops": {
+            "type": "array",
+            "items": {
                 "type": "object",
                 "properties": {
-                    "warm_white": {"type": "integer", "minimum": 0, "maximum": 100},
-                    "cold_white": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "pos": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "color": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                        "minItems": 3,
+                        "maxItems": 3,
+                    },
                 },
-                "required": ["warm_white", "cold_white"],
+                "required": ["pos", "color"],
                 "additionalProperties": False,
             },
-            "stops": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "pos": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                        "color": {
-                            "type": "array",
-                            "items": {"type": "integer", "minimum": 0, "maximum": 255},
-                            "minItems": 3,
-                            "maxItems": 3,
-                        },
-                    },
-                    "required": ["pos", "color"],
-                    "additionalProperties": False,
-                },
-                "minItems": 0,
-                "maxItems": 12,
-            },
-            "smooth": {"type": "boolean"},
+            "minItems": 0,
+            "maxItems": 12,
         },
-        "required": [
-            "name",
-            "reason",
-            "palette",
-            "layout",
-            "energy",
-            "motion",
-            "brightness_pct",
-            "white_blend",
-            "stops",
-            "smooth",
-        ],
+        "smooth": {"type": "boolean"},
+    }
+    required = [
+        "name",
+        "reason",
+        "palette",
+        "layout",
+        "energy",
+        "motion",
+        "brightness_pct",
+        "white_blend",
+        "stops",
+        "smooth",
+    ]
+    if sku == "H60B0":
+        props["ripple_white_blend"] = {
+            "type": "object",
+            "properties": {
+                "warm_white": {"type": "integer", "minimum": 0, "maximum": 100},
+                "cold_white": {"type": "integer", "minimum": 0, "maximum": 100},
+            },
+            "required": ["warm_white", "cold_white"],
+            "additionalProperties": False,
+        }
+        props["motor"] = {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": list(MOTOR_MODES)},
+                "freq_hz": {"type": "integer", "minimum": 0, "maximum": MOTOR_FREQ_MAX},
+                "osc_period_s": {
+                    "type": "integer",
+                    "minimum": MOTOR_OSC_MIN_S,
+                    "maximum": MOTOR_OSC_MAX_S,
+                },
+            },
+            "required": ["mode", "freq_hz", "osc_period_s"],
+            "additionalProperties": False,
+        }
+        required.extend(["ripple_white_blend", "motor"])
+    return {
+        "type": "object",
+        "properties": props,
+        "required": required,
         "additionalProperties": False,
     }
 
@@ -478,6 +607,10 @@ def spec_from_model(
     layout = raw.get("layout") if raw.get("layout") in LAYOUTS else "gradient"
     energy = raw.get("energy") if raw.get("energy") in ENERGIES else "medium"
     white_blend = raw.get("white_blend") if isinstance(raw.get("white_blend"), dict) else None
+    ripple_white_blend = (
+        raw.get("ripple_white_blend") if isinstance(raw.get("ripple_white_blend"), dict) else None
+    )
+    motor = raw.get("motor") if isinstance(raw.get("motor"), dict) else None
     stops = raw.get("stops") if isinstance(raw.get("stops"), list) else None
     smooth = raw.get("smooth") if "smooth" in raw and raw["smooth"] is not None else None
     speed = _int(raw.get("speed"), 50) if "speed" in raw else None
@@ -493,6 +626,8 @@ def spec_from_model(
         motion=str(raw.get("motion") or "none"),
         hd=hd,
         white_blend=white_blend if hd else None,
+        ripple_white_blend=ripple_white_blend if (hd and sku == "H60B0") else None,
+        motor=motor if (hd and sku == "H60B0") else None,
         stops=stops if hd else None,
         smooth=smooth if hd else None,
         speed=speed if hd else None,

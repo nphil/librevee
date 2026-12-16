@@ -292,6 +292,34 @@
     "stop_stream": {
       "name": "Stop pixel stream",
       "description": "Immediately release an active pixel stream lease and restore normal lighting mode."
+    },
+    "set_motor": {
+      "name": "Set ripple motor",
+      "description": "Control the ceiling ripple motor on a patched H60B0 Uplighter (stock, forward, reverse, or pendulum with ultra-slow 15–180 Hz speed).",
+      "fields": {
+        "mode": {
+          "name": "Mode",
+          "description": "Motor direction mode: stock, forward, reverse, or pendulum (oscillating)."
+        },
+        "speed_hz": {
+          "name": "Speed (Hz)",
+          "description": "Stepper frequency: 0 to stop, or 15–180 Hz (lower is slower; 15–30 Hz gives ultra-slow drift)."
+        },
+        "osc_period_s": {
+          "name": "Pendulum period (s)",
+          "description": "Seconds per half-swing in pendulum mode (3–60 s)."
+        }
+      }
+    },
+    "set_power_budget": {
+      "name": "Set combined power budget",
+      "description": "Opt-in combined 3-zone power budget on a patched H60B0 Uplighter (100% factory 24 W limit up to 150% for a higher-rated 24 V PSU; resets to 100% on reboot).",
+      "fields": {
+        "percent": {
+          "name": "Power budget (%)",
+          "description": "Combined 3-zone budget from 100% (stock 24 W safe cap) to 150%."
+        }
+      }
     }
   },
   "issues": {

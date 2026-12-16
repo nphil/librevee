@@ -183,6 +183,8 @@ class PaletteManager:
             "boost_saturation": msg.get("boost_saturation", False),
             "warm_white": msg.get("warm_white", 0),
             "cold_white": msg.get("cold_white", 0),
+            "ripple_warm_white": msg.get("ripple_warm_white", 0),
+            "ripple_cold_white": msg.get("ripple_cold_white", 0),
         }
         motion = None if msg.get("motion", "static") in ("static", "still", "none") else {
             "type": msg["motion"], **{k: msg[k] for k in ("speed", "depth", "dir") if k in msg}

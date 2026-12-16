@@ -46,6 +46,17 @@ CONF_PIXELS_B64 = "pixels_b64"
 CONF_WW = "ww"
 CONF_CW = "cw"
 CONF_LEASE_MS = "lease_ms"
+CONF_RIPPLE_R = "ripple_r"
+CONF_RIPPLE_G = "ripple_g"
+CONF_RIPPLE_B = "ripple_b"
+CONF_RIPPLE_WW = "ripple_ww"
+CONF_RIPPLE_CW = "ripple_cw"
+CONF_BOTTOM_WW = "bottom_ww"
+CONF_BOTTOM_CW = "bottom_cw"
+CONF_MODE = "mode"
+CONF_FREQ_HZ = "freq_hz"
+CONF_OSC_PERIOD_S = "osc_period_s"
+CONF_PERCENT = "percent"
 
 MODELS = ("h6072", "h60b0")
 CONF_LOG_PAYLOADS = "log_payloads"
@@ -81,6 +92,11 @@ BootGuardComponent = librevee_lamp_ns.class_("BootGuardComponent", cg.Component)
 StreamAction = librevee_lamp_ns.class_("StreamAction", automation.Action, cg.Parented.template(LibreveeLamp))
 StreamStopAction = librevee_lamp_ns.class_("StreamStopAction", automation.Action, cg.Parented.template(LibreveeLamp))
 StreamH6072Action = librevee_lamp_ns.class_("StreamH6072Action", automation.Action, cg.Parented.template(LibreveeLamp))
+StreamH60B0Action = librevee_lamp_ns.class_("StreamH60B0Action", automation.Action, cg.Parented.template(LibreveeLamp))
+SetMotorAction = librevee_lamp_ns.class_("SetMotorAction", automation.Action, cg.Parented.template(LibreveeLamp))
+SetPowerBudgetAction = librevee_lamp_ns.class_(
+    "SetPowerBudgetAction", automation.Action, cg.Parented.template(LibreveeLamp)
+)
 TurnAction = librevee_lamp_ns.class_("TurnAction", automation.Action, cg.Parented.template(LibreveeLamp))
 BrightnessAction = librevee_lamp_ns.class_("BrightnessAction", automation.Action, cg.Parented.template(LibreveeLamp))
 ColorWcAction = librevee_lamp_ns.class_("ColorWcAction", automation.Action, cg.Parented.template(LibreveeLamp))
@@ -365,6 +381,78 @@ async def stream_h6072_to_code(config, action_id, template_arg, args):
     cg.add(var.set_pixels_b64(await cg.templatable(config[CONF_PIXELS_B64], args, cg.std_string)))
     for key in (CONF_WW, CONF_CW, CONF_LEASE_MS):
         cg.add(getattr(var, f"set_{key}")(await cg.templatable(config[key], args, cg.int32)))
+    return var
+
+
+STREAM_H60B0_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(LibreveeLamp),
+        cv.Required(CONF_PIXELS_B64): cv.templatable(cv.string),
+        cv.Optional(CONF_RIPPLE_R, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Optional(CONF_RIPPLE_G, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Optional(CONF_RIPPLE_B, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Optional(CONF_RIPPLE_WW, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Optional(CONF_RIPPLE_CW, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Optional(CONF_BOTTOM_WW, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Optional(CONF_BOTTOM_CW, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Optional(CONF_LEASE_MS, default=-1): cv.templatable(cv.int_range(min=-1, max=1000)),
+    }
+)
+
+
+@automation.register_action("librevee_lamp.stream_h60b0", StreamH60B0Action, STREAM_H60B0_SCHEMA, synchronous=True)
+async def stream_h60b0_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_pixels_b64(await cg.templatable(config[CONF_PIXELS_B64], args, cg.std_string)))
+    for key in (
+        CONF_RIPPLE_R,
+        CONF_RIPPLE_G,
+        CONF_RIPPLE_B,
+        CONF_RIPPLE_WW,
+        CONF_RIPPLE_CW,
+        CONF_BOTTOM_WW,
+        CONF_BOTTOM_CW,
+        CONF_LEASE_MS,
+    ):
+        cg.add(getattr(var, f"set_{key}")(await cg.templatable(config[key], args, cg.int32)))
+    return var
+
+
+SET_MOTOR_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(LibreveeLamp),
+        cv.Required(CONF_MODE): cv.templatable(cv.int_range(min=0, max=3)),
+        cv.Optional(CONF_FREQ_HZ, default=0): cv.templatable(cv.int_range(min=0, max=180)),
+        cv.Optional(CONF_OSC_PERIOD_S, default=10): cv.templatable(cv.int_range(min=0, max=60)),
+    }
+)
+
+
+@automation.register_action("librevee_lamp.set_motor", SetMotorAction, SET_MOTOR_SCHEMA, synchronous=True)
+async def set_motor_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    for key in (CONF_MODE, CONF_FREQ_HZ, CONF_OSC_PERIOD_S):
+        cg.add(getattr(var, f"set_{key}")(await cg.templatable(config[key], args, cg.int32)))
+    return var
+
+
+SET_POWER_BUDGET_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(LibreveeLamp),
+        cv.Required(CONF_PERCENT): cv.templatable(cv.int_range(min=100, max=150)),
+    }
+)
+
+
+@automation.register_action(
+    "librevee_lamp.set_power_budget", SetPowerBudgetAction, SET_POWER_BUDGET_SCHEMA, synchronous=True
+)
+async def set_power_budget_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_percent(await cg.templatable(config[CONF_PERCENT], args, cg.int32)))
     return var
 
 

@@ -81,7 +81,7 @@ class CardContractTest(unittest.TestCase):
 
     def test_patch2_custom_firmware_drawer_contract(self) -> None:
         """Patched controller controls stay inside Routines & lamp settings and stay hidden on stock."""
-        self.assertIn('const CARD_VERSION = "0.5.0";', CARD)
+        self.assertIn('const CARD_VERSION = "0.6.0";', CARD)
         self.assertIn("Boolean(a.controller_patched)", CARD)
         self.assertIn("isPatched && (hasMic || hasRf)", CARD)
         self.assertIn('_call("librevee", "set_microphone"', CARD)
@@ -144,4 +144,75 @@ class CardContractTest(unittest.TestCase):
         self.assertIn("renderObj.engine === \"stream\" && renderObj.stream_spec", CARD)
         # Stream items accepted by backend ITEM schema
         ITEM({"type": "stream", "name": "Test", "spec": {"stops": [{"pos": 0, "color": [255, 0, 0]}]}})
+
+    def test_patched_h60b0_uplighter_and_unlocked_explorer_contract(self) -> None:
+        """Patched H60B0 exposes motor, 3-zone stream, power budget, button events, and both lamps get Try unlocked features."""
+        # Strict gate on patched H60B0 (zero change on stock H60B0)
+        self.assertIn("Boolean(isUpl && a.controller_patched && Number(a.controller_num_pixels) === 8)", CARD)
+        # Motor & power budget services wired
+        self.assertIn('_call("librevee", "set_motor"', CARD)
+        self.assertIn('_call("librevee", "set_power_budget"', CARD)
+        for mode in ("stock", "forward", "reverse", "pendulum"):
+            self.assertIn(f'["{mode}",', CARD)
+        for cue in ("Ultra-slow drift", "Standard", "Fast"):
+            self.assertIn(cue, CARD)
+        # Custom firmware drawer on H60B0: pill, button press event, power budget safety note
+        self.assertIn("Custom Uplighter · 2% floor · 5-ch ripple", CARD)
+        self.assertIn("librevee_button", CARD)
+        self.assertIn("3-zone power budget", CARD)
+        self.assertIn("Default 100% (stock 24 W).", CARD)
+        # 3-zone white blend sliders
+        self.assertIn("Ripple projector white", CARD)
+        self.assertIn("Bottom downlight white", CARD)
+        # 1-tap Try unlocked features explorer for both patched H6072 and patched H60B0
+        self.assertIn("Try unlocked features", CARD)
+        for preset_name in (
+            "Single-LED comet",
+            "Aurora + warm white",
+            "Fireplace embers",
+            "Midnight rain",
+            "Sound-reactive bar",
+            "1% night-light",
+            "Ultra-slow reverse",
+            "Pendulum nebula",
+            "RGB + white ripple",
+            "All 3 zones cozy",
+            "Sound-reactive ceiling",
+            "2% night-light drift",
+        ):
+            self.assertIn(f'name: "{preset_name}"', CARD)
+
+    def test_patched_h60b0_stream_and_touch_regressions(self) -> None:
+        """Regression checks for active stream ring colors, power-budget drag hold, sound preset error path, live motor sync, and bottom CCT stream edits."""
+        # 1. Active H60B0 stream derives 8 ring colors from stream stops across stage, studio strip, seg edits and rearrange
+        self.assertIn("  _uplRingCols(v) {", CARD)
+        self.assertIn("sampleHdStops(stops, n > 1 ? i / denom : 0.5, smooth)", CARD)
+        stage_block = CARD[CARD.index("  _paintStage(v) {") : CARD.index("  _willTurnOff(key, zones) {")]
+        self.assertIn("const ringCols = this._uplRingCols(v);", stage_block)
+        self.assertIn("ringCols.forEach((col, i) => set(`--c${i}`, cssRgb(col.rgb)));", stage_block)
+        seg_col_block = CARD[CARD.index("  _segColour(rgb, kelvin) {") : CARD.index("  _segBrightness(pct) {")]
+        self.assertIn("const baseCols = this._uplRingCols(this._v);", seg_col_block)
+        paint_seg_block = CARD[CARD.index("  _paintSegments(pairs) {") : CARD.index("  _targetSegments() {")]
+        self.assertIn("const baseCols = this._uplRingCols(this._v);", paint_seg_block)
+        rearrange_block = CARD[CARD.index("  _rearrange(kind) {") : CARD.index("  _toggleSeg(i) {")]
+        self.assertIn("const segCols = this._uplRingCols(this._v);", rearrange_block)
+        # 2. Power budget slider sets optimistic hold on `input` (not just `change`) so touch drags never snap back
+        rt_in_block = CARD[CARD.index("  _onRoutineInput(inp, committed = false) {") : CARD.index("  async _sendPowerBudget(")]
+        self.assertIn("this._rtBudgetOpt = { val: pct, until: Date.now() + 1500 };", rt_in_block)
+        # 3. Sound-reactive unlocked preset resets UI on !micOk and re-checks offline after await
+        unlock_block = CARD[CARD.index("  async _playUnlockedPreset(id) {") : CARD.index("  // A tile per theme:")]
+        self.assertIn("if (this._v) this._update();", unlock_block)
+        self.assertIn("if (!this._v || this._v.offline) return;", unlock_block)
+        # 4. Hydrating Studio from active stream prefers live v.motorMode/motorFreq/motorOscS
+        hydrate_block = CARD[CARD.index("  _hdHydrate(raw, markDirty = false") : CARD.index("  _uplStreamSource(v) {")]
+        self.assertIn("const useLiveMotor = !markDirty && Boolean(v?.isHdUpl && v.supportsMotor", hydrate_block)
+        # 5. Studio Bottom layer CCT edits update stream warm_white/cold_white without killing stream, and _animFrame reflects whiteBlend in glowB
+        layer_col_block = CARD[CARD.index("  _layerColour(rgb, kelvin) {") : CARD.index("  _segEidCall(extra) {")]
+        self.assertIn('if (this._layer === "bottom" && kelvin != null)', layer_col_block)
+        self.assertIn("this._hdApplyThrottled();", layer_col_block)
+        anim_block = CARD[CARD.index("  _animFrame(k) {") : CARD.index("  _editLook(kind, name) {")]
+        self.assertIn("const botWash = wb ? hdWhiteBlendWash(wb.warm, wb.cold) : null;", anim_block)
+        self.assertIn("glowB = cssRgb(botWash.rgb, 0.34 * downStrength(botBri));", anim_block)
+
+
 

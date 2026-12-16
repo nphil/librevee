@@ -240,6 +240,35 @@ def _hd_white_blend(
     return {"warm_white": 0, "cold_white": 0}
 
 
+def _h60b0_hd_motor(
+    *,
+    prompt: str,
+    motion: str,
+    energy: str,
+    ctx: Context,
+) -> dict[str, Any]:
+    """Choose a tasteful H60B0 Patch 2 custom ripple motor profile for the rules engine."""
+    text = prompt.lower()
+    if any(w in text for w in ("pendulum", "sway", "oscillate", "wave", "ocean", "sea", "meditate", "zen")):
+        return {"mode": "pendulum", "freq_hz": 20 if ctx.night else 26, "osc_period_s": 10}
+    if any(w in text for w in ("reverse", "backward", "rain", "storm")):
+        return {"mode": "reverse", "freq_hz": 22 if ctx.night else 38, "osc_period_s": 6}
+    if motion in ("aurora", "breathe", "embers") or energy == "calm" or ctx.night:
+        return {"mode": "pendulum", "freq_hz": 20 if ctx.night else 28, "osc_period_s": 9}
+    if motion == "rain":
+        return {"mode": "reverse", "freq_hz": 36, "osc_period_s": 6}
+    if motion in ("prism", "comet", "chase", "sound") or energy == "lively":
+        return {"mode": "forward", "freq_hz": 75, "osc_period_s": 6}
+    return {"mode": "forward", "freq_hz": 42, "osc_period_s": 6}
+
+
+def _h60b0_hd_ripple_white(white_blend: dict[str, int], *, ctx: Context) -> dict[str, int]:
+    """Mirror a gentle warm/cool white sheen into the H60B0 5-channel ceiling ripple."""
+    ww = round(white_blend.get("warm_white", 0) * 0.75)
+    cw = 0 if ctx.night else round(white_blend.get("cold_white", 0) * 0.5)
+    return {"warm_white": max(0, min(100, ww)), "cold_white": max(0, min(100, cw))}
+
+
 def _hd_stops(palette: list[pal.Rgb]) -> list[dict[str, Any]]:
     """Build positioned stops from a palette (preserving endpoints with rich intermediate spacing)."""
     n = len(palette)
@@ -334,6 +363,12 @@ def generate(
             energy=energy,
             ctx=ctx,
         )
+        ripple_wb = _h60b0_hd_ripple_white(white_blend, ctx=ctx) if sku == "H60B0" else None
+        motor = (
+            _h60b0_hd_motor(prompt=prompt, motion=motion, energy=energy, ctx=ctx)
+            if sku == "H60B0"
+            else None
+        )
         return derive_spec(
             name=name,
             reason=reason,
@@ -347,6 +382,8 @@ def generate(
             speed=speed,
             hd=True,
             white_blend=white_blend,
+            ripple_white_blend=ripple_wb,
+            motor=motor,
             stops=_hd_stops(palette),
             smooth=layout != "bands",
         )
@@ -450,19 +487,52 @@ def _from_base(
             if "cooler" in text or "cool white" in text:
                 cw = min(100, cw + 15)
                 ww = max(0, ww - 10)
+        ripple_wb: dict[str, int] | None = None
+        motor: dict[str, Any] | None = None
+        if sku == "H60B0":
+            raw_rwb = (
+                base.get("ripple_white_blend")
+                if isinstance(base.get("ripple_white_blend"), dict)
+                else {}
+            )
+            rww = int(raw_rwb.get("warm_white") or 0)
+            rcw = int(raw_rwb.get("cold_white") or 0)
+            if mode == "refine":
+                if "warmer" in text or "warm white" in text:
+                    rww = min(100, rww + 12)
+                    rcw = max(0, rcw - 10)
+                if "cooler" in text or "cool white" in text:
+                    rcw = min(100, rcw + 12)
+                    rww = max(0, rww - 10)
+            ripple_wb = {"warm_white": rww, "cold_white": rcw}
+            raw_m = base.get("motor") if isinstance(base.get("motor"), dict) else None
+            motor = dict(raw_m) if raw_m else _h60b0_hd_motor(prompt=text, motion=motion, energy=energy, ctx=ctx)
+            if mode == "refine":
+                if "pendulum" in text or "oscillate" in text:
+                    motor["mode"] = "pendulum"
+                elif "reverse" in text:
+                    motor["mode"] = "reverse"
+                elif "forward" in text:
+                    motor["mode"] = "forward"
+                if any(w in text for w in ("calmer", "slower", "softer", "relax")):
+                    motor["freq_hz"] = max(15, int(motor.get("freq_hz") or 40) - 15)
+                if any(w in text for w in ("livelier", "faster", "energetic", "wilder")):
+                    motor["freq_hz"] = min(180, int(motor.get("freq_hz") or 40) + 20)
         return derive_spec(
             name=str(base.get("name") or "Variation")[:40],
             reason=("A close variation." if mode == "similar" else f"Adjusted: {refine.strip()}"[:90]),
             entries=_entries(colours),
             layout=layout,
             energy=energy,
-            brightness_pct=max(5, min(100, brightness)),
+            brightness_pct=max(2 if sku == "H60B0" else 5, min(100, brightness)),
             sku=sku,
             theme=base.get("theme"),
             motion=motion,
             speed=int(base_speed) if base_speed is not None else {"calm": 28, "medium": 48, "lively": 72}[energy],
             hd=True,
             white_blend={"warm_white": ww, "cold_white": cw},
+            ripple_white_blend=ripple_wb,
+            motor=motor,
             stops=_hd_stops(colours),
             smooth=base.get("smooth", layout != "bands"),
         )

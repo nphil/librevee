@@ -92,6 +92,7 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void set_boot_guard_text_sensor(text_sensor::TextSensor *s) { this->guard_ts_ = s; }
   void set_controller_patch_text_sensor(text_sensor::TextSensor *s) { this->patch_ts_ = s; }
   void set_rf_event_text_sensor(text_sensor::TextSensor *s) { this->rf_event_ts_ = s; }
+  void set_button_event_text_sensor(text_sensor::TextSensor *s) { this->button_event_ts_ = s; }
   void set_rf_remote_key_text_sensor(text_sensor::TextSensor *s) { this->rf_key_ts_ = s; }
   void set_microphone_level_sensor(sensor::Sensor *s) { this->mic_level_ = s; }
   void set_microphone_peak_sensor(sensor::Sensor *s) { this->mic_peak_ = s; }
@@ -122,6 +123,17 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   /// H6072 Patch 2 direct frame stream: base64 of 132 x RGB (396 B), warm/cold white PWM (0..2399),
   /// and optional lease_ms (-1 = default stream_lease, 0 = stop stream, 1..1000 = explicit lease).
   bool stream_frame_h6072(const std::string &pixels_b64, int32_t ww, int32_t cw, int32_t lease_ms);
+  /// H60B0 Patch 2 direct frame stream (35 B E0): base64 of 8 x RGB (24 B), PC6 ripple RGB (0..255),
+  /// PB7/PB6 ripple warm/cold white (0..255), PD1/PD0 bottom warm/cold white (0..255), and optional
+  /// lease_ms (-1..1000).
+  bool stream_frame_h60b0(const std::string &pixels_b64, int32_t ripple_r, int32_t ripple_g, int32_t ripple_b,
+                          int32_t ripple_ww, int32_t ripple_cw, int32_t bottom_ww, int32_t bottom_cw, int32_t lease_ms);
+  /// H60B0 Patch 2 ripple motor control (E6): mode (0=stock, 1=fwd, 2=rev, 3=oscillate), freq_hz
+  /// (0 or 15..180), osc_period_s (3..60). Strictly gated on `gate.motor_ctrl_ok()`.
+  bool send_motor(int32_t mode, int32_t freq_hz, int32_t osc_period_s);
+  /// H60B0 Patch 2 opt-in combined 3-zone power budget (E7): 100..150%. Boot default is always 100%;
+  /// never auto-raises above 100%. Strictly gated on `gate.power_budget_ok()`.
+  bool send_power_budget(int32_t percent);
   void stream_stop();
   /// H60B0 zone write (1 ripple, 2 side, 3 bottom); the lamp applies its two-of-three rule.
   bool set_zone(uint8_t zone, bool on);
@@ -179,11 +191,14 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   void publish_patch_(uint32_t now);
   void publish_microphone_(uint8_t level, uint8_t peak, bool beat);
   void publish_rf_event_(const core::RfKeyEvent &ev);
+  void publish_button_event_(const core::ButtonEvent &ev);
   bool stream_ready_() const;
   bool is_h6072_stream_() const {
     return this->gate_.stream_ok() && this->gate_.num_pixels() == core::H6072_NUM_PIXELS;
   }
+  bool is_h60b0_v2_stream_() const { return this->gate_.h60b0_stream_v2_ok(); }
   bool submit_stream_(const core::StreamFrame &f);
+  bool submit_h60b0_stream_v2_(const core::H60B0StreamFrameV2 &f, uint16_t lease_override = 0);
   bool submit_h6072_stream_(const core::H6072StreamFrame &f, uint16_t lease_override = 0);
   bool apply_uart_baud_(uint32_t baud);
   void lan_razer_direct_(const std::vector<uint8_t> &packet);
@@ -219,6 +234,7 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   BootGuardComponent *guard_{nullptr};
   text_sensor::TextSensor *patch_ts_{nullptr};
   text_sensor::TextSensor *rf_event_ts_{nullptr};
+  text_sensor::TextSensor *button_event_ts_{nullptr};
   text_sensor::TextSensor *rf_key_ts_{nullptr};
   sensor::Sensor *mic_level_{nullptr};
   sensor::Sensor *mic_peak_{nullptr};
@@ -264,6 +280,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   core::H6072StreamPlanner h6072_planner_;
   core::BaudManager baud_;
   core::MicControl mic_;
+  core::MotorState motor_;
+  uint8_t power_budget_{0};
   uint32_t rf_seq_{0};
   uint32_t last_patch_ms_{0};
   uint32_t last_stream_warn_ms_{0};
@@ -464,6 +482,45 @@ template<typename... Ts> class StreamH6072Action : public Action<Ts...>, public 
     this->parent_->stream_frame_h6072(this->pixels_b64_.value(x...), this->ww_.value(x...), this->cw_.value(x...),
                                       this->lease_ms_.value(x...));
   }
+};
+
+template<typename... Ts> class StreamH60B0Action : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(std::string, pixels_b64)
+  TEMPLATABLE_VALUE(int32_t, ripple_r)
+  TEMPLATABLE_VALUE(int32_t, ripple_g)
+  TEMPLATABLE_VALUE(int32_t, ripple_b)
+  TEMPLATABLE_VALUE(int32_t, ripple_ww)
+  TEMPLATABLE_VALUE(int32_t, ripple_cw)
+  TEMPLATABLE_VALUE(int32_t, bottom_ww)
+  TEMPLATABLE_VALUE(int32_t, bottom_cw)
+  TEMPLATABLE_VALUE(int32_t, lease_ms)
+
+  void play(const Ts &...x) override {
+    this->parent_->stream_frame_h60b0(this->pixels_b64_.value(x...), this->ripple_r_.value(x...),
+                                      this->ripple_g_.value(x...), this->ripple_b_.value(x...),
+                                      this->ripple_ww_.value(x...), this->ripple_cw_.value(x...),
+                                      this->bottom_ww_.value(x...), this->bottom_cw_.value(x...),
+                                      this->lease_ms_.value(x...));
+  }
+};
+
+template<typename... Ts> class SetMotorAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(int32_t, mode)
+  TEMPLATABLE_VALUE(int32_t, freq_hz)
+  TEMPLATABLE_VALUE(int32_t, osc_period_s)
+
+  void play(const Ts &...x) override {
+    this->parent_->send_motor(this->mode_.value(x...), this->freq_hz_.value(x...), this->osc_period_s_.value(x...));
+  }
+};
+
+template<typename... Ts> class SetPowerBudgetAction : public Action<Ts...>, public Parented<LibreveeLamp> {
+ public:
+  TEMPLATABLE_VALUE(int32_t, percent)
+
+  void play(const Ts &...x) override { this->parent_->send_power_budget(this->percent_.value(x...)); }
 };
 
 }  // namespace librevee_lamp

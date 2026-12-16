@@ -177,7 +177,17 @@ def _palette(lamp: LibreveeLamp, item: dict[str, Any]):
         raise AiError("invalid_format", str(err)) from err
     options = {
         k: item[k]
-        for k in ("layout", "reverse", "mirror", "rotate", "boost_saturation", "warm_white", "cold_white")
+        for k in (
+            "layout",
+            "reverse",
+            "mirror",
+            "rotate",
+            "boost_saturation",
+            "warm_white",
+            "cold_white",
+            "ripple_warm_white",
+            "ripple_cold_white",
+        )
         if k in item
     }
     return stops, gradient, options
@@ -209,11 +219,13 @@ def _stream_spec(item: dict[str, Any]):
 def frames_result_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, Any]) -> dict[str, Any]:
     """Return the `librevee/effects/frames` response dict for `item` (stream-aware for patched lamps)."""
     kind = item["type"]
+    px = 8 if lamp.model.zones else 24
+    is_h60b0 = bool(lamp.model.zones)
     if kind == "stream":
-        return render_stream_preview_frames(_stream_spec(item), num_pixels=24)
+        return render_stream_preview_frames(_stream_spec(item), num_pixels=px, h60b0=is_h60b0)
     if kind == "active" and lamp.state.active_stream is not None:
         return render_stream_preview_frames(
-            normalize_stream_spec(lamp.state.active_stream), num_pixels=24
+            normalize_stream_spec(lamp.state.active_stream), num_pixels=px, h60b0=is_h60b0
         )
     if kind == "look":
         look_kind, frames = _look_frames(lamp, item)
@@ -222,7 +234,7 @@ def frames_result_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, A
             saved_stream = lamp.looks.stream(lamp.device_id, name)
             if saved_stream is not None:
                 return render_stream_preview_frames(
-                    normalize_stream_spec(saved_stream), num_pixels=24
+                    normalize_stream_spec(saved_stream), num_pixels=px, h60b0=is_h60b0
                 )
         return result(frames_loop(lamp, frames))
     if kind == "palette" and lamp.supports_hd_stream:
@@ -230,13 +242,13 @@ def frames_result_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, A
         rendered = render_palette(lamp, stops, gradient=gradient, motion=_motion_of(item), **options)
         if rendered.stream_spec is not None:
             return render_stream_preview_frames(
-                normalize_stream_spec(rendered.stream_spec), num_pixels=24
+                normalize_stream_spec(rendered.stream_spec), num_pixels=px, h60b0=is_h60b0
             )
     if kind == "spec" and lamp.supports_hd_stream:
         rendered = render(_spec(hass, lamp, item), lamp)
         if rendered.stream_spec is not None:
             return render_stream_preview_frames(
-                normalize_stream_spec(rendered.stream_spec), num_pixels=24
+                normalize_stream_spec(rendered.stream_spec), num_pixels=px, h60b0=is_h60b0
             )
     return result(loop_for(hass, lamp, item))
 
@@ -274,9 +286,10 @@ def prepare_apply(
     kind = item["type"]
     if kind == "stream":
         if not lamp.supports_hd_stream:
-            raise AiError("unsupported_lamp", f"{lamp.name} does not support 132-LED live streaming")
+            raise AiError("unsupported_lamp", f"{lamp.name} does not support live HD pixel streaming")
         spec = _stream_spec(item)
-        name = (item.get("name") or "").strip() or "132-LED Stream"
+        default_name = "3-Zone Stream" if lamp.is_h60b0_stream else "132-LED Stream"
+        name = (item.get("name") or "").strip() or default_name
 
         async def _play_stream() -> None:
             await lamp.async_start_stream_effect(spec, name=name)

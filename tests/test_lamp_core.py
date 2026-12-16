@@ -1040,3 +1040,343 @@ def test_h6072_e4_baud_manager_state_machine(core) -> None:
         "bpoll NONE SWITCHING_DOWN 460800",
         "bpoll APPLY_BAUD BASE 115200",
     ]
+
+
+# ---------------------------------------------------------------------------------------------
+# H60B0 Patch 2: state_json zones/motor/power_budget, 35-byte E0 V2 + 24 W cap + E7 100..150%,
+# 1..9-point Razer mapping, E6 ripple motor control, 2-byte E5 physical button events
+# ---------------------------------------------------------------------------------------------
+
+H60B0_PATCH2_E3 = "02047FE80308"  # proto=2, patch_id=4, caps=0x7F, max_lease=1000, num_pixels=8
+H60B0_PATCH2_NO_E7_E3 = "02043FE80308"  # proto=2, patch_id=4, caps=0x3F (no E7 power_budget cap)
+
+
+def h60b0_script(core, *lines: str) -> list[str]:
+    return core("h60b0patch", "\n".join(lines) + "\n")
+
+
+def test_h60b0_state_json_zones_motor_and_power_budget(core) -> None:
+    # Stock H60B0 with live AA 42 zones (no patched/motor/power_budget keys).
+    st_zones = json.loads(core("statejson", "", "0", "0", "0", "1", "0", "0")[0])
+    assert st_zones == {
+        "onOff": 1,
+        "brightness": 75,
+        "r": 12,
+        "g": 34,
+        "b": 56,
+        "kelvin": 2700,
+        "mode": 4,
+        "pt": "uwEAsgAI",
+        "zones": {
+            "ripple": True,
+            "side": False,
+            "bottom": True,
+            "ripple_kelvin": 2700,
+            "ripple_speed": 50,
+            "bottom_kelvin": 4000,
+            "bottom_brightness": 70,
+        },
+    }
+
+    # Patched H60B0 with zones + E6 motor + E7 power_budget.
+    st_full = json.loads(core("statejson", "", "1", "127", "8", "1", "1", "130")[0])
+    assert st_full == {
+        "onOff": 1,
+        "brightness": 75,
+        "r": 12,
+        "g": 34,
+        "b": 56,
+        "kelvin": 2700,
+        "mode": 4,
+        "pt": "uwEAsgAI",
+        "patched": True,
+        "patch_caps": 127,
+        "num_pixels": 8,
+        "zones": {
+            "ripple": True,
+            "side": False,
+            "bottom": True,
+            "ripple_kelvin": 2700,
+            "ripple_speed": 50,
+            "bottom_kelvin": 4000,
+            "bottom_brightness": 70,
+        },
+        "motor": {"mode": 3, "freq_hz": 90, "osc_period_s": 12, "dir": 1},
+        "power_budget": 130,
+    }
+
+
+def test_h60b0_e0_v2_layout_24w_cap_and_legacy_compat(core) -> None:
+    import struct
+
+    # Refused on unprobed/stock, legacy patch_id=2, and H6072 (num_pixels=132).
+    assert h60b0_script(core, "build_v2 10 20 30 40 50 60 70 80 90 100 1 300 100") == ["e0 refused"]
+    assert h60b0_script(core, "restart", "probe", "e3 " + PATCHED_E3, "build_v2 10 20 30 40 50 60 70 80 90 100 1 300 100")[-1] == "e0 refused"
+    assert h60b0_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "build_v2 10 20 30 40 50 60 70 80 90 100 1 300 100")[-1] == "e0 refused"
+
+    # Accepted on H60B0 Patch 2: exact 35-byte layout
+    # [seq:u16LE, lease:u16LE, ring[24], ripple_rgb[3], ripple_ww, ripple_cw, bottom_ww, bottom_cw].
+    out = h60b0_script(
+        core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+        "build_v2 10 20 30 15 25 35 40 45 50 60 42 5000 100",
+    )
+    assert out[0] == "e3 accepted"
+    raw = bytes.fromhex(out[1].removeprefix("e0 "))
+    assert len(raw) == 35
+    seq, lease = struct.unpack_from("<HH", raw, 0)
+    assert (seq, lease) == (42, 1000)  # lease clamped to max_lease_ms=1000
+    assert raw[4:28] == bytes([10, 20, 30]) * 8
+    assert tuple(raw[28:35]) == (15, 25, 35, 40, 45, 50, 60)
+
+    # Lease 0 produces a 35-byte zeroed stop frame.
+    stop_raw = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 255 255 255 255 255 255 200 200 200 200 9 0 100",
+        )[-1].removeprefix("e0 ")
+    )
+    assert len(stop_raw) == 35
+    assert struct.unpack_from("<HH", stop_raw, 0) == (9, 0)
+    assert stop_raw[4:] == bytes(31)
+
+    # White pair caps: ripple_ww+cw <= 255 and bottom_ww+cw <= 255 (ratio preserved).
+    pair_raw = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 0 0 0 0 0 0 200 200 200 200 1 300 100",
+        )[-1].removeprefix("e0 ")
+    )
+    assert pair_raw[31] + pair_raw[32] <= 255 and pair_raw[31] == pair_raw[32]
+    assert pair_raw[33] + pair_raw[34] <= 255 and pair_raw[33] == pair_raw[34]
+
+    # Per-zone hardware caps mirroring tools/controller_patch.py:
+    # (a) ring pixel sum <= 150, (b) ripple RGB sum <= 204, (c) hybrid ripple RGB+W <= 512 units.
+    ring_cap = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 255 255 255 0 0 0 0 0 0 0 1 300 100",
+        )[-1].removeprefix("e0 ")
+    )
+    assert ring_cap[4] + ring_cap[5] + ring_cap[6] <= 150
+    assert ring_cap[4:28] == bytes([50, 50, 50]) * 8  # (255*150)//765 == 50
+
+    rip_cap = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 0 0 0 255 255 255 0 0 0 0 1 300 100",
+        )[-1].removeprefix("e0 ")
+    )
+    assert sum(rip_cap[28:31]) <= 204 and tuple(rip_cap[28:31]) == (68, 68, 68)  # (255*204)//765 == 68
+
+    rip_hyb = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 0 0 0 255 255 255 255 0 0 0 1 300 100",
+        )[-1].removeprefix("e0 ")
+    )
+    w_rip_rgb = (sum(rip_hyb[28:31]) << 9) // 204
+    w_rip_w = ((rip_hyb[31] + rip_hyb[32]) << 9) // 255
+    assert w_rip_rgb + w_rip_w <= 512 and sum(rip_hyb[28:31]) > 0 and rip_hyb[31] > 0
+
+    # Any 2 zones at 100% (512 + 512 = 1024 units) pass without whole-lamp PSU throttling at 100%:
+    # (a) Ring 100% (50,50,50 x 8 = 512 units) + Bottom white 100% (255 = 512 units)
+    p_rb = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 50 50 50 0 0 0 0 0 255 0 1 300 100",
+        )[-1].removeprefix("e0 ")
+    )
+    assert p_rb[4:28] == bytes([50, 50, 50]) * 8 and p_rb[33] == 255
+
+    # (b) Ripple RGB 100% (68,68,68 = 512 units) + Bottom white 100% (255 = 512 units)
+    p_ripb = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 0 0 0 68 68 68 0 0 255 0 1 300 100",
+        )[-1].removeprefix("e0 ")
+    )
+    assert tuple(p_ripb[28:31]) == (68, 68, 68) and p_ripb[33] == 255
+
+    # Simultaneous 3-zone at 100% (512+512+512 = 1536 units) exceeds 100% (1024 units) -> scales to <= 1024.
+    over3 = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 255 255 255 255 255 255 0 0 255 0 1 300 100",
+        )[-1].removeprefix("e0 ")
+    )
+    assert 0 < over3[4] < 50 and 0 < over3[28] < 68 and 0 < over3[33] < 255
+    load_100 = (
+        (sum(over3[4:28]) << 9) // 1200
+        + (sum(over3[28:31]) << 9) // 204
+        + ((over3[31] + over3[32]) << 9) // 255
+        + ((over3[33] + over3[34]) << 9) // 255
+    )
+    assert load_100 <= 1024
+
+    # With opt-in E7 budget = 150% (caps=0x7F, psu_cap = (150<<10)//100 = 1536): 3-zone at 100%
+    # passes at full per-zone ceilings (50, 68, 255), while per-zone caps STILL stay <= 100%!
+    opt150 = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+            "build_v2 255 255 255 255 255 255 0 0 200 200 1 300 150",
+        )[-1].removeprefix("e0 ")
+    )
+    assert opt150[4:28] == bytes([50, 50, 50]) * 8
+    assert tuple(opt150[28:31]) == (68, 68, 68)
+    assert opt150[33] + opt150[34] <= 255
+
+    # Without PATCH_CAP_POWER_BUDGET (caps=0x3F): passing budget=150 stays strictly capped at 100%.
+    no_e7 = bytes.fromhex(
+        h60b0_script(
+            core, "restart", "probe", "e3 " + H60B0_PATCH2_NO_E7_E3,
+            "build_v2 255 255 255 255 255 255 0 0 255 0 1 300 150",
+        )[-1].removeprefix("e0 ")
+    )
+    assert no_e7 == over3
+
+    # Planner emits 35-byte V2 frames + 35-byte stop on patch_id=4, and promotes legacy submit too.
+    plan = h60b0_script(
+        core, "restart", "probe", "e3 " + H60B0_PATCH2_E3, "t 1000",
+        "submit_v2 10 20 30 40 50 60 1 2 3 4 500", "poll",
+        "t 1020", "submit_legacy " + "30" * 24 + "05060708", "poll",
+        "t 1040", "stop", "poll",
+    )
+    f1 = bytes.fromhex(plan[2].removeprefix("e0 "))
+    f2 = bytes.fromhex(plan[4].removeprefix("e0 "))
+    f_stop = bytes.fromhex(plan[5].removeprefix("e0 "))
+    assert len(f1) == 35 and struct.unpack_from("<HH", f1, 0) == (0, 500)
+    assert len(f2) == 35 and tuple(f2[28:35]) == (0, 0, 0, 5, 6, 7, 8)
+    assert len(f_stop) == 35 and struct.unpack_from("<HH", f_stop, 0) == (2, 0) and f_stop[4:] == bytes(31)
+
+
+def test_h60b0_razer_v2_maps_ninth_point_to_ripple_rgb(core) -> None:
+    up = ["restart", "probe", "e3 " + H60B0_PATCH2_E3]
+    colors = [(10 * i + 1, 10 * i + 2, 10 * i + 3) for i in range(9)]
+    ring_hex = "".join(f"{r:02X}{g:02X}{b:02X}" for r, g, b in colors[:8])
+    rip_hex = f"{colors[8][0]:02X}{colors[8][1]:02X}{colors[8][2]:02X}"
+
+    # 9 points: 0..7 -> ring, 8 -> PC6 ripple RGB.
+    # Use colors with r+g+b <= 150 per ring pixel and <= 204 for ripple so E0 passes unscaled.
+    colors_small = [(i * 5 + 1, i * 5 + 2, i * 5 + 3) for i in range(9)]
+    ring_hex_s = "".join(f"{r:02X}{g:02X}{b:02X}" for r, g, b in colors_small[:8])
+    rip_hex_s = f"{colors_small[8][0]:02X}{colors_small[8][1]:02X}{colors_small[8][2]:02X}"
+    out9 = h60b0_script(core, *up, "razer_v2 " + razer_b0(colors_small).hex(), "poll")
+    assert out9[1] == f"v2 {ring_hex_s} {rip_hex_s}"
+    assert out9[2] == "submit ACCEPTED"
+    e0 = bytes.fromhex(out9[3].removeprefix("e0 "))
+    assert len(e0) == 35 and e0[4:28].hex().upper() == ring_hex_s and e0[28:31].hex().upper() == rip_hex_s
+
+    # 8 points: 0..7 -> ring, ripple RGB stays 000000.
+    out8 = h60b0_script(core, *up, "razer_v2 " + razer_b0(colors[:8]).hex())
+    assert out8[1] == f"v2 {ring_hex} 000000"
+
+    # 1 point: fills ring, ripple RGB stays 000000.
+    out1 = h60b0_script(core, *up, "razer_v2 " + razer_b0([(1, 2, 3)]).hex())
+    assert out1[1] == "v2 " + ("010203" * 8) + " 000000"
+
+    # 10 points or non-B0 rejected.
+    assert h60b0_script(core, *up, "razer_v2 " + razer_b0(colors + [(1, 1, 1)]).hex())[-1] == "razer invalid"
+    assert h60b0_script(core, *up, "razer_v2 " + razer_packet(0xB1, b"\x00").hex())[-1] == "razer invalid"
+
+
+def test_h60b0_e6_motor_control_gating_clamping_and_decode(core) -> None:
+    # Refused on stock, legacy H60B0 (caps=0x07), and H6072 (caps=0x1F).
+    assert h60b0_script(core, "motor_build 1 60 10", "motor_rx 013C0A00") == ["e6 refused", "motor refused"]
+    assert h60b0_script(core, "restart", "probe", "e3 " + PATCHED_E3, "motor_build 1 60 10", "motor_rx 013C0A00")[1:] == [
+        "e6 refused", "motor refused",
+    ]
+    assert h60b0_script(core, "restart", "probe", "e3 " + H6072_PATCHED_E3, "motor_build 1 60 10", "motor_rx 013C0A00")[1:] == [
+        "e6 refused", "motor refused",
+    ]
+
+    # Accepted on H60B0 Patch 2 (caps=0x7F, bit 0x20 set): validates mode 0..3, clamps freq (0 or 15..180)
+    # and osc_period_s (0 -> default 6 s, otherwise clamped 3..60 s).
+    out = h60b0_script(
+        core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+        "motor_build 0 0 0",      # stock + stop + osc 0 -> default 6
+        "motor_build 1 5 2",      # fwd + freq clamped 5 -> 15, osc clamped 2 -> 3
+        "motor_build 2 250 120",  # rev + freq clamped 250 -> 180, osc clamped 120 -> 60
+        "motor_build 3 90 15",    # oscillate + in-range values preserved
+        "motor_build 4 90 15",    # invalid mode 4 -> refused
+        "motor_build -1 90 15",   # negative mode -> refused
+        "motor_build 1 -5 10",    # negative freq -> refused
+        "motor_rx 035A0F01",      # valid 4-byte reply: mode=3, freq=90, osc=15, dir=1
+        "motor_rx 045A0F01",      # invalid mode 4 -> refused
+        "motor_rx 035A0F",        # short reply -> refused
+    )
+    assert out[1:] == [
+        "e6 000006",
+        "e6 010F03",
+        "e6 02B43C",
+        "e6 035A0F",
+        "e6 refused",
+        "e6 refused",
+        "e6 refused",
+        "motor 3 90 15 1",
+        "motor refused",
+        "motor refused",
+    ]
+
+
+def test_h60b0_e7_power_budget_gating_and_decode(core) -> None:
+    # Refused without PATCH_CAP_POWER_BUDGET (0x40).
+    assert h60b0_script(core, "budget_build 120", "budget_rx 78") == ["e7 refused", "budget refused"]
+    assert h60b0_script(core, "restart", "probe", "e3 " + H60B0_PATCH2_NO_E7_E3, "budget_build 120", "budget_rx 78")[1:] == [
+        "e7 refused", "budget refused",
+    ]
+
+    # Accepted with caps=0x7F: clamped 100..150, rejects <0 or >255, decodes 100..150 reply.
+    out = h60b0_script(
+        core, "restart", "probe", "e3 " + H60B0_PATCH2_E3,
+        "budget_build 50",   # clamped -> 100 (0x64)
+        "budget_build 125",  # preserved -> 125 (0x7D)
+        "budget_build 200",  # clamped -> 150 (0x96)
+        "budget_build -1",   # refused
+        "budget_build 300",  # refused
+        "budget_rx 64",      # 100 -> ok
+        "budget_rx 96",      # 150 -> ok
+        "budget_rx 63",      # 99 -> refused
+        "budget_rx 97",      # 151 -> refused
+        "budget_rx 6400",    # 2 bytes -> refused
+    )
+    assert out[1:] == [
+        "e7 64",
+        "e7 7D",
+        "e7 96",
+        "e7 refused",
+        "e7 refused",
+        "budget 100",
+        "budget 150",
+        "budget refused",
+        "budget refused",
+        "budget refused",
+    ]
+
+
+def test_h60b0_e5_physical_button_event_decoding(core) -> None:
+    # Refused on stock and legacy H60B0 (caps=0x07 lacks RF_PUSH 0x10).
+    assert h60b0_script(core, "btn_e5 0101") == ["btn refused"]
+    assert h60b0_script(core, "restart", "probe", "e3 " + PATCHED_E3, "btn_e5 0101")[-1] == "btn refused"
+
+    cases = [
+        ("0100", "power", "press", 1, 0),
+        ("0101", "power", "short", 1, 1),
+        ("0202", "mode", "double", 2, 2),
+        ("0203", "mode", "triple", 2, 3),
+        ("0104", "power", "long", 1, 4),
+        ("0205", "mode", "hold", 2, 5),
+        ("0106", "power", "release", 1, 6),
+        ("020D", "mode", "event_13", 2, 13),
+        ("0301", "btn_3", "short", 3, 1),
+    ]
+    cmds = (
+        ["restart", "probe", "e3 " + H60B0_PATCH2_E3]
+        + [f"btn_e5 {hx}" for hx, *_ in cases]
+        + ["btn_e5 07", "btn_e5 0001", "btn_e5 010E", "btn_e5 010100"]
+    )
+    out = h60b0_script(core, *cmds)
+    assert out[0] == "e3 accepted"
+    for seq, (_, button, event, btn_id, event_id) in enumerate(cases, start=1):
+        ev = json.loads(out[seq].removeprefix("btn "))
+        assert ev == {"button": button, "event": event, "btn_id": btn_id, "event_id": event_id, "seq": seq}
+    assert out[-4:] == ["btn refused", "btn refused", "btn refused", "btn refused"]

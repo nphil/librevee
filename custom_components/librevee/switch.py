@@ -139,11 +139,13 @@ class LibreveeAutoStopSwitch(LibreveeEntity, SwitchEntity):
 class LampZoneSwitch(LampEntity, SwitchEntity):
     """On/off of one H60B0 zone. Same state as the zone's light."""
 
-    _attr_assumed_state = True
-
     def __init__(self, lamp: LibreveeLamp, zone: str) -> None:
         super().__init__(lamp, f"{zone}_light", f"{ZONE_NAMES[zone]} Light")
         self.zone = zone
+
+    @property
+    def assumed_state(self) -> bool:
+        return not self.lamp.has_live_zones
 
     @property
     def is_on(self) -> bool | None:

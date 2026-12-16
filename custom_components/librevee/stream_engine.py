@@ -1,9 +1,10 @@
-"""132-LED + Dual-White live animation engine for patched H6072 Librevee lamps.
+"""Live animation engine for patched Librevee lamps (132-LED H6072 and 3-zone H60B0).
 
-Pure rendering math (`render_stream_frame`, `render_stream_preview_frames`) runs with zero I/O
-and scales both RGB pixels and warm/cold white PWM smoothly with `spec.brightness`.
-`StreamRunner` streams frames at 35 fps (or 0.35 s keepalives for `still`) with seamless
-zero-flicker spec swapping and clean automatic teardown.
+Pure rendering math (`render_stream_frame`, `render_h60b0_stream_frame`,
+`render_stream_preview_frames`) runs with zero I/O and scales both RGB pixels and
+warm/cold white channels smoothly with `spec.brightness`.
+`StreamRunner` streams frames at 35 fps on H6072 or 50 fps on H60B0 (and 0.35 s keepalives
+for `still`) with seamless zero-flicker spec swapping and clean automatic teardown.
 """
 
 from __future__ import annotations
@@ -46,14 +47,37 @@ _MOTION_ALIASES: dict[str, str] = {
 }
 
 DEFAULT_FPS = 35.0
+H60B0_FPS = 50.0
 STILL_KEEPALIVE_S = 0.35
 ACTIVE_LEASE_MS = 650
 STILL_LEASE_MS = 950
 DEFAULT_NUM_PIXELS = 132
+H60B0_NUM_PIXELS = 8
 WHITE_CH_CAP = 2399
+H60B0_WHITE_CH_CAP = 255
 MAX_STOPS = 16
 PREVIEW_FPS = 20
 _TWO_PI = math.tau
+
+MOTOR_MODE_NAMES: tuple[str, ...] = ("stock", "forward", "reverse", "pendulum")
+MOTOR_NAME_TO_ID: dict[str, int] = {
+    "stock": 0,
+    "forward": 1,
+    "reverse": 2,
+    "pendulum": 3,
+}
+MOTOR_ID_TO_NAME: dict[int, str] = {v: k for k, v in MOTOR_NAME_TO_ID.items()}
+_MOTOR_MODE_ALIASES: dict[str, str] = {
+    "fwd": "forward",
+    "rev": "reverse",
+    "oscillate": "pendulum",
+    "osc": "pendulum",
+}
+MOTOR_FREQ_MIN = 15
+MOTOR_FREQ_MAX = 180
+MOTOR_OSC_MIN_S = 3
+MOTOR_OSC_MAX_S = 60
+MOTOR_OSC_DEFAULT_S = 6
 
 
 def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
@@ -115,7 +139,7 @@ class StreamStop:
 
 @dataclass(frozen=True)
 class StreamSpec:
-    """Normalized 132-LED + dual-white stream specification."""
+    """Normalized live stream specification (132-LED H6072 or 3-zone H60B0)."""
 
     stops: tuple[StreamStop, ...]
     smooth: bool = True
@@ -124,9 +148,16 @@ class StreamSpec:
     warm_white: int = 0
     cold_white: int = 0
     brightness: int = 100
+    # Optional H60B0 3-zone extensions (omitted from as_dict() when unset/0 so H6072 stays identical)
+    ripple_color: Rgb | None = None
+    ripple_warm_white: int = 0
+    ripple_cold_white: int = 0
+    motor_mode: str | None = None
+    motor_freq: int | None = None
+    motor_osc_s: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "stops": [s.as_dict() for s in self.stops],
             "smooth": self.smooth,
             "motion": self.motion,
@@ -135,6 +166,23 @@ class StreamSpec:
             "cold_white": self.cold_white,
             "brightness": self.brightness,
         }
+        if self.ripple_color is not None:
+            out["ripple_color"] = [
+                self.ripple_color[0],
+                self.ripple_color[1],
+                self.ripple_color[2],
+            ]
+        if self.ripple_warm_white:
+            out["ripple_warm_white"] = self.ripple_warm_white
+        if self.ripple_cold_white:
+            out["ripple_cold_white"] = self.ripple_cold_white
+        if self.motor_mode is not None:
+            out["motor_mode"] = self.motor_mode
+        if self.motor_freq is not None:
+            out["motor_freq"] = self.motor_freq
+        if self.motor_osc_s is not None:
+            out["motor_osc_s"] = self.motor_osc_s
+        return out
 
     def with_brightness(self, pct: int) -> StreamSpec:
         return replace(self, brightness=max(1, min(100, int(pct))))
@@ -213,6 +261,74 @@ def normalize_stream_spec(raw: dict[str, Any] | StreamSpec) -> StreamSpec:
     bri_raw = raw["brightness"] if "brightness" in raw else raw.get("brightness_pct", 100)
     brightness = _clamp_int(bri_raw, 1, 100, 100)
 
+    ripple_color: Rgb | None = None
+    if "ripple_color" in raw and raw["ripple_color"] is not None:
+        ripple_color = _parse_color(raw["ripple_color"])
+        if ripple_color is None:
+            raise ValueError(f"invalid ripple_color {raw['ripple_color']!r}")
+
+    rip_wb = (
+        raw.get("ripple_white_blend")
+        if isinstance(raw.get("ripple_white_blend"), dict)
+        else {}
+    )
+    rww_raw = (
+        raw["ripple_warm_white"]
+        if "ripple_warm_white" in raw
+        else rip_wb.get("warm_white", 0)
+    )
+    rcw_raw = (
+        raw["ripple_cold_white"]
+        if "ripple_cold_white" in raw
+        else rip_wb.get("cold_white", 0)
+    )
+    ripple_warm_white = _clamp_int(rww_raw, 0, 100, 0)
+    ripple_cold_white = _clamp_int(rcw_raw, 0, 100, 0)
+
+    motor_obj = raw.get("motor") if isinstance(raw.get("motor"), dict) else {}
+    raw_motor_mode = (
+        raw["motor_mode"] if "motor_mode" in raw else motor_obj.get("mode")
+    )
+    motor_mode: str | None = None
+    if raw_motor_mode is not None:
+        if isinstance(raw_motor_mode, int) and not isinstance(raw_motor_mode, bool):
+            motor_mode = MOTOR_ID_TO_NAME.get(raw_motor_mode)
+            if motor_mode is None:
+                raise ValueError(f"unknown motor mode {raw_motor_mode!r}")
+        elif isinstance(raw_motor_mode, str):
+            m_clean = raw_motor_mode.strip().lower()
+            m_clean = _MOTOR_MODE_ALIASES.get(m_clean, m_clean)
+            if m_clean not in MOTOR_MODE_NAMES:
+                raise ValueError(f"unknown motor mode {raw_motor_mode!r}")
+            motor_mode = m_clean
+        else:
+            raise ValueError(f"invalid motor mode {raw_motor_mode!r}")
+
+    raw_motor_freq = (
+        raw["motor_freq"]
+        if "motor_freq" in raw
+        else (
+            motor_obj["freq_hz"]
+            if "freq_hz" in motor_obj
+            else motor_obj.get("speed_hz")
+        )
+    )
+    motor_freq: int | None = None
+    if raw_motor_freq is not None:
+        mf = _clamp_int(raw_motor_freq, 0, MOTOR_FREQ_MAX, 0)
+        motor_freq = 0 if mf == 0 else max(MOTOR_FREQ_MIN, mf)
+
+    raw_motor_osc = (
+        raw["motor_osc_s"]
+        if "motor_osc_s" in raw
+        else motor_obj.get("osc_period_s")
+    )
+    motor_osc_s: int | None = None
+    if raw_motor_osc is not None:
+        motor_osc_s = _clamp_int(
+            raw_motor_osc, MOTOR_OSC_MIN_S, MOTOR_OSC_MAX_S, MOTOR_OSC_DEFAULT_S
+        )
+
     return StreamSpec(
         stops=tuple(stops_out),
         smooth=smooth,
@@ -221,6 +337,12 @@ def normalize_stream_spec(raw: dict[str, Any] | StreamSpec) -> StreamSpec:
         warm_white=warm_white,
         cold_white=cold_white,
         brightness=brightness,
+        ripple_color=ripple_color,
+        ripple_warm_white=ripple_warm_white,
+        ripple_cold_white=ripple_cold_white,
+        motor_mode=motor_mode,
+        motor_freq=motor_freq,
+        motor_osc_s=motor_osc_s,
     )
 
 
@@ -603,6 +725,362 @@ def render_stream_frame(
     return bytes(buf), ww_out, cw_out
 
 
+# -- Pure H60B0 3-Zone Renderer (8-LED Ring + 5-ch Ripple + Bottom White) -------------
+
+
+def _vivid_stop_color(stops: tuple[StreamStop, ...]) -> tuple[float, float, float]:
+    """Pick the most colourful stop for the ceiling ripple projector."""
+    best = stops[0].color
+    best_chroma = -1.0
+    for st in stops:
+        _, chroma, _ = pal.to_lch(st.color)
+        if chroma > best_chroma:
+            best_chroma = chroma
+            best = st.color
+    return float(best[0]), float(best[1]), float(best[2])
+
+
+def render_h60b0_stream_frame(
+    spec: StreamSpec,
+    t_s: float,
+    *,
+    mic_level: int = 0,
+    mic_peak: int = 0,
+    mic_beat: bool = False,
+) -> tuple[bytes, Rgb, int, int, int, int]:
+    """Render one H60B0 Patch 2 3-zone frame:
+    `(ring_24b, ripple_rgb, ripple_ww, ripple_cw, bottom_ww, bottom_cw)`.
+
+    All RGB and white outputs are 0..255 and scaled proportionally by `spec.brightness / 100.0`.
+    The 8-LED side ring wraps cleanly as a closed circle while the 5-channel ceiling ripple
+    projector harmonises with (or uses explicit `spec.ripple_color`) and the bottom downlight
+    drives `PD1`/`PD0` warm/cold white simultaneously.
+    """
+    n = H60B0_NUM_PIXELS
+    denom = float(n - 1)
+    stops = spec.stops
+    smooth = spec.smooth
+    motion = spec.motion
+    bright = max(0.01, min(1.0, spec.brightness / 100.0))
+    spd = 0.15 + (spec.speed / 100.0) * 1.85
+    looped = _is_looped(stops)
+
+    t = 0.0 if (math.isnan(t_s) or math.isinf(t_s)) else float(t_s)
+
+    base_bww = (spec.warm_white / 100.0) * H60B0_WHITE_CH_CAP * bright
+    base_bcw = (spec.cold_white / 100.0) * H60B0_WHITE_CH_CAP * bright
+    base_rww = (spec.ripple_warm_white / 100.0) * H60B0_WHITE_CH_CAP * bright
+    base_rcw = (spec.ripple_cold_white / 100.0) * H60B0_WHITE_CH_CAP * bright
+    bww_val, bcw_val = base_bww, base_bcw
+    rww_val, rcw_val = base_rww, base_rcw
+
+    fixed_rip = spec.ripple_color is not None
+    if fixed_rip:
+        assert spec.ripple_color is not None
+        base_rip = (
+            float(spec.ripple_color[0]),
+            float(spec.ripple_color[1]),
+            float(spec.ripple_color[2]),
+        )
+    else:
+        base_rip = _vivid_stop_color(stops)
+    rip_r, rip_g, rip_b = base_rip
+
+    buf = bytearray(n * 3)
+
+    if motion == "still":
+        for i in range(n):
+            r, g, b = _sample_stops(stops, i / denom, smooth)
+            off = i * 3
+            buf[off] = _clamp_byte(r * bright)
+            buf[off + 1] = _clamp_byte(g * bright)
+            buf[off + 2] = _clamp_byte(b * bright)
+        rip_r, rip_g, rip_b = rip_r * bright, rip_g * bright, rip_b * bright
+
+    elif motion == "flow":
+        phase = (t * spd * 0.25) % 1.0
+        for i in range(n):
+            r, g, b = _sample_cyclic(stops, (i / n) - phase, smooth, looped)
+            off = i * 3
+            buf[off] = _clamp_byte(r * bright)
+            buf[off + 1] = _clamp_byte(g * bright)
+            buf[off + 2] = _clamp_byte(b * bright)
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, phase + 0.5, smooth, looped)
+        shimmer = 0.85 + 0.15 * math.sin(t * spd * 1.1)
+        rip_r, rip_g, rip_b = rip_r * shimmer * bright, rip_g * shimmer * bright, rip_b * shimmer * bright
+
+    elif motion == "breathe":
+        breath = 0.18 + 0.82 * (0.5 + 0.5 * math.cos(t * spd * 1.6))
+        scale = bright * breath
+        white_scale = 0.35 + 0.65 * breath
+        bww_val = base_bww * white_scale
+        bcw_val = base_bcw * white_scale
+        rww_val = base_rww * white_scale
+        rcw_val = base_rcw * white_scale
+        for i in range(n):
+            r, g, b = _sample_stops(stops, i / denom, smooth)
+            off = i * 3
+            buf[off] = _clamp_byte(r * scale)
+            buf[off + 1] = _clamp_byte(g * scale)
+            buf[off + 2] = _clamp_byte(b * scale)
+        rip_breath = 0.25 + 0.75 * (0.5 + 0.5 * math.cos(t * spd * 1.6 - 0.5))
+        rip_r = base_rip[0] * rip_breath * bright
+        rip_g = base_rip[1] * rip_breath * bright
+        rip_b = base_rip[2] * rip_breath * bright
+
+    elif motion == "twinkle":
+        for i in range(n):
+            r, g, b = _sample_stops(stops, i / denom, smooth)
+            phase = _hash_unit(i * 17 + 3) * _TWO_PI
+            freq = (1.3 + _hash_unit(i * 31 + 11) * 2.2) * spd
+            s = math.sin(t * freq + phase)
+            spark = (s * s * s * s) if s > 0.0 else 0.0
+            level = 0.30 + 0.70 * spark
+            star = 0.32 * spark
+            rr = r * level * (1.0 - star) + 255.0 * star
+            gg = g * level * (1.0 - star) + 255.0 * star
+            bb = b * level * (1.0 - star) + 255.0 * star
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, (t * spd * 0.12) % 1.0, smooth, looped)
+        tw = 0.62 + 0.38 * (0.5 + 0.5 * math.sin(t * spd * 2.3))
+        rip_r, rip_g, rip_b = rip_r * tw * bright, rip_g * tw * bright, rip_b * tw * bright
+
+    elif motion == "chase":
+        pulses = 2
+        head_base = (t * spd * 0.55) % 1.0
+        for i in range(n):
+            u = i / n
+            r, g, b = _sample_cyclic(stops, u - head_base * 0.25, smooth, looped)
+            best = 0.0
+            for k in range(pulses):
+                center = (head_base + k / pulses) % 1.0
+                dist = (center - u) % 1.0
+                if dist < 0.35:
+                    glow = math.exp(-dist * 8.5)
+                    if glow > best:
+                        best = glow
+                elif dist > 0.90:
+                    glow = math.exp(-(1.0 - dist) * 24.0)
+                    if glow > best:
+                        best = glow
+            level = 0.12 + 0.88 * best
+            hot = 0.22 * (best * best * best)
+            off = i * 3
+            buf[off] = _clamp_byte((r * level + 255.0 * hot) * bright)
+            buf[off + 1] = _clamp_byte((g * level + 255.0 * hot) * bright)
+            buf[off + 2] = _clamp_byte((b * level + 255.0 * hot) * bright)
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, head_base + 0.5, smooth, looped)
+        pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(head_base * _TWO_PI * 2.0))
+        rip_r, rip_g, rip_b = rip_r * pulse * bright, rip_g * pulse * bright, rip_b * pulse * bright
+
+    elif motion == "step":
+        bands = max(2, min(n, len(stops)))
+        step_idx = int(math.floor(t * spd * 1.4))
+        for i in range(n):
+            band_pos = ((i * bands) // n + step_idx) % bands
+            u = band_pos / max(1, bands - 1) if smooth else (band_pos + 0.5) / bands
+            r, g, b = _sample_stops(stops, u, smooth)
+            off = i * 3
+            buf[off] = _clamp_byte(r * bright)
+            buf[off + 1] = _clamp_byte(g * bright)
+            buf[off + 2] = _clamp_byte(b * bright)
+        if not fixed_rip:
+            rip_pos = ((step_idx + 1) % bands) / max(1, bands - 1)
+            rip_r, rip_g, rip_b = _sample_stops(stops, rip_pos, smooth)
+        rip_r, rip_g, rip_b = rip_r * bright, rip_g * bright, rip_b * bright
+
+    elif motion == "comet":
+        # Continuous orbit around the 8-LED ring with bright head & smooth fading tail
+        head = (t * spd * 0.65 * n) % n
+        tail_len = 2.6
+        for i in range(n):
+            u = i / n
+            r, g, b = _sample_cyclic(stops, u + (t * spd * 0.08), smooth, looped)
+            behind = (head - i) % n
+            if behind <= 0.65 or (n - behind) <= 0.45:
+                d_head = min(behind, n - behind)
+                boost = 1.0 - d_head * 0.6
+                rr = r * 0.55 + 255.0 * 0.45 * boost
+                gg = g * 0.55 + 255.0 * 0.45 * boost
+                bb = b * 0.55 + 255.0 * 0.45 * boost
+            else:
+                tail = math.exp(-behind / tail_len)
+                level = 0.08 + 0.92 * tail
+                rr, gg, bb = r * level, g * level, b * level
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+        # Ceiling ripple pulses softly in complementary palette hues
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, (head / n) + 0.5, smooth, looped)
+        rip_pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.cos(t * spd * 2.0))
+        rip_r = rip_r * rip_pulse * bright
+        rip_g = rip_g * rip_pulse * bright
+        rip_b = rip_b * rip_pulse * bright
+
+    elif motion == "aurora":
+        t1 = t * spd * 0.90
+        t2 = t * spd * 0.63
+        t3 = t * spd * 0.41
+        for i in range(n):
+            u = i / n
+            w1 = 0.5 + 0.5 * math.sin(u * _TWO_PI + t1)
+            w2 = 0.5 + 0.5 * math.sin(u * _TWO_PI * 2.0 - t2 + 1.3)
+            w3 = 0.5 + 0.5 * math.sin(u * _TWO_PI + t3 + 2.6)
+            cpos = u * 0.50 + w1 * 0.30 + w2 * 0.20
+            r, g, b = _sample_cyclic(stops, cpos, smooth, looped)
+            intensity = 0.28 + 0.72 * (0.55 * w1 + 0.45 * w2) * (0.70 + 0.30 * w3)
+            off = i * 3
+            buf[off] = _clamp_byte(r * intensity * bright)
+            buf[off + 1] = _clamp_byte(g * intensity * bright)
+            buf[off + 2] = _clamp_byte(b * intensity * bright)
+        rw1 = 0.5 + 0.5 * math.sin(t1 * 0.75 + 0.9)
+        rw2 = 0.5 + 0.5 * math.sin(-t2 * 0.85 + 2.1)
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, 0.5 * rw1 + 0.5 * rw2, smooth, looped)
+        rip_int = 0.45 + 0.55 * (0.6 * rw1 + 0.4 * rw2)
+        rip_r, rip_g, rip_b = rip_r * rip_int * bright, rip_g * rip_int * bright, rip_b * rip_int * bright
+
+    elif motion == "embers":
+        # Warm glowing ring bed + organic flickering ember sparks + hearth ceiling glow
+        for i in range(n):
+            u = i / denom
+            r, g, b = _sample_stops(stops, u, smooth)
+            f1 = 0.5 + 0.5 * math.sin(t * spd * (2.2 + _hash_unit(i * 19 + 5) * 2.4) + _hash_unit(i * 37 + 1) * _TWO_PI)
+            f2 = 0.5 + 0.5 * math.sin(t * spd * (4.1 + _hash_unit(i * 29 + 7) * 2.0) + i * 1.7)
+            flicker = 0.28 + 0.72 * (0.65 * f1 + 0.35 * (f2 * f2))
+            spark = (f1 * f2) ** 3
+            rr = r * flicker + 255.0 * 0.22 * spark
+            gg = g * flicker + 190.0 * 0.22 * spark
+            bb = b * flicker
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+        rf1 = 0.5 + 0.5 * math.sin(t * spd * 1.9 + 0.4)
+        rf2 = 0.5 + 0.5 * math.sin(t * spd * 3.7 + 1.9)
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_stops(stops, 0.3 + 0.7 * rf1, smooth)
+        hearth = 0.45 + 0.55 * (0.65 * rf1 + 0.35 * rf2)
+        rip_r, rip_g, rip_b = rip_r * hearth * bright, rip_g * hearth * bright, rip_b * hearth * bright
+
+    elif motion == "rain":
+        # Cool ambient ring + independent shimmering droplet glints around the 8-LED ring
+        for i in range(n):
+            u = i / denom
+            r, g, b = _sample_stops(stops, u, smooth)
+            rate = (0.45 + _hash_unit(i * 23 + 9) * 0.55) * spd
+            phase = (t * rate + _hash_unit(i * 47 + 3)) % 1.0
+            drop = math.exp(-phase * 7.0)
+            rr = r * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
+            gg = g * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
+            bb = b * (0.18 + 0.82 * drop) + 255.0 * 0.25 * (drop * drop)
+            off = i * 3
+            buf[off] = _clamp_byte(rr * bright)
+            buf[off + 1] = _clamp_byte(gg * bright)
+            buf[off + 2] = _clamp_byte(bb * bright)
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, (t * spd * 0.14) % 1.0, smooth, looped)
+        rip_glint = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(t * spd * 2.1 + 0.8))
+        rip_r = rip_r * rip_glint * bright
+        rip_g = rip_g * rip_glint * bright
+        rip_b = rip_b * rip_glint * bright
+
+    elif motion == "prism":
+        t_shift = t * spd * 0.22
+        t_wave = t * spd * 1.1
+        t_shim = t * spd * 2.1
+        for i in range(n):
+            u = i / n
+            u_shifted = u + 0.18 * math.sin(u * _TWO_PI * 2.0 + t_wave) + t_shift
+            r, g, b = _sample_cyclic(stops, u_shifted, smooth, looped)
+            shimmer = 0.78 + 0.22 * math.sin(u * _TWO_PI * 3.0 - t_shim)
+            off = i * 3
+            buf[off] = _clamp_byte(r * shimmer * bright)
+            buf[off + 1] = _clamp_byte(g * shimmer * bright)
+            buf[off + 2] = _clamp_byte(b * shimmer * bright)
+        if not fixed_rip:
+            rip_r, rip_g, rip_b = _sample_cyclic(stops, t_shift * 1.35 + 0.33, smooth, looped)
+        rip_sh = 0.82 + 0.18 * math.sin(t_shim * 0.7)
+        rip_r, rip_g, rip_b = rip_r * rip_sh * bright, rip_g * rip_sh * bright, rip_b * rip_sh * bright
+
+    elif motion == "sound":
+        lvl = max(0, min(255, int(mic_level)))
+        pk = max(lvl, max(0, min(255, int(mic_peak))))
+        beat = bool(mic_beat)
+        if lvl == 0 and pk == 0 and not beat:
+            idle = 0.22 + 0.25 * (0.5 + 0.5 * math.cos(t * spd * 1.3))
+            bww_val = base_bww * idle
+            bcw_val = base_bcw * idle
+            rww_val = base_rww * idle
+            rcw_val = base_rcw * idle
+            for i in range(n):
+                r, g, b = _sample_stops(stops, i / denom, smooth)
+                off = i * 3
+                buf[off] = _clamp_byte(r * idle * bright)
+                buf[off + 1] = _clamp_byte(g * idle * bright)
+                buf[off + 2] = _clamp_byte(b * idle * bright)
+            rip_r = base_rip[0] * idle * bright
+            rip_g = base_rip[1] * idle * bright
+            rip_b = base_rip[2] * idle * bright
+        else:
+            lvl_f = lvl / 255.0
+            pk_f = pk / 255.0
+            beat_boost = 0.40 if beat else 0.0
+            if beat:
+                bww_val = min(float(H60B0_WHITE_CH_CAP), base_bww * 1.25)
+                bcw_val = min(float(H60B0_WHITE_CH_CAP), base_bcw * 1.25)
+                rww_val = min(float(H60B0_WHITE_CH_CAP), base_rww * 1.30)
+                rcw_val = min(float(H60B0_WHITE_CH_CAP), base_rcw * 1.30)
+            # Symmetric bloom around the 8-LED ring from bottom (0) outward
+            lit_half = 0.15 + 0.85 * lvl_f
+            for i in range(n):
+                u = i / n
+                # Distance from front of ring (0.0..1.0 symmetrically across 4 pairs)
+                sym = min(i, n - i) / (n / 2.0)
+                r, g, b = _sample_cyclic(stops, u + (t * spd * 0.15), smooth, looped)
+                if sym <= lit_half:
+                    level = 0.55 + 0.45 * lvl_f
+                    rr = r * level + 255.0 * beat_boost * 0.45
+                    gg = g * level + 255.0 * beat_boost * 0.45
+                    bb = b * level + 255.0 * beat_boost * 0.45
+                else:
+                    fall = math.exp(-(sym - lit_half) * 6.0)
+                    rr = r * (0.10 + 0.55 * fall)
+                    gg = g * (0.10 + 0.55 * fall)
+                    bb = b * (0.10 + 0.55 * fall)
+                if abs(sym - pk_f) < 0.18 and pk_f > 0.15:
+                    dot = 1.0 - abs(sym - pk_f) / 0.18
+                    rr += (r * 0.4 + 255.0 * 0.6) * dot * 0.5
+                    gg += (g * 0.4 + 255.0 * 0.6) * dot * 0.5
+                    bb += (b * 0.4 + 255.0 * 0.6) * dot * 0.5
+                off = i * 3
+                buf[off] = _clamp_byte(rr * bright)
+                buf[off + 1] = _clamp_byte(gg * bright)
+                buf[off + 2] = _clamp_byte(bb * bright)
+            # Ceiling ripple blooms vibrantly on live audio & beats
+            if not fixed_rip:
+                rip_r, rip_g, rip_b = _sample_cyclic(stops, lvl_f * 0.65 + (t * spd * 0.1), smooth, looped)
+            rip_level = 0.25 + 0.75 * lvl_f
+            rip_r = (rip_r * rip_level + 255.0 * beat_boost * 0.55) * bright
+            rip_g = (rip_g * rip_level + 255.0 * beat_boost * 0.55) * bright
+            rip_b = (rip_b * rip_level + 255.0 * beat_boost * 0.55) * bright
+
+    ripple_out: Rgb = (_clamp_byte(rip_r), _clamp_byte(rip_g), _clamp_byte(rip_b))
+    rww_out = max(0, min(H60B0_WHITE_CH_CAP, round(rww_val)))
+    rcw_out = max(0, min(H60B0_WHITE_CH_CAP, round(rcw_val)))
+    bww_out = max(0, min(H60B0_WHITE_CH_CAP, round(bww_val)))
+    bcw_out = max(0, min(H60B0_WHITE_CH_CAP, round(bcw_val)))
+    return bytes(buf), ripple_out, rww_out, rcw_out, bww_out, bcw_out
+
+
 def _bytes_to_hex_list(rgb_bytes: bytes) -> list[str]:
     return [
         f"#{rgb_bytes[i]:02x}{rgb_bytes[i + 1]:02x}{rgb_bytes[i + 2]:02x}"
@@ -610,11 +1088,63 @@ def _bytes_to_hex_list(rgb_bytes: bytes) -> list[str]:
     ]
 
 
-def render_stream_preview_frames(spec: StreamSpec, num_pixels: int = 24) -> dict[str, Any]:
-    """Render card SVG preview frames for a `StreamSpec`."""
+def _rgb_to_hex(rgb: Rgb) -> str:
+    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def render_stream_preview_frames(
+    spec: StreamSpec, num_pixels: int = 24, *, h60b0: bool | None = None
+) -> dict[str, Any]:
+    """Render card SVG preview frames for a `StreamSpec` (H6072 bar or H60B0 3-zone Uplighter)."""
     norm = normalize_stream_spec(spec)
     # Render preview at full brightness so dim looks stay legible in the card SVG
     preview_spec = norm.with_brightness(100)
+    use_h60b0 = bool(h60b0) if h60b0 is not None else (int(num_pixels) == H60B0_NUM_PIXELS)
+
+    if use_h60b0:
+        white_blend = {
+            "warm": norm.warm_white,
+            "cold": norm.cold_white,
+            "ripple_warm": norm.ripple_warm_white,
+            "ripple_cold": norm.ripple_cold_white,
+        }
+        if norm.motion == "still":
+            ring, rip, _, _, _, _ = render_h60b0_stream_frame(preview_spec, 0.0)
+            return {
+                "fps": PREVIEW_FPS,
+                "loop_ms": 0,
+                "frames": [_bytes_to_hex_list(ring)],
+                "ripple": [_rgb_to_hex(rip)],
+                "approximate": False,
+                "white_blend": white_blend,
+            }
+        frame_count = 60  # 3.0 s loop at 20 fps
+        loop_ms = round(frame_count * 1000 / PREVIEW_FPS)
+        frames: list[list[str]] = []
+        ripple_frames: list[str] = []
+        for f in range(frame_count):
+            t_s = f / PREVIEW_FPS
+            if norm.motion == "sound":
+                wave = 0.5 + 0.5 * math.sin(t_s * _TWO_PI * 1.0)
+                lvl = round(45 + 175 * wave)
+                pk = min(255, lvl + 35)
+                beat = (f % 15) == 0
+                ring, rip, _, _, _, _ = render_h60b0_stream_frame(
+                    preview_spec, t_s, mic_level=lvl, mic_peak=pk, mic_beat=beat
+                )
+            else:
+                ring, rip, _, _, _, _ = render_h60b0_stream_frame(preview_spec, t_s)
+            frames.append(_bytes_to_hex_list(ring))
+            ripple_frames.append(_rgb_to_hex(rip))
+        return {
+            "fps": PREVIEW_FPS,
+            "loop_ms": loop_ms,
+            "frames": frames,
+            "ripple": ripple_frames,
+            "approximate": False,
+            "white_blend": white_blend,
+        }
+
     n = max(1, min(DEFAULT_NUM_PIXELS, int(num_pixels)))
     white_blend = {"warm": norm.warm_white, "cold": norm.cold_white}
 
@@ -630,7 +1160,7 @@ def render_stream_preview_frames(spec: StreamSpec, num_pixels: int = 24) -> dict
 
     frame_count = 60  # 3.0 s loop at 20 fps
     loop_ms = round(frame_count * 1000 / PREVIEW_FPS)
-    frames: list[list[str]] = []
+    frames = []
     for f in range(frame_count):
         t_s = f / PREVIEW_FPS
         if norm.motion == "sound":
@@ -686,6 +1216,8 @@ def stream_spec_fallback_frames(lamp: LibreveeLamp, spec: StreamSpec) -> list[by
                 out.append(fr.side_color(rgb, None, mask))
             else:
                 out.append(lamp.h6072_color_frame(rgb, None, mask))
+    if lamp.model.zones and norm.ripple_color is not None and norm.ripple_color != (0, 0, 0):
+        out.append(fr.ripple_color(norm.ripple_color, None))
     out.append(fr.gradient(norm.smooth))
     return out
 
@@ -694,11 +1226,12 @@ def stream_spec_fallback_frames(lamp: LibreveeLamp, spec: StreamSpec) -> list[by
 
 
 class StreamRunner:
-    """Manages the live 35 fps 132-LED + dual-white animation loop for one `LibreveeLamp`."""
+    """Manages the live animation loop for one `LibreveeLamp` (35 fps H6072 / 50 fps H60B0)."""
 
-    def __init__(self, lamp: LibreveeLamp, *, fps: float = DEFAULT_FPS) -> None:
+    def __init__(self, lamp: LibreveeLamp, *, fps: float | None = None) -> None:
         self._lamp = lamp
-        self._fps = max(1.0, float(fps))
+        default_fps = H60B0_FPS if lamp.model.zones else DEFAULT_FPS
+        self._fps = max(1.0, float(default_fps if fps is None else fps))
         self._spec: StreamSpec | None = None
         self._name: str | None = None
         self._task: asyncio.Task[None] | None = None
@@ -817,18 +1350,30 @@ class StreamRunner:
                     break
                 tick_start = loop.time()
                 t_s = tick_start - self._start_time
-                num_px = self._lamp.controller_num_pixels or DEFAULT_NUM_PIXELS
-                pixels, ww, cw = render_stream_frame(
-                    spec,
-                    t_s,
-                    mic_level=self._lamp.microphone_level or 0,
-                    mic_peak=self._lamp.microphone_peak or 0,
-                    mic_beat=bool(self._lamp.microphone_beat),
-                    num_pixels=num_px,
-                )
                 lease_ms = STILL_LEASE_MS if spec.motion == "still" else ACTIVE_LEASE_MS
                 try:
-                    await self._lamp._async_send_stream_frame(pixels, ww, cw, lease_ms)
+                    if self._lamp.is_h60b0_stream:
+                        ring_rgb, rip_rgb, r_ww, r_cw, b_ww, b_cw = render_h60b0_stream_frame(
+                            spec,
+                            t_s,
+                            mic_level=self._lamp.microphone_level or 0,
+                            mic_peak=self._lamp.microphone_peak or 0,
+                            mic_beat=bool(self._lamp.microphone_beat),
+                        )
+                        await self._lamp._async_send_h60b0_stream_frame(
+                            ring_rgb, rip_rgb, r_ww, r_cw, b_ww, b_cw, lease_ms
+                        )
+                    else:
+                        num_px = self._lamp.controller_num_pixels or DEFAULT_NUM_PIXELS
+                        pixels, ww, cw = render_stream_frame(
+                            spec,
+                            t_s,
+                            mic_level=self._lamp.microphone_level or 0,
+                            mic_peak=self._lamp.microphone_peak or 0,
+                            mic_beat=bool(self._lamp.microphone_beat),
+                            num_pixels=num_px,
+                        )
+                        await self._lamp._async_send_stream_frame(pixels, ww, cw, lease_ms)
                 except asyncio.CancelledError:
                     raise
                 except Exception as err:  # noqa: BLE001

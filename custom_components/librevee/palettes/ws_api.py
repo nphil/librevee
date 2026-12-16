@@ -69,6 +69,8 @@ async def ws_search(hass: HomeAssistant, connection: websocket_api.ActiveConnect
             vol.Optional("boost_saturation", default=False): bool,
             vol.Optional("warm_white", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
             vol.Optional("cold_white", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+            vol.Optional("ripple_warm_white", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+            vol.Optional("ripple_cold_white", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         }),
         cv.has_at_least_one_key("colors", "stops"),
     )
