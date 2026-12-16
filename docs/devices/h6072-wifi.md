@@ -404,9 +404,10 @@ Observed from the flash helpers (`HAL_Flash_WriteData` `FUN_9b029170`, `HAL_Flas
 
 | Flash offset | Size | Content | Functions |
 |---|---|---|---|
-| 0x000000 - 0x00BFFF | 0xC000 | Boot loader, partition table, calibration (inferred; nothing in the application writes there) | - |
-| 0x00C000 | 0xE0000 | Application slot 1 (inferred address) | `FUN_9b029c8c` lower bound |
-| 0x0EC000 | 0xE0000 | Application slot 2 (inferred address) | same |
+| 0x000000 - 0x000FFF | 0x1000 | **Verified from 2 MiB flash backup (2026-12-15):** AmebaZ2 partition table (`0x00E0`: Boot `0x004000+0x8000`; `0x0120`: FW1 `0x00C000+0xE0000`; `0x0160`: FW2 `0x0EC000+0xE0000`; both with public default HMAC key `00 01 02 .. 1E 5F`) | - |
+| 0x001000 - 0x00BFFF | 0xB000 | **Verified:** system/calibration sector (`0x1000`) + standard Realtek AmebaZ2 bootloader (`0x4000..0x8FFF`, built `Sep 15 2020`, `boot_get_load_fw_idx`) | - |
+| 0x00C000 | 0xE0000 | **Verified:** Application slot 1 (FW1 / OTA1) | `FUN_9b029c8c` lower bound |
+| 0x0EC000 | 0xE0000 | **Verified:** Application slot 2 (FW2 / OTA2) | same |
 | 0x1CC000 | to 0x1FFFFF | User data area starts (upper bound of `FUN_9b029c8c`) | |
 | 0x1D2000 | 0x90 | DST table (`timezoneID`, `stime`, `yearDST`, `supportDST`; md5-protected) | `FUN_9b0212dc`, `FUN_9b021afc`, `FUN_9b021b78` |
 | 0x1D3000 | 0x9C | BLE-gateway configuration | `FUN_9b026594`, `FUN_9b026664`, `FUN_9b0266bc` |
