@@ -865,6 +865,40 @@ def test_h6072_planner_pacing_and_stop(core) -> None:
     assert out_rel[-1] == "e0 none"
 
 
+def test_stream_planners_forget_an_expired_lease(core) -> None:
+    # A producer that vanishes without stop() (Home Assistant crash, Wi-Fi loss) must not keep the
+    # stream "active": that would hold the UART at fast baud with keepalives forever. Once the last
+    # frame's lease has run out the controller has dropped the stream, so the planner forgets it.
+    h_up = ["restart", "probe", "e3 " + H6072_PATCHED_E3, "t 1000"]
+    out = h6072_script(
+        core, *h_up,
+        "submit_solid 10 0 0 0 0 0", "poll", "active",  # default 300 ms lease just opened
+        "t 1299", "active",                              # 1 ms before the lease runs out
+        "t 1300", "active",                              # lease over
+        "stop", "poll",                                  # nothing left to release
+    )
+    assert out[3:6] == ["active 1", "active 1", "active 0"]
+    assert out[-1] == "e0 none"
+
+    # A frame that is still waiting is never forgotten, however old the last lease is.
+    out = h6072_script(
+        core, *h_up,
+        "submit_solid 10 0 0 0 0 0", "poll",
+        "t 1010", "submit_solid 20 0 0 0 0 0",
+        "t 1500", "active",
+    )
+    assert out[-1] == "active 1"
+
+    b_up = ["restart", "probe", "e3 " + H60B0_PATCH2_E3, "t 1000"]
+    out = h60b0_script(
+        core, *b_up,
+        "submit_v2 10 20 30 40 50 60 1 2 3 4 400", "poll", "active",  # per-frame 400 ms lease
+        "t 1399", "active",
+        "t 1400", "active",
+    )
+    assert out[-3:] == ["active 1", "active 1", "active 0"]
+
+
 def test_h6072_razer_upsampling_and_lan_override(core) -> None:
     up = ["restart", "probe", "e3 " + H6072_PATCHED_E3]
 

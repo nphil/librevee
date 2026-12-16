@@ -18,6 +18,7 @@ from esphome.components import ota, socket, time as time_, uart
 from esphome import automation
 import esphome.final_validate as fv
 from esphome.const import CONF_ID, CONF_PORT, CONF_TIME_ID
+from esphome.helpers import cpp_string_escape
 from esphome.core import CORE, CoroPriority, TimePeriod, coroutine_with_priority
 
 CODEOWNERS = ["@nphil"]
@@ -543,7 +544,7 @@ async def pt_real_to_code(config, action_id, template_arg, args):
     if cg.is_template(cmds):
         cmds = await cg.templatable(cmds, args, cg.std_vector.template(cg.std_string))
     else:
-        quoted = ", ".join(f'"{c}"' for c in cmds)
+        quoted = ", ".join(cpp_string_escape(c) for c in cmds)
         cmds = cg.RawExpression(f"std::vector<std::string>{{{quoted}}}")
     cg.add(var.set_commands(cmds))
     return var

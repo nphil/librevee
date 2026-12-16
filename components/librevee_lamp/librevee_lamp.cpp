@@ -691,6 +691,19 @@ void LibreveeLamp::lan_handle_(const uint8_t *data, size_t len, const struct soc
         this->stats_.lan_rejected++;
         return;
       }
+      if (req.cmd == LanCmd::RAZER && !(this->razer_direct_ && this->gate_.stream_ok())) {
+        // Stock Razer path: same gates as the DDP fallback. While the E3 probe is still undecided the
+        // controller may turn out to be patched (stream through E0 instead), and a lamp that is off
+        // must not be woken by a stray packet. Only "exit" (B1 00) is always let through.
+        const std::vector<uint8_t> &p = frames[0].payload;
+        bool exit_only = p.size() > 4 && p[3] == core::RAZER_B1 && p[4] == 0;
+        bool probing = this->probe_patched_ && (this->gate_.state() == core::PatchGate::State::UNKNOWN ||
+                                                this->gate_.state() == core::PatchGate::State::PROBING);
+        if (!exit_only && (probing || !this->light_.on)) {
+          this->stats_.lan_not_ready++;
+          return;
+        }
+      }
       this->stats_.lan_writes++;
       if (req.cmd == LanCmd::RAZER && this->razer_direct_ && this->gate_.stream_ok()) {
         this->lan_razer_direct_(frames[0].payload);
@@ -1093,6 +1106,8 @@ void LibreveeLamp::run_patch_(uint32_t now) {
     // Empty request; a stock controller drops the unknown command without any reply.
     this->queue_(core::TXRX_E_PROBE, {});
   }
+  this->h6072_planner_.expire(now);
+  this->planner_.expire(now);
   std::vector<uint8_t> payload;
   bool want_fast = (this->is_h6072_stream_() && this->h6072_planner_.active_or_pending()) ||
                    (this->is_h60b0_v2_stream_() && this->planner_.active_or_pending());

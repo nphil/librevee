@@ -1633,6 +1633,14 @@ class StreamPlanner {
     budget_pct_ = POWER_BUDGET_MIN_PCT;
   }
 
+  /// The controller drops the stream by itself once the last frame's lease has run out. Forget the open
+  /// lease then, so a producer that vanished (Home Assistant crashed, Wi-Fi lost) does not keep
+  /// `active_or_pending()` true and hold the UART at fast baud with keepalives forever.
+  void expire(uint32_t now) {
+    if (lease_open_ && !pending_ && !stop_pending_ && now - last_send_ms_ >= last_lease_ms_)
+      lease_open_ = false;
+  }
+
   /// Fills `out` with the next E0 payload when one is due.
   bool poll(const PatchGate &gate, uint32_t now, std::vector<uint8_t> &out) {
     if (!pending_ && !stop_pending_)
@@ -1670,6 +1678,7 @@ class StreamPlanner {
         return false;
       pending_ = false;
       lease_open_ = true;
+      last_lease_ms_ = lease;
       sent_++;
     }
     ever_sent_ = true;
@@ -1695,6 +1704,7 @@ class StreamPlanner {
   bool ever_sent_{false};
   uint16_t lease_ms_{DEFAULT_LEASE_MS};
   uint16_t lease_override_{0};
+  uint16_t last_lease_ms_{0};
   uint8_t budget_pct_{POWER_BUDGET_MIN_PCT};
   uint16_t seq_{0};
   uint32_t last_send_ms_{0};
@@ -2072,6 +2082,12 @@ class H6072StreamPlanner {
     lease_open_ = false;
   }
 
+  /// See StreamPlanner::expire().
+  void expire(uint32_t now) {
+    if (lease_open_ && !pending_ && !stop_pending_ && now - last_send_ms_ >= last_lease_ms_)
+      lease_open_ = false;
+  }
+
   bool poll(const PatchGate &gate, uint32_t now, std::vector<uint8_t> &out) {
     if (!pending_ && !stop_pending_)
       return false;
@@ -2093,6 +2109,7 @@ class H6072StreamPlanner {
         return false;
       pending_ = false;
       lease_open_ = true;
+      last_lease_ms_ = lease;
       sent_++;
     }
     ever_sent_ = true;
@@ -2119,6 +2136,7 @@ class H6072StreamPlanner {
   bool ever_sent_{false};
   uint16_t lease_ms_{DEFAULT_LEASE_MS};
   uint16_t lease_override_{0};
+  uint16_t last_lease_ms_{0};
   uint16_t seq_{0};
   uint32_t min_interval_ms_{MIN_INTERVAL_SLOW_MS};
   uint32_t last_send_ms_{0};
