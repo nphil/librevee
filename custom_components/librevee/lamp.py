@@ -9,6 +9,7 @@ to the lamp.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import copy
 from dataclasses import dataclass, field
 import logging
@@ -644,6 +645,7 @@ class LibreveeLamp:
             )
         ):
             # Hardware button or RF remote turned the lamp off while streaming
+            self._user_action()
             self._stream_gen += 1
             self.stream_runner.cancel_now()
             self.preview.lamp_reported_power(False)
@@ -719,6 +721,9 @@ class LibreveeLamp:
             self.microphone_level = None
             self.microphone_peak = None
             self.microphone_beat = None
+            sync_mgr = self.hass.data.get("librevee_sync")
+            if sync_mgr is not None:
+                sync_mgr.on_lamp_disconnected(self.device_id)
         async_dispatcher_send(self.hass, self.signal)
         if not connected:
             self._ensure_rediscovery()
@@ -791,6 +796,9 @@ class LibreveeLamp:
 
     @callback
     def _on_stream_stopped_unexpectedly(self) -> None:
+        sync_mgr = self.hass.data.get("librevee_sync")
+        if sync_mgr is not None:
+            sync_mgr.detach_lamp_now(self.primary_entity_id or self.device_id, device_id=self.device_id)
         if self.state.active_stream is not None or (
             self.state.active and self.state.active.get("kind") == "stream"
         ):
@@ -859,6 +867,11 @@ class LibreveeLamp:
         name: str | None = None,
         *,
         active_kind: str = "stream",
+        phase_offset: float = 0.0,
+        hue_shift_deg: float = 0.0,
+        clock_fn: Callable[[], float] | None = None,
+        mic_reader: Callable[[], tuple[int, int, bool]] | None = None,
+        _from_sync: bool = False,
     ) -> StreamSpec:
         """Start or seamlessly live-swap a live stream effect (132-LED H6072 or 3-zone H60B0)."""
         if not self.supports_hd_stream:
@@ -871,7 +884,7 @@ class LibreveeLamp:
             norm = normalize_stream_spec(spec)
         except ValueError as err:
             raise ServiceValidationError(str(err)) from err
-        self._user_action()
+        self._user_action(keep_sync=_from_sync)
         self._stream_gen += 1
         gen = self._stream_gen
         if self.state.power is not True:
@@ -896,16 +909,35 @@ class LibreveeLamp:
             )
             if self._stream_gen != gen:
                 return norm
-        await self.stream_runner.async_start(norm, name=label)
+        await self.stream_runner.async_start(
+            norm,
+            name=label,
+            phase_offset=phase_offset,
+            hue_shift_deg=hue_shift_deg,
+            clock_fn=clock_fn,
+            mic_reader=mic_reader,
+        )
         if self._stream_gen != gen:
             return norm
         self.commit()
         return norm
 
     async def async_stop_stream_effect(
-        self, *, send_stop: bool = True, clear_active: bool = True
+        self,
+        *,
+        send_stop: bool = True,
+        clear_active: bool = True,
+        _from_sync: bool = False,
     ) -> None:
         """Stop the live 132-LED stream runner cleanly."""
+        if not _from_sync:
+            sync_mgr = self.hass.data.get("librevee_sync")
+            if sync_mgr is not None:
+                await sync_mgr.async_detach_lamp(
+                    self.primary_entity_id or self.device_id,
+                    send_stop=False,
+                    device_id=self.device_id,
+                )
         self._stream_gen += 1
         had_stream = self.stream_runner.active or self.state.active_stream is not None
         await self.stream_runner.async_stop(send_stop=send_stop)
@@ -1064,10 +1096,16 @@ class LibreveeLamp:
             self._resend_base_look()
         self.commit()
 
-    def _user_action(self) -> None:
+    def _user_action(self, *, keep_sync: bool = False) -> None:
         """Something other than a preview changes the lamp: a running preview is dropped, and
         what the user did stays (nothing is put back)."""
         self.preview.user_changed()
+        if not keep_sync:
+            sync_mgr = self.hass.data.get("librevee_sync")
+            if sync_mgr is not None:
+                sync_mgr.detach_lamp_now(
+                    self.primary_entity_id or self.device_id, device_id=self.device_id
+                )
 
     def state_after(self, frames: list[bytes]) -> LampState:
         """A copy of the model as it would be after `frames` (nothing is sent or changed)."""
@@ -1997,7 +2035,7 @@ class LibreveeLamp:
                 f"{self.name} ESPHome firmware does not expose lamp_motor"
             )
         await self._async_send_motor_internal(mode, speed_hz, osc_period_s)
-        self._user_action()
+        self._user_action(keep_sync=True)
         async_dispatcher_send(self.hass, self.signal)
 
     async def async_set_power_budget(self, percent: int) -> None:
@@ -2172,6 +2210,7 @@ class LibreveeLamp:
             raise HomeAssistantError(
                 f"{self.name} ESPHome firmware does not expose lamp_stream_stop"
             )
+        self._user_action()
         await self._stop_stream_for_handback(send_stop=False)
         try:
             await self._lan.async_stop_stream()

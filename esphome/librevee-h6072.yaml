@@ -175,6 +175,9 @@ librevee_lamp:
   # Optional on-demand UART0 fast baud during active 132-LED E0 streaming (E4). Stays at 115200
   # while idle and auto-reverts to 115200 after 500 ms idle or 1500 ms silence. Inert on stock.
   fast_baud: 460800
+  # Direct DDP (UDP :4048) receiver for Hyperion, SignalRGB, LedFX, WLED and xLights streaming
+  # (132 RGB LEDs + optional 4 B WW/CW; defaults to ddp_reverse: true so pixel 0 = top of bar).
+  ddp: true
   # First-boot flash backup. Press "Start flash backup" in Home Assistant, then download twice
   # and compare: curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
   flash_backup:

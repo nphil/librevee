@@ -1380,3 +1380,245 @@ def test_h60b0_e5_physical_button_event_decoding(core) -> None:
         ev = json.loads(out[seq].removeprefix("btn "))
         assert ev == {"button": button, "event": event, "btn_id": btn_id, "event_id": event_id, "seq": seq}
     assert out[-4:] == ["btn refused", "btn refused", "btn refused", "btn refused"]
+
+
+# ---------------------------------------------------------------------------------------------
+# DDP (Distributed Display Protocol, UDP 4048) receiver & conversion helpers
+# ---------------------------------------------------------------------------------------------
+
+
+def ddp_packet(
+    payload: bytes = b"",
+    *,
+    flags1: int = 0x41,  # v1 | PUSH
+    flags2: int = 0x00,
+    data_type: int = 0x01,
+    pkt_id: int = 0x01,
+    offset: int = 0,
+    length: int | None = None,
+    timecode: bytes | None = None,
+) -> bytes:
+    plen = len(payload) if length is None else length
+    hdr = bytes([flags1, flags2, data_type, pkt_id]) + offset.to_bytes(4, "big") + plen.to_bytes(2, "big")
+    if timecode is not None:
+        hdr += timecode
+    return hdr + payload
+
+
+def ddp_script(core, model: str, *lines: str) -> list[str]:
+    return core("ddp", "\n".join(lines) + "\n", model)
+
+
+def test_ddp_single_packet_and_h6072_mapping(core) -> None:
+    import struct
+
+    # Distinct 132 RGB pixels (pixel i = (i, (i*2)&0xFF, 255-i))
+    rgb = b"".join(bytes([i, (i * 2) & 0xFF, 255 - i]) for i in range(132))
+    assert len(rgb) == 396
+
+    # Single-packet PUSH without white channels -> ww=0, cw=0; test both reverse=1 and reverse=0.
+    out = ddp_script(
+        core,
+        "h6072",
+        "pkt " + ddp_packet(rgb, flags1=0x41, data_type=0x01).hex(),
+        "h6072 1 300",
+        "h6072 0 300",
+        "stats",
+    )
+    assert out[0].startswith("res PUSH len=396 ")
+    parts_rev = out[1].split()
+    assert parts_rev[0] == "h6072" and parts_rev[1:3] == ["0", "0"]
+    px_rev = bytes.fromhex(parts_rev[3])
+    assert len(px_rev) == 396
+    # DDP pixel 0 maps to hardware index 131 when reverse=1, pixel 131 maps to index 0.
+    assert px_rev[131 * 3 : 132 * 3] == rgb[0:3]
+    assert px_rev[0:3] == rgb[131 * 3 : 132 * 3]
+    for i in range(132):
+        assert px_rev[(131 - i) * 3 : (132 - i) * 3] == rgb[i * 3 : (i + 1) * 3]
+
+    parts_norm = out[2].split()
+    assert parts_norm[0] == "h6072" and parts_norm[1:3] == ["0", "0"]
+    assert bytes.fromhex(parts_norm[3]) == rgb
+    assert out[3] == "stats rx=1 push=1 bad=0 query=0"
+
+    # Optional 4-byte u16le ww/cw at bytes 396..399 (ww=1200, cw=3500 -> clamped to 2399),
+    # followed by a 396-byte RGB-only frame which must reset ww/cw cleanly back to 0.
+    with_white = rgb + struct.pack("<HH", 1200, 3500)
+    out_w = ddp_script(
+        core,
+        "h6072",
+        "pkt " + ddp_packet(with_white, flags1=0x41, data_type=0x0B).hex(),
+        "h6072 1 300",
+        "pkt " + ddp_packet(rgb, flags1=0x41, data_type=0x00).hex(),
+        "h6072 1 300",
+        "stats",
+    )
+    assert out_w[0].startswith("res PUSH len=400 ")
+    assert out_w[1].split()[:3] == ["h6072", "1200", "2399"]
+    assert out_w[2].startswith("res PUSH len=396 ")
+    assert out_w[3].split()[:3] == ["h6072", "0", "0"]
+    assert out_w[4] == "stats rx=2 push=2 bad=0 query=0"
+
+
+def test_ddp_multipacket_offset_assembly_and_timecode(core) -> None:
+    rgb = b"".join(bytes([i, 255 - i, (i * 3) & 0xFF]) for i in range(132))
+    p1 = ddp_packet(rgb[0:180], flags1=0x40, offset=0)  # no PUSH
+    p2 = ddp_packet(rgb[180:300], flags1=0x50, offset=180, timecode=b"\x01\x02\x03\x04")  # TIMECODE, no PUSH
+    p3 = ddp_packet(rgb[300:396], flags1=0x51, offset=300, timecode=b"\x05\x06\x07\x08")  # TIMECODE + PUSH
+
+    out = ddp_script(
+        core,
+        "h6072",
+        "pkt " + p1.hex(),
+        "pkt " + p2.hex(),
+        "pkt " + p3.hex(),
+        "h6072 0 300",
+        "stats",
+    )
+    assert out[0] == "res BUFFERED len=180"
+    assert out[1] == "res BUFFERED len=300"
+    assert out[2] == "res PUSH len=396 " + rgb.hex().upper()
+    assert bytes.fromhex(out[3].split()[3]) == rgb
+    assert out[4] == "stats rx=3 push=1 bad=0 query=0"
+
+    # Separate empty PUSH packet after non-PUSH chunks commits the assembled frame.
+    p_sync = ddp_packet(b"", flags1=0x41, offset=0)
+    out_sync = ddp_script(
+        core,
+        "h6072",
+        "pkt " + ddp_packet(rgb[0:200], flags1=0x40, offset=0).hex(),
+        "pkt " + ddp_packet(rgb[200:396], flags1=0x40, offset=200).hex(),
+        "pkt " + p_sync.hex(),
+    )
+    assert out_sync == [
+        "res BUFFERED len=200",
+        "res BUFFERED len=396",
+        "res PUSH len=396 " + rgb.hex().upper(),
+    ]
+
+
+def test_ddp_query_status_and_config_replies(core) -> None:
+    for model, sku, expected_px in (("h6072", "H6072", 132), ("h60b0", "H60B0", 9)):
+        q_status = ddp_packet(b"", flags1=0x42, data_type=0x00, pkt_id=0xFA)
+        q_config = ddp_packet(b"", flags1=0x42, data_type=0x00, pkt_id=0xFB)
+        out = ddp_script(core, model, "pkt " + q_status.hex(), "pkt " + q_config.hex(), "stats")
+
+        # Status reply (0xFA)
+        raw_s = bytes.fromhex(out[0].removeprefix("res QUERY "))
+        assert raw_s[0] == 0x45 and raw_s[3] == 0xFA
+        assert int.from_bytes(raw_s[4:8], "big") == 0
+        jlen_s = int.from_bytes(raw_s[8:10], "big")
+        assert len(raw_s) == 10 + jlen_s
+        doc_s = json.loads(raw_s[10:].decode())
+        assert doc_s["status"]["man"] == "Librevee"
+        assert doc_s["status"]["mod"] == sku
+        assert doc_s["status"]["pixels"] == expected_px
+
+        # Config reply (0xFB)
+        raw_c = bytes.fromhex(out[1].removeprefix("res QUERY "))
+        assert raw_c[0] == 0x45 and raw_c[3] == 0xFB
+        assert int.from_bytes(raw_c[4:8], "big") == 0
+        jlen_c = int.from_bytes(raw_c[8:10], "big")
+        assert len(raw_c) == 10 + jlen_c
+        doc_c = json.loads(raw_c[10:].decode())
+        assert doc_c["config"]["ports"] == [{"port": 0, "ts": 0, "l": expected_px, "ss": 0}]
+        assert doc_c["config"]["man"] == "Librevee"
+        assert doc_c["config"]["mod"] == sku
+
+        assert out[2] == "stats rx=2 push=0 bad=0 query=2"
+
+
+def test_ddp_h60b0_9pixel_rgb_and_31byte_hybrid_mapping(core) -> None:
+    ring = bytes(range(10, 34))  # 24 bytes (8 x RGB)
+    ripple = bytes([0xAA, 0xBB, 0xCC])
+    whites = bytes([111, 122, 133, 144])
+
+    # 9 RGB pixels (27 bytes): ring + ripple RGB, all 4 white channels default to 0.
+    out27 = ddp_script(
+        core,
+        "h60b0",
+        "pkt " + ddp_packet(ring + ripple, flags1=0x41).hex(),
+        "h60b0 300",
+    )
+    assert out27[0] == "res PUSH len=27 " + (ring + ripple).hex().upper()
+    assert out27[1] == f"h60b0 {ring.hex().upper()} AABBCC 0 0 0 0"
+
+    # 31-byte hybrid frame: ring + ripple RGB + ripple_ww, ripple_cw, bottom_ww, bottom_cw.
+    out31 = ddp_script(
+        core,
+        "h60b0",
+        "pkt " + ddp_packet(ring + ripple + whites, flags1=0x41).hex(),
+        "h60b0 300",
+    )
+    assert out31[0] == "res PUSH len=31 " + (ring + ripple + whites).hex().upper()
+    assert out31[1] == f"h60b0 {ring.hex().upper()} AABBCC 111 122 133 144"
+
+
+def test_ddp_stock_razer_b0_fallback_downsampling(core) -> None:
+    # H6072: 132 pixels (first 66 red, last 66 blue) + 4 trailing white bytes -> 16-pt Razer B0.
+    half = bytes([255, 0, 0]) * 66 + bytes([0, 0, 255]) * 66 + bytes([0xE8, 0x03, 0xE8, 0x03])
+    out = ddp_script(
+        core,
+        "h6072",
+        "pkt " + ddp_packet(half, flags1=0x41).hex(),
+        "razer 0",
+        "razer 1",
+    )
+    for line, expect_first, expect_last in (
+        (out[1], (255, 0, 0), (0, 0, 255)),
+        (out[2], (0, 0, 255), (255, 0, 0)),
+    ):
+        assert line.startswith("razer ok=1 ")
+        pkt = bytes.fromhex(line.removeprefix("razer ok=1 "))
+        assert pkt[0] == 0xBB and pkt[3] == 0xB0 and pkt[4] == 1 and pkt[5] == 16
+        assert tuple(pkt[6:9]) == expect_first
+        assert tuple(pkt[6 + 15 * 3 : 6 + 16 * 3]) == expect_last
+
+    # H60B0: 9 pixels + 4 trailing white bytes -> exact 9-pt Razer B0 (gradient=0, whites ignored).
+    px9 = b"".join(bytes([i * 10 + 1, i * 10 + 2, i * 10 + 3]) for i in range(9))
+    out_b0 = ddp_script(
+        core,
+        "h60b0",
+        "pkt " + ddp_packet(px9 + bytes([50, 60, 70, 80]), flags1=0x41).hex(),
+        "razer 0",
+    )
+    assert out_b0[1].startswith("razer ok=1 ")
+    pkt_b0 = bytes.fromhex(out_b0[1].removeprefix("razer ok=1 "))
+    assert pkt_b0[0] == 0xBB and pkt_b0[3] == 0xB0 and pkt_b0[4] == 0 and pkt_b0[5] == 9
+    assert pkt_b0[6 : 6 + 27] == px9
+
+
+def test_ddp_malformed_truncated_and_oversized_handling(core) -> None:
+    short_hdr = b"\x41\x00\x01\x01\x00\x00\x00"  # 7 B < 10 B
+    bad_ver0 = ddp_packet(b"\x01\x02\x03", flags1=0x01)  # version 0
+    bad_ver2 = ddp_packet(b"\x01\x02\x03", flags1=0x81)  # version 2
+    short_tc = b"\x51\x00\x01\x01\x00\x00\x00\x00\x00\x00\xAA\xBB"  # TIMECODE flag but only 12 B < 14 B
+    truncated = ddp_packet(b"\x01\x02\x03", flags1=0x41, length=10)  # claims 10 B, only 3 B present
+    bad_dtype = ddp_packet(b"\x01\x02\x03", flags1=0x41, data_type=0x13)  # unsupported data type
+
+    # Oversized payload (> 400 B on H6072, > 31 B on H60B0) and out-of-range offset are clamped safely.
+    oversized_h6072 = ddp_packet(bytes([0x55] * 400 + [0xEE] * 100), flags1=0x41, offset=0)
+    past_end_h6072 = ddp_packet(bytes([0x99] * 30), flags1=0x41, offset=500)
+    out = ddp_script(
+        core,
+        "h6072",
+        "pkt " + short_hdr.hex(),
+        "pkt " + bad_ver0.hex(),
+        "pkt " + bad_ver2.hex(),
+        "pkt " + short_tc.hex(),
+        "pkt " + truncated.hex(),
+        "pkt " + bad_dtype.hex(),
+        "pkt " + oversized_h6072.hex(),
+        "pkt " + past_end_h6072.hex(),
+        "stats",
+    )
+    assert out[:6] == ["res INVALID"] * 6
+    assert out[6] == "res PUSH len=400 " + ("55" * 400)
+    assert out[7] == "res PUSH len=0 "
+    assert out[8] == "stats rx=8 push=2 bad=6 query=0"
+
+    # H60B0 clamps safely at 31 bytes (never overflows into bytes 31..399).
+    oversized_h60b0 = ddp_packet(bytes([0x22] * 31 + [0xFF] * 50), flags1=0x41, offset=0)
+    out_b0 = ddp_script(core, "h60b0", "pkt " + oversized_h60b0.hex(), "stats")
+    assert out_b0[0] == "res PUSH len=31 " + ("22" * 31)
+    assert out_b0[1] == "stats rx=1 push=1 bad=0 query=0"

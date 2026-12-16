@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.6.0";
+const CARD_VERSION = "0.7.0";
 const CARD_TAG = "librevee-light-card";
 
 const HD_MOTIONS = [
@@ -107,6 +107,12 @@ const MOTOR_MODES = [
   ["forward", "Forward"],
   ["reverse", "Reverse"],
   ["pendulum", "Pendulum"],
+];
+
+const SYNC_MODES = [
+  ["mirror", "Mirror"],
+  ["wave", "Wave"],
+  ["complement", "Complement"],
 ];
 
 function motorSpeedCue(hz) {
@@ -2409,6 +2415,17 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-budget-val { font-size: 13px; font-weight: 600; color: var(--primary-text-color); }
 .ll-budget-range { width: 100%; accent-color: var(--ll-accent); min-height: 34px; margin: 0; touch-action: pan-y; }
 
+/* Cross-room synced effects (2+ patched lamps) */
+.ll-sync-sec { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--ll-border); min-width: 0; max-width: 100%; }
+.ll-sync-chips { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; max-width: 100%; }
+.ll-sync-chips .ll-chip { min-height: 36px; max-width: 100%; min-width: 0; }
+.ll-sync-chips .ll-chip-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ll-sync-opts { display: grid; gap: 10px; min-width: 0; max-width: 100%; }
+.ll-sync-modes { grid-auto-columns: minmax(0, 1fr); }
+.ll-sync-modes button { display: block; text-align: center; line-height: 36px; min-height: 36px; font-size: 13px; padding: 0 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-sync-mic { display: grid; gap: 6px; min-width: 0; max-width: 100%; }
+.ll-sync-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+
 /* 1-tap unlocked features explorer (patched H6072 + patched H60B0) */
 .ll-unlock-wrap { display: grid; min-width: 0; max-width: 100%; }
 .ll-unlock-rail { gap: 10px; padding: 2px 0 4px; }
@@ -2844,6 +2861,7 @@ class LibreveeLightCard extends HTMLElement {
     this._lyraHdMode = false;
     this._motorOpt = null;
     this._rtBudgetOpt = null;
+    this._sync = { selected: new Set(), mode: "mirror", micSource: null, active: false, groupId: null, fetched: false, fetchSeq: 0, localUntil: 0, lastStreamSig: undefined };
     this._hdApplyThrottled = throttle(() => this._hdApplyNow(), 80);
   }
 
@@ -2898,6 +2916,7 @@ class LibreveeLightCard extends HTMLElement {
     this._lyraHdMode = false;
     this._motorOpt = null;
     this._rtBudgetOpt = null;
+    this._sync = { selected: new Set(), mode: "mirror", micSource: null, active: false, groupId: null, fetched: false, fetchSeq: 0, localUntil: 0, lastStreamSig: undefined };
     if (this._hass) this._render(true);
   }
 
@@ -3458,6 +3477,23 @@ class LibreveeLightCard extends HTMLElement {
               </div>`
                   : ""
               }
+              <section class="ll-section ll-sync-sec" data-r="syncPanel" hidden>
+                <div class="ll-section-head"><h3>Sync rooms</h3><span class="ll-last ll-hd-count" data-r="syncBadge" hidden></span></div>
+                <div class="ll-sync-chips" data-r="syncSiblings" role="group" aria-label="Rooms to sync"></div>
+                <div class="ll-sync-opts" data-r="syncOpts" hidden>
+                  <div class="ll-switch ll-sync-modes" data-r="syncModes" role="group" aria-label="Sync mode">
+                    ${SYNC_MODES.map(([k, l], idx) => `<button type="button" data-act="sync-mode" data-v="${k}" class="${idx === 0 ? "is-on" : ""}" aria-pressed="${idx === 0 ? "true" : "false"}">${l}</button>`).join("")}
+                  </div>
+                  <div class="ll-sync-mic" data-r="syncMicRow" hidden>
+                    <p class="ll-subhead">Mic source</p>
+                    <div class="ll-sync-chips" data-r="syncMicRail" role="group" aria-label="Mic source"></div>
+                  </div>
+                  <div class="ll-sync-foot" data-r="syncFoot" hidden>
+                    <span class="ll-note">Live across synced rooms</span>
+                    <button type="button" class="ll-btn sm" data-act="sync-stop">Stop sync</button>
+                  </div>
+                </div>
+              </section>
               <section class="ll-savebar">
                 <h3 data-r="saveTitle">Save as a look</h3>
                 <p class="ll-note" data-r="saveNote"></p>
@@ -3520,6 +3556,14 @@ class LibreveeLightCard extends HTMLElement {
       panelSeg: q('[data-r="panelSeg"]'),
       panelHd: q('[data-r="panelHd"]'),
       panelUplStream: q('[data-r="panelUplStream"]'),
+      syncPanel: q('[data-r="syncPanel"]'),
+      syncBadge: q('[data-r="syncBadge"]'),
+      syncSiblings: q('[data-r="syncSiblings"]'),
+      syncOpts: q('[data-r="syncOpts"]'),
+      syncModes: q('[data-r="syncModes"]'),
+      syncMicRow: q('[data-r="syncMicRow"]'),
+      syncMicRail: q('[data-r="syncMicRail"]'),
+      syncFoot: q('[data-r="syncFoot"]'),
       uplMotionRail: q('[data-r="uplMotionRail"]'),
       uplMicNote: q('[data-r="uplMicNote"]'),
       uplSpeedSlot: q('[data-r="uplSpeedSlot"]'),
@@ -3984,6 +4028,7 @@ class LibreveeLightCard extends HTMLElement {
     if (r.layersLast) r.layersLast.hidden = v.liveZones;
 
     this._pvSync();
+    this._syncReconcileStream(v);
     this._paintStage(v);
     this._paintChips(v);
     this._paintTabs();
@@ -4460,6 +4505,7 @@ class LibreveeLightCard extends HTMLElement {
         }
       }
     }
+    this._syncUpdateUi(v);
     this._updateSave();
   }
 
@@ -4660,6 +4706,32 @@ class LibreveeLightCard extends HTMLElement {
     if (!spec) return false;
     this._hd.dirty = true;
     this._hdLocalUntil = Date.now() + 2500;
+    const companions = this._syncSelectedList();
+    if (companions.length > 0) {
+      const entityIds = [this._map.primary, ...companions];
+      const payload = {
+        type: "librevee/stream/sync",
+        entity_ids: entityIds,
+        spec,
+        mode: this._sync.mode || "mirror",
+        ...(name ? { name: String(name).slice(0, 60) } : {}),
+      };
+      if (spec.motion === "sound") {
+        const micSrc = this._syncMicSource(entityIds);
+        if (micSrc) payload.mic_source = micSrc;
+      }
+      this._sync.localUntil = Date.now() + 2500;
+      try {
+        const res = await this._hass.callWS(payload);
+        this._sync.active = true;
+        this._sync.groupId = res?.group_id || null;
+        if (this._v && this._tab === "studio") this._syncUpdateUi(this._v);
+        return true;
+      } catch (err) {
+        if (!this._hdDragging) this._toast(`Could not sync rooms${err?.message ? `: ${err.message}` : ""}`);
+        return false;
+      }
+    }
     try {
       await this._hass.callWS({
         type: "librevee/stream/apply",
@@ -4678,6 +4750,19 @@ class LibreveeLightCard extends HTMLElement {
     if (typeof this._hass?.callWS !== "function") return false;
     this._hdLocalUntil = Date.now() + 1500;
     if (this._hd) this._hd.dirty = false;
+    if (this._sync.active === true) {
+      this._sync.localUntil = Date.now() + 2000;
+      this._sync.active = false;
+      this._sync.groupId = null;
+      this._sync.selected.clear();
+      try {
+        await this._hass.callWS({ type: "librevee/stream/sync_stop", entity_id: this._map.primary });
+        if (this._v && this._tab === "studio") this._syncUpdateUi(this._v);
+        return true;
+      } catch (_e) {
+        return false;
+      }
+    }
     try {
       await this._hass.callWS({ type: "librevee/stream/stop", entity_id: this._map.primary });
       return true;
@@ -4900,7 +4985,8 @@ class LibreveeLightCard extends HTMLElement {
       b.classList.toggle("is-on", on);
       b.setAttribute("aria-pressed", String(on));
     }
-    if (r.hdMicNote) r.hdMicNote.hidden = !(hd.motion === "sound" && !v.micEnabled);
+    const syncing = this._syncSelectedList().length > 0;
+    if (r.hdMicNote) r.hdMicNote.hidden = !(hd.motion === "sound" && !v.micEnabled && !syncing);
     if (r.hdSpeedSlot) r.hdSpeedSlot.hidden = hd.motion === "still";
     this._hdSpeed.set(hd.speed);
     this._hdWarm.set(hd.warm_white);
@@ -4943,7 +5029,10 @@ class LibreveeLightCard extends HTMLElement {
     this._hdLocalUntil = Date.now() + 2500;
     if (this._v) {
       this._paintStage(this._v);
-      if (key === "motion") this._hdUpdateStudio(this._v);
+      if (key === "motion") {
+        this._hdUpdateStudio(this._v);
+        this._syncUpdateUi(this._v);
+      }
     }
     if (flush) {
       this._hdApplyThrottled.cancel();
@@ -5076,7 +5165,8 @@ class LibreveeLightCard extends HTMLElement {
       b.classList.toggle("is-on", on);
       b.setAttribute("aria-pressed", String(on));
     }
-    if (r.uplMicNote) r.uplMicNote.hidden = !(hd.motion === "sound" && !v.micEnabled);
+    const syncing = this._syncSelectedList().length > 0;
+    if (r.uplMicNote) r.uplMicNote.hidden = !(hd.motion === "sound" && !v.micEnabled && !syncing);
     if (r.uplSpeedSlot) r.uplSpeedSlot.hidden = hd.motion === "still";
     this._uplSpeed?.set(hd.speed);
     this._uplRipWarm?.set(hd.ripple_warm_white);
@@ -5111,6 +5201,7 @@ class LibreveeLightCard extends HTMLElement {
     this._hd.dirty = true;
     this._hdLocalUntil = Date.now() + 2500;
     this._uplUpdateStudio(this._v);
+    if (key === "motion") this._syncUpdateUi(this._v);
     this._paintStage(this._v);
     this._updateSave();
     if (flush) {
@@ -5137,6 +5228,216 @@ class LibreveeLightCard extends HTMLElement {
     if (m === "pendulum") payload.osc_period_s = osc;
     this._update();
     this._call("librevee", "set_motor", payload);
+  }
+
+  // ----- Cross-room synced effects (2+ patched lamps) -----
+
+  _syncSiblings() {
+    const states = this._hass?.states;
+    const primary = this._map?.primary;
+    if (!states || !primary) return [];
+    const out = [];
+    for (const [entity_id, st] of Object.entries(states)) {
+      const attrs = st?.attributes;
+      if (
+        entity_id.startsWith("light.") &&
+        attrs?.controller_patched === true &&
+        (attrs?.controller_patch_caps == null || (Number(attrs.controller_patch_caps) & 0x01) !== 0) &&
+        entity_id !== primary
+      ) {
+        out.push({
+          entity_id,
+          name: String(attrs.friendly_name || entity_id),
+          offline: st.state === "unavailable" || st.state === "unknown",
+        });
+      }
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    return out;
+  }
+
+  _syncSelectedList() {
+    if (!this._sync?.selected?.size) return [];
+    const available = new Set(this._syncSiblings().filter((s) => !s.offline).map((s) => s.entity_id));
+    return [...this._sync.selected].filter((eid) => available.has(eid));
+  }
+
+  _syncHasMic(eid) {
+    const attrs = this._hass?.states?.[eid]?.attributes;
+    if (!attrs) return false;
+    return attrs.controller_patch_caps == null || (Number(attrs.controller_patch_caps) & 0x02) !== 0;
+  }
+
+  _syncMicSource(entityIds) {
+    const capable = entityIds.filter((eid) => this._syncHasMic(eid));
+    if (!capable.length) return "";
+    const cur = this._sync?.micSource;
+    if (cur && capable.includes(cur)) return cur;
+    return capable[0];
+  }
+
+  _syncReconcileStream(v) {
+    if (!this._sync) return;
+    const sig = v?.activeStream ? JSON.stringify(v.activeStream) : null;
+    const prev = this._sync.lastStreamSig;
+    this._sync.lastStreamSig = sig;
+    if (Date.now() < (this._sync.localUntil || 0)) return;
+    if (sig === null) {
+      if (this._sync.active) {
+        this._sync.active = false;
+        this._sync.groupId = null;
+        this._sync.selected.clear();
+      }
+      return;
+    }
+    if (prev !== undefined && sig !== prev && (v.isHd || v.isHdUpl) && this._syncSiblings().length > 0) {
+      this._syncFetchStatus();
+    }
+  }
+
+  async _syncFetchStatus() {
+    if (!this._map?.primary || typeof this._hass?.callWS !== "function") return;
+    if (!this._v?.isHd && !this._v?.isHdUpl) return;
+    if (this._syncSiblings().length === 0) return;
+    const seq = ++this._sync.fetchSeq;
+    this._sync.fetched = true;
+    try {
+      const res = await this._hass.callWS({
+        type: "librevee/stream/sync_status",
+        entity_id: this._map.primary,
+      });
+      if (seq !== this._sync.fetchSeq || Date.now() < (this._sync.localUntil || 0)) return;
+      if (res?.active && Array.isArray(res.groups) && res.groups.length) {
+        const g = res.groups[0];
+        const primary = this._map.primary;
+        this._sync.selected = new Set((g.entity_ids || []).filter((e) => e && e !== primary));
+        this._sync.mode = SYNC_MODES.some(([k]) => k === g.mode) ? g.mode : "mirror";
+        this._sync.micSource = g.mic_source || primary;
+        this._sync.active = true;
+        this._sync.groupId = g.group_id || null;
+      } else {
+        if (this._sync.active) this._sync.selected.clear();
+        this._sync.active = false;
+        this._sync.groupId = null;
+      }
+      if (this._v && this._tab === "studio") {
+        this._syncUpdateUi(this._v);
+        if (this._v.isHd && !MODELS[this._model].zones) this._hdUpdateStudio(this._v);
+        else if (this._v.isHdUpl) this._uplUpdateStudio(this._v);
+      }
+    } catch (_e) {
+      // Backend may be older or unreachable; fail silently without disrupting Studio.
+    }
+  }
+
+  _syncUpdateUi(v) {
+    const r = this._r;
+    if (!r.syncPanel) return;
+    const canStream = Boolean(v && (v.isHd || v.isHdUpl));
+    const siblings = canStream ? this._syncSiblings() : [];
+    if (!canStream || siblings.length === 0) {
+      r.syncPanel.hidden = true;
+      return;
+    }
+    r.syncPanel.hidden = false;
+    if (!this._sync.fetched && this._tab === "studio") this._syncFetchStatus();
+
+    const validSet = new Set(siblings.map((s) => s.entity_id));
+    for (const eid of [...this._sync.selected]) {
+      if (!validSet.has(eid)) this._sync.selected.delete(eid);
+    }
+
+    const sibSig = siblings
+      .map((s) => `${s.entity_id}|${s.name}|${s.offline ? 1 : 0}|${this._sync.selected.has(s.entity_id) ? 1 : 0}`)
+      .join(";;");
+    if (r.syncSiblings.dataset.sig !== sibSig) {
+      r.syncSiblings.dataset.sig = sibSig;
+      r.syncSiblings.innerHTML = siblings
+        .map((s) => {
+          const on = this._sync.selected.has(s.entity_id);
+          return `<button type="button" class="ll-chip${on ? " is-on" : ""}" data-act="sync-lamp" data-eid="${esc(s.entity_id)}" aria-pressed="${on}"${s.offline ? " disabled" : ""}><span class="ll-chip-lbl">${esc(s.name)}</span></button>`;
+        })
+        .join("");
+    }
+
+    const chosen = this._syncSelectedList();
+    const hasChosen = chosen.length > 0;
+    if (r.syncBadge) {
+      r.syncBadge.hidden = !hasChosen;
+      if (hasChosen) r.syncBadge.textContent = `${chosen.length + 1} rooms`;
+    }
+    if (r.syncOpts) r.syncOpts.hidden = !hasChosen;
+    if (!hasChosen) return;
+
+    if (r.syncModes) {
+      for (const b of r.syncModes.querySelectorAll('[data-act="sync-mode"]')) {
+        const on = b.dataset.v === this._sync.mode;
+        b.classList.toggle("is-on", on);
+        b.setAttribute("aria-pressed", String(on));
+      }
+    }
+
+    const isSound = this._hd?.motion === "sound";
+    if (isSound && r.syncMicRail) {
+      const entityIds = [this._map.primary, ...chosen];
+      const nameByEid = new Map(siblings.map((s) => [s.entity_id, s.name]));
+      const micChoices = [
+        { eid: this._map.primary, label: "This lamp" },
+        ...chosen.map((eid) => ({ eid, label: nameByEid.get(eid) || eid })),
+      ].filter((c) => this._syncHasMic(c.eid));
+      const activeMic = this._syncMicSource(entityIds);
+      if (r.syncMicRow) r.syncMicRow.hidden = micChoices.length === 0;
+      const micSig = micChoices.map((c) => `${c.eid}|${c.label}|${c.eid === activeMic ? 1 : 0}`).join(";;");
+      if (r.syncMicRail.dataset.sig !== micSig) {
+        r.syncMicRail.dataset.sig = micSig;
+        r.syncMicRail.innerHTML = micChoices
+          .map((c) => {
+            const on = c.eid === activeMic;
+            return `<button type="button" class="ll-chip${on ? " is-on" : ""}" data-act="sync-mic" data-eid="${esc(c.eid)}" aria-pressed="${on}"><span class="ll-chip-lbl">${esc(c.label)}</span></button>`;
+          })
+          .join("");
+      }
+    } else if (r.syncMicRow) {
+      r.syncMicRow.hidden = true;
+    }
+    if (r.syncFoot) r.syncFoot.hidden = !(this._sync.active || Boolean(v.activeStream));
+  }
+
+  _syncToggleLamp(eid) {
+    if (!eid || (!this._v?.isHd && !this._v?.isHdUpl) || this._v.offline) return;
+    if (this._sync.selected.has(eid)) this._sync.selected.delete(eid);
+    else this._sync.selected.add(eid);
+    this._sync.localUntil = Date.now() + 2500;
+    this._hdEnsureInit(this._v);
+    this._syncUpdateUi(this._v);
+    if (this._v.isHd && !MODELS[this._model].zones) this._hdUpdateStudio(this._v);
+    else if (this._v.isHdUpl) this._uplUpdateStudio(this._v);
+    if (this._syncSelectedList().length > 0) {
+      this._hdApplyNow();
+    } else if (this._sync.active) {
+      this._hdStopStream().then(() => this._update());
+    }
+  }
+
+  _syncSetMode(mode) {
+    if (!SYNC_MODES.some(([k]) => k === mode)) return;
+    this._sync.mode = mode;
+    this._sync.localUntil = Date.now() + 2500;
+    if (this._v) this._syncUpdateUi(this._v);
+    if (this._syncSelectedList().length > 0) {
+      this._hdEnsureInit(this._v);
+      this._hdApplyNow();
+    }
+  }
+
+  _syncSetMicSource(eid) {
+    if (!eid) return;
+    this._sync.micSource = eid;
+    this._sync.localUntil = Date.now() + 2500;
+    if (this._v) this._syncUpdateUi(this._v);
+    if (this._syncSelectedList().length > 0 && this._hd?.motion === "sound") {
+      this._hdApplyNow();
+    }
   }
 
   _updateSave() {
@@ -7814,8 +8115,10 @@ class LibreveeLightCard extends HTMLElement {
     this._paintTabs();
     this._paintArtView();
     if (this._v) {
-      if (key === "studio") this._updateStudio(this._v);
-      else if (key === "scenes") this._updateExplore(this._v, false);
+      if (key === "studio") {
+        this._updateStudio(this._v);
+        this._syncFetchStatus();
+      } else if (key === "scenes") this._updateExplore(this._v, false);
       this._paintChips(this._v);
     }
   }
@@ -8075,6 +8378,18 @@ class LibreveeLightCard extends HTMLElement {
         break;
       case "hd-preset":
         this._hdApplyPreset(t.dataset.name);
+        break;
+      case "sync-lamp":
+        this._syncToggleLamp(t.dataset.eid);
+        break;
+      case "sync-mode":
+        this._syncSetMode(t.dataset.v);
+        break;
+      case "sync-mic":
+        this._syncSetMicSource(t.dataset.eid);
+        break;
+      case "sync-stop":
+        this._hdStopStream().then(() => this._update());
         break;
       case "cell":
         this._toggleSeg(Number(t.dataset.i));

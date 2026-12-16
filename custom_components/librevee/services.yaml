@@ -330,3 +330,52 @@ set_power_budget:
           min: 100
           max: 150
           unit_of_measurement: "%"
+
+sync_stream:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    entity_ids:
+      example: '["light.lyra", "light.uplighter"]'
+      selector:
+        entity:
+          multiple: true
+          filter:
+            integration: librevee
+            domain: light
+    spec:
+      required: true
+      example: '{"colors": ["#ff5500", "#0088ff"], "motion": "flow", "speed": 50}'
+      selector:
+        object:
+    mode:
+      default: mirror
+      selector:
+        select:
+          options:
+            - mirror
+            - wave
+            - complement
+    mic_source:
+      example: light.lyra
+      selector:
+        entity:
+          filter:
+            integration: librevee
+            domain: light
+    name:
+      example: "Evening Sync"
+      selector:
+        text:
+
+stop_sync_stream:
+  fields:
+    entity_id:
+      example: light.lyra
+      selector:
+        entity:
+          filter:
+            integration: librevee
+            domain: light

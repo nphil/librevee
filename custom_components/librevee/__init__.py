@@ -13,9 +13,22 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
     Platform,
 )
-from homeassistant.core import CoreState, Event, HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.core import (
+    CoreState,
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    entity_registry as er,
+    service as ha_service,
+)
+import voluptuous as vol
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.event import async_call_later
 from homeassistant.loader import async_get_integration
@@ -63,6 +76,7 @@ from .migration import (
     collect_govee_snapshot,
 )
 from .room_sensor import async_setup_room_sensors
+from .stream_sync import DATA_KEY as SYNC_DATA_KEY, SYNC_MODES, StreamSyncManager
 
 _LOGGER = logging.getLogger(__name__)
 _STATIC_PATH_KEY = f"{DOMAIN}_static_path_registered"
@@ -90,13 +104,169 @@ _LOOKS_LOCK_KEY = f"{DOMAIN}_looks_lock"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
+_SYNC_STREAM_SERVICE = "sync_stream"
+_STOP_SYNC_STREAM_SERVICE = "stop_sync_stream"
+_SPEC_FIELDS = (
+    "stops",
+    "colors",
+    "smooth",
+    "motion",
+    "speed",
+    "warm_white",
+    "cold_white",
+    "brightness",
+    "brightness_pct",
+    "white_blend",
+    "ripple_color",
+    "ripple_warm_white",
+    "ripple_cold_white",
+    "ripple_white_blend",
+    "motor",
+    "motor_mode",
+    "motor_freq",
+    "motor_osc_s",
+)
+
+_SYNC_STREAM_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entity_id"): cv.entity_ids,
+        vol.Optional("entity_ids"): cv.entity_ids,
+        vol.Optional("spec"): dict,
+        vol.Optional("mode", default="mirror"): vol.In(SYNC_MODES),
+        vol.Optional("mic_source"): vol.Any(None, cv.entity_id),
+        vol.Optional("mic_source_entity_id"): vol.Any(None, cv.entity_id),
+        vol.Optional("name"): vol.Any(None, vol.All(str, vol.Length(max=60))),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+
+_STOP_SYNC_STREAM_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entity_id"): cv.entity_ids,
+        vol.Optional("entity_ids"): cv.entity_ids,
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+
+
+async def _async_extract_sync_entity_ids(
+    hass: HomeAssistant, call: ServiceCall
+) -> list[str]:
+    """Extract target entity IDs from HA Target picker (area/device/entity/group) + explicit fields."""
+    explicit: list[str] = []
+    for key in ("entity_ids", "entity_id"):
+        raw = call.data.get(key)
+        if isinstance(raw, str):
+            explicit.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            explicit.extend(str(e) for e in raw)
+
+    extracted = await ha_service.async_extract_entity_ids(call)
+    has_indirect_target = any(
+        call.data.get(k) for k in ("area_id", "device_id", "floor_id", "label_id")
+    )
+    ent_reg = er.async_get(hass)
+
+    def _is_librevee_lamp_light(eid: str) -> bool:
+        ent = ent_reg.async_get(eid)
+        if ent is None or ent.domain != "light" or ent.platform != DOMAIN:
+            return False
+        cfg = (
+            hass.config_entries.async_get_entry(ent.config_entry_id)
+            if ent.config_entry_id
+            else None
+        )
+        return isinstance(getattr(cfg, "runtime_data", None), LibreveeLamp)
+
+    entity_ids: list[str] = []
+    seen: set[str] = set()
+    for eid in explicit:
+        # If an explicit entity_id was a HA light group expanded into members, prefer its members.
+        if eid not in extracted and extracted and not _is_librevee_lamp_light(eid):
+            st = hass.states.get(eid)
+            if st is not None and "entity_id" in st.attributes:
+                continue
+        if eid not in seen:
+            seen.add(eid)
+            entity_ids.append(eid)
+
+    for eid in sorted(extracted):
+        if eid in seen:
+            continue
+        if has_indirect_target and not _is_librevee_lamp_light(eid):
+            continue
+        seen.add(eid)
+        entity_ids.append(eid)
+
+    return entity_ids
+
+
+def _async_register_sync_services(hass: HomeAssistant) -> None:
+    """Register domain-level cross-room sync streaming services."""
+
+    async def _handle_sync_stream(call: ServiceCall) -> dict:
+        mgr: StreamSyncManager = hass.data[SYNC_DATA_KEY]
+        entity_ids = await _async_extract_sync_entity_ids(hass, call)
+        if not entity_ids:
+            raise ServiceValidationError(
+                "Provide at least 2 lamp entities in entity_id, entity_ids, or target"
+            )
+        raw_spec = call.data.get("spec")
+        if raw_spec is None:
+            raw_spec = {k: call.data[k] for k in _SPEC_FIELDS if k in call.data}
+        mic_source = call.data.get("mic_source") or call.data.get("mic_source_entity_id")
+        return await mgr.async_start_sync(
+            entity_ids,
+            raw_spec,
+            mode=call.data.get("mode", "mirror"),
+            mic_source_entity_id=mic_source,
+            name=call.data.get("name"),
+        )
+
+    async def _handle_stop_sync_stream(call: ServiceCall) -> dict:
+        mgr: StreamSyncManager = hass.data[SYNC_DATA_KEY]
+        entity_ids = await _async_extract_sync_entity_ids(hass, call)
+        if not entity_ids:
+            return await mgr.async_stop_sync(None)
+        stopped_groups: list[str] = []
+        for eid in entity_ids:
+            res = await mgr.async_stop_sync(eid)
+            stopped_groups.extend(res["stopped_groups"])
+        return {"stopped": bool(stopped_groups), "stopped_groups": stopped_groups}
+
+    if not hass.services.has_service(DOMAIN, _SYNC_STREAM_SERVICE):
+        hass.services.async_register(
+            DOMAIN,
+            _SYNC_STREAM_SERVICE,
+            _handle_sync_stream,
+            schema=_SYNC_STREAM_SCHEMA,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+    if not hass.services.has_service(DOMAIN, _STOP_SYNC_STREAM_SERVICE):
+        hass.services.async_register(
+            DOMAIN,
+            _STOP_SYNC_STREAM_SERVICE,
+            _handle_stop_sync_stream,
+            schema=_STOP_SYNC_STREAM_SCHEMA,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up what does not depend on a config entry: room sensors, the AI looks API."""
+    """Set up what does not depend on a config entry: room sensors, AI looks, sync manager."""
     await async_setup_room_sensors(hass)
     hass.data[AI_DATA_KEY] = AiManager(hass)  # the rules engine works without any AI entry
     async_register_ai_api(hass)
     hass.data[PALETTES_DATA_KEY] = PaletteManager(hass)
     async_register_palettes_api(hass)
+    sync_mgr = StreamSyncManager(hass)
+    hass.data[SYNC_DATA_KEY] = sync_mgr
+
+    async def _stop_sync_on_shutdown(_event: Event) -> None:
+        await sync_mgr.async_stop_sync(None)
+
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _stop_sync_on_shutdown)
+    _async_register_sync_services(hass)
     async_register_effects_api(hass)
     return True
 

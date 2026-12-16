@@ -202,6 +202,8 @@ class H6072Sim:
         self.rf_next_key = 0
         self.brightness_calls: list[int] = []
         self.stock_uart_handlers_called: list[int] = []
+        self.audio_init_calls = 0
+        self.audio_init_allocates = True
 
         uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         self.uc = uc
@@ -470,6 +472,15 @@ class H6072Sim:
             self._skip(k)
             return
 
+        if addr == patcher.AUDIO_INIT:
+            self.audio_init_calls += 1
+            if self.audio_init_allocates:
+                self.setup_mic_ringbuf([])
+                self._skip(0)
+            else:
+                self._skip(-1)
+            return
+
         if addr == BRIGHTNESS_TARGET_FN:
             self.brightness_calls.append(uc.reg_read(UC_ARM_REG_R0))
             self._skip(0)
@@ -518,10 +529,32 @@ class H6072Sim:
         rb_size = 0x400
         raw = struct.pack(f"<{len(samples)}h", *samples)
         assert len(raw) < rb_size
-        self.uc.mem_write(rb_data, raw)
+        if raw:
+            self.uc.mem_write(rb_data, raw)
         # struct ringbuf_t: {u32 size, u32 count, u32 head, u32 tail, u32 data_ptr}
         self.uc.mem_write(rb_hdr, struct.pack("<5I", rb_size, len(raw), 0, len(raw), rb_data))
         self.uc.mem_write(patcher.MIC_RINGBUF_PTR, struct.pack("<I", rb_hdr))
+
+    def push_mic_samples(self, samples: list[int]) -> int:
+        """Append int16 PCM samples into the active H6072 ringbuf_t with real circular wrap-around."""
+        rb_hdr = self.u32(patcher.MIC_RINGBUF_PTR)
+        if not rb_hdr:
+            return 0
+        rb_size, _, head, tail, data_ptr = struct.unpack("<5I", bytes(self.uc.mem_read(rb_hdr, 20)))
+        used = (tail - head) % rb_size
+        free = rb_size - 1 - used
+        raw = struct.pack(f"<{len(samples)}h", *samples)
+        if len(raw) > free:
+            return 0
+        first = min(len(raw), rb_size - tail)
+        if first:
+            self.uc.mem_write(data_ptr + tail, raw[:first])
+        if first < len(raw):
+            self.uc.mem_write(data_ptr, raw[first:])
+        new_tail = (tail + len(raw)) % rb_size
+        new_used = (new_tail - head) % rb_size
+        self.uc.mem_write(rb_hdr + 4, struct.pack("<3I", new_used, head, new_tail))
+        return len(samples)
 
 
 # ==================================================================
@@ -1133,7 +1166,7 @@ def test_mutating_0x83_releases_e0_while_0xaa_0xa4_0xa5_keep_lease_alive(h6072_s
 
 def test_mic_rate_limit_works_when_millis_is_zero(h6072_stock, h6072_rom, h6072_patched):
     """Regression test: dedicated OFF_MIC_SENT flag keeps 10 Hz rate-limiting intact even if
-    the first E1 report is emitted at MILLIS() == 0."""
+    the first E1 report is emitted at MILLIS() == 0 (after the initial cold-start flush tick)."""
     patched, addrs = h6072_patched
     flash = make_dual_bank_flash(h6072_stock, patched)
     sim = H6072Sim(h6072_rom, flash, bank="B")
@@ -1143,7 +1176,12 @@ def test_mic_rate_limit_works_when_millis_is_zero(h6072_stock, h6072_rom, h6072_
     sim.feed_uart(0xE2, b"\x01")
     sim.uart_sent.clear()
 
-    # t = 0 ms: first E1 sent, OFF_MIC_SENT becomes 1
+    # First tick flushes stale ringbuf without emitting E1
+    sim.call(addrs["main_tick"])
+    assert sim.uart_sent == []
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 0
+
+    # t = 0 ms: first live E1 sent, OFF_MIC_SENT becomes 1
     sim.setup_mic_ringbuf(pcm)
     sim.call(addrs["main_tick"])
     assert len(sim.uart_sent) == 1 and sim.uart_sent[0][0] == 0xE1
@@ -1161,6 +1199,187 @@ def test_mic_rate_limit_works_when_millis_is_zero(h6072_stock, h6072_rom, h6072_
     sim.setup_mic_ringbuf(pcm)
     sim.call(addrs["main_tick"])
     assert len(sim.uart_sent) == 2 and sim.uart_sent[1][0] == 0xE1
+
+
+def test_mic_cold_start_while_lamp_is_off(h6072_stock, h6072_rom, h6072_patched):
+    """Cold-start microphone reporting works cleanly while the lamp is OFF (LAMP_IS_ON == 0)."""
+    patched, addrs = h6072_patched
+    flash = make_dual_bank_flash(h6072_stock, patched)
+    sim = H6072Sim(h6072_rom, flash, bank="B")
+
+    # Turn lamp OFF and verify stock LAMP_IS_ON() returns 0
+    sim.uc.mem_write(LAMP_STATE_ADDR + 4, b"\x00")
+    assert sim.call(patcher.LAMP_IS_ON) == 0
+
+    # Enable E2 while lamp is OFF (cold-inits ringbuf because MIC_RINGBUF_PTR == 0)
+    sim.now_ms = 1000
+    sim.feed_uart(0xE2, b"\x01")
+    assert sim.uart_sent[-1] == (0xE2, bytes([1, 10]))
+    assert sim.audio_init_calls == 1
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 1
+    sim.uart_sent.clear()
+
+    # First tick flushes cleanly without emitting E1
+    sim.now_ms = 1020
+    sim.call(addrs["main_tick"])
+    assert sim.uart_sent == []
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 0
+
+    # Subsequent live audio ticks while lamp remains OFF emit live E1 frames at <= 10 Hz
+    live_pcm = [int(4000 * math.sin(2 * math.pi * 0.08 * i)) for i in range(160)]
+    expected_level = (sum(abs(x) for x in live_pcm) // len(live_pcm)) >> patcher.MIC_LEVEL_SHIFT
+    reports: list[tuple[int, int, int, int]] = []
+    for tick in range(12):
+        sim.now_ms = 1040 + tick * 20
+        assert sim.push_mic_samples(live_pcm) == len(live_pcm)
+        before = len(sim.uart_sent)
+        sim.call(addrs["main_tick"])
+        for cmd, pl in sim.uart_sent[before:]:
+            assert cmd == 0xE1 and len(pl) == 3
+            reports.append((sim.now_ms, pl[0], pl[1], pl[2]))
+
+    assert sim.call(patcher.LAMP_IS_ON) == 0
+    assert len(reports) >= 3
+    assert all(b[0] - a[0] >= 100 for a, b in zip(reports, reports[1:]))
+    assert all(r[1] == expected_level and r[3] == expected_level for r in reports)
+
+
+def test_mic_flushes_stale_loud_backlog_before_first_e1(h6072_stock, h6072_rom, h6072_patched):
+    """Stale loud PCM samples queued before E2 01 are completely flushed on the first tick
+    and must NOT leak into the first live E1 report."""
+    patched, addrs = h6072_patched
+    flash = make_dual_bank_flash(h6072_stock, patched)
+    sim = H6072Sim(h6072_rom, flash, bank="B")
+
+    # Seed 500 loud stale samples (near full 512-sample ring buffer) while mic reporting is OFF
+    stale_loud = [24000 if (i & 1) == 0 else -24000 for i in range(500)]
+    sim.setup_mic_ringbuf(stale_loud)
+    assert sim.call(patcher.MIC_SAMPLE_COUNT) == 500
+
+    # Enable E2 01: sets OFF_MIC_FLUSH = 1 and zeroes EMA/peak/beat/sent baseline
+    sim.now_ms = 5000
+    sim.feed_uart(0xE2, b"\x01")
+    assert sim.uart_sent[-1] == (0xE2, bytes([1, 10]))
+    assert sim.audio_init_calls == 0  # ringbuf already existed
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 1
+    assert sim.u32(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_AVG) == 0
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_PEAK) == 0
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_BEAT) == 0
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_SENT) == 0
+    sim.uart_sent.clear()
+
+    # First tick drains all 500 stale samples (4 batches: 128+128+128+116) and emits ZERO E1!
+    sim.now_ms = 5020
+    sim.call(addrs["main_tick"])
+    assert sim.uart_sent == []
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 0
+    assert sim.call(patcher.MIC_SAMPLE_COUNT) == 0
+
+    # Next tick with quiet live audio reports low level (zero stale loud burst leakage!)
+    quiet_live = [320 if (i & 1) == 0 else -320 for i in range(160)]
+    assert sim.push_mic_samples(quiet_live) == 160
+    sim.now_ms = 5040
+    sim.call(addrs["main_tick"])
+    assert len(sim.uart_sent) == 1
+    cmd, pl = sim.uart_sent[0]
+    assert cmd == 0xE1 and len(pl) == 3
+    level, beat, peak = pl
+    assert level == (320 >> patcher.MIC_LEVEL_SHIFT) == 10
+    assert beat == 0
+    assert peak == 10
+    assert sim.call(patcher.MIC_SAMPLE_COUNT) == 0
+
+
+def test_mic_sustained_8khz_stream_drains_without_backlog(h6072_stock, h6072_rom, h6072_patched):
+    """Sustained 8 kHz stream (160 samples per 20 ms tick across circular wrap-arounds) drains
+    completely on every tick with zero leftover backlog, and averages accurately across batches."""
+    patched, addrs = h6072_patched
+    flash = make_dual_bank_flash(h6072_stock, patched)
+    sim = H6072Sim(h6072_rom, flash, bank="B")
+
+    sim.setup_mic_ringbuf([])
+    sim.now_ms = 1000
+    sim.feed_uart(0xE2, b"\x01")
+    sim.uart_sent.clear()
+
+    # Flush tick
+    sim.call(addrs["main_tick"])
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 0
+
+    # 20 consecutive 20 ms ticks x 160 samples = 3,200 samples (> 3x 1024-byte circular buffer)
+    reports: list[tuple[int, int, int, int]] = []
+    for tick in range(20):
+        sim.now_ms = 1020 + tick * 20
+        # 160 samples (> MIC_MAX_DRAIN_SAMPLES=128) forces 2 batches (128 + 32) every tick
+        chunk = [640 if (i & 1) == 0 else -640 for i in range(160)]
+        assert sim.push_mic_samples(chunk) == 160
+        assert sim.call(patcher.MIC_SAMPLE_COUNT) == 160
+        before = len(sim.uart_sent)
+        sim.call(addrs["main_tick"])
+        # Zero leftover samples in ring buffer after every single tick!
+        assert sim.call(patcher.MIC_SAMPLE_COUNT) == 0, f"backlog left on tick {tick}"
+        for cmd, pl in sim.uart_sent[before:]:
+            assert cmd == 0xE1 and len(pl) == 3
+            reports.append((sim.now_ms, pl[0], pl[1], pl[2]))
+
+    assert len(reports) == 4  # ticks 0, 5, 10, 15 (1020, 1120, 1220, 1320 ms)
+    assert all(b[0] - a[0] >= 100 for a, b in zip(reports, reports[1:]))
+    assert all(r[1] == (640 >> patcher.MIC_LEVEL_SHIFT) == 20 for r in reports)
+
+    # Multi-batch accuracy check: 320 samples spanning 3 batches (128 quiet + 192 loud)
+    # avg = (128*320 + 192*3520) / 320 = 2240 -> 2240 >> 5 = 70
+    sim.uart_sent.clear()
+    sim.now_ms = 2000
+    mixed = [320] * 128 + [-3520] * 192
+    assert sim.push_mic_samples(mixed) == 320
+    sim.call(addrs["main_tick"])
+    assert sim.call(patcher.MIC_SAMPLE_COUNT) == 0
+    assert len(sim.uart_sent) == 1
+    assert sim.uart_sent[0][0] == 0xE1
+    assert sim.uart_sent[0][1][0] == 70
+
+    # Empty ring buffer tick must safely guard total_samples == 0 without divide-by-zero or E1
+    sim.uart_sent.clear()
+    sim.now_ms = 2200
+    sim.call(addrs["main_tick"])
+    assert sim.uart_sent == []
+
+
+def test_mic_e2_enable_calls_audio_init_when_ringbuf_is_null(h6072_stock, h6072_rom, h6072_patched):
+    """When MIC_RINGBUF_PTR == 0 on E2 01, AUDIO_INIT (0x01019058) is invoked to cold-init
+    the codec/I2S/ringbuf; re-enabling once initialized does not call AUDIO_INIT again;
+    failed AUDIO_INIT (leaving MIC_RINGBUF_PTR == 0) stays null-safe on main_tick."""
+    patched, addrs = h6072_patched
+    flash = make_dual_bank_flash(h6072_stock, patched)
+    sim = H6072Sim(h6072_rom, flash, bank="B")
+
+    # 1. Cold-init when MIC_RINGBUF_PTR == 0
+    assert sim.u32(patcher.MIC_RINGBUF_PTR) == 0
+    assert sim.audio_init_calls == 0
+    sim.feed_uart(0xE2, b"\x01")
+    assert sim.audio_init_calls == 1
+    assert sim.u32(patcher.MIC_RINGBUF_PTR) != 0
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_EN) == 1
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 1
+    assert sim.uart_sent[-1] == (0xE2, bytes([1, 10]))
+
+    # 2. Disable -> re-enable while MIC_RINGBUF_PTR != 0 does NOT re-call AUDIO_INIT
+    sim.feed_uart(0xE2, b"\x00")
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_EN) == 0
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 0
+    sim.feed_uart(0xE2, b"\x01")
+    assert sim.audio_init_calls == 1
+    assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_MIC_FLUSH) == 1
+
+    # 3. Null-safety if AUDIO_INIT fails and leaves MIC_RINGBUF_PTR == 0
+    sim_fail = H6072Sim(h6072_rom, flash, bank="B")
+    sim_fail.audio_init_allocates = False
+    sim_fail.feed_uart(0xE2, b"\x01")
+    assert sim_fail.audio_init_calls == 1
+    assert sim_fail.u32(patcher.MIC_RINGBUF_PTR) == 0
+    sim_fail.uart_sent.clear()
+    sim_fail.call(addrs["main_tick"])
+    assert sim_fail.uart_sent == []
 
 
 def test_bootguard_sector_wrap_preserves_failure_count_across_erase(h6072_stock, h6072_rom, h6072_patched):

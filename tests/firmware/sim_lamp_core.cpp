@@ -803,6 +803,89 @@ int main(int argc, char **argv) {
         }
       }
     }
+  } else if (mode == "ddp" && argc >= 3) {
+    // Scripted harness for DDP v1 receiver and H6072/H60B0/Razer conversion helpers.
+    const Profile *profile = profile_by_name(argv[2]);
+    if (profile == nullptr)
+      return 2;
+    DdpReceiver ddp(profile);
+    std::istringstream lines(input);
+    std::string line;
+    while (std::getline(lines, line)) {
+      std::istringstream words(line);
+      std::string cmd;
+      words >> cmd;
+      if (cmd.empty())
+        continue;
+      if (cmd == "pkt") {
+        std::string hex;
+        words >> hex;
+        auto raw = from_hex(hex);
+        std::vector<uint8_t> reply;
+        auto res = ddp.feed(raw.data(), raw.size(), reply);
+        switch (res) {
+          case DdpReceiver::Result::INVALID:
+            printf("res INVALID\n");
+            break;
+          case DdpReceiver::Result::NONE:
+            printf("res NONE\n");
+            break;
+          case DdpReceiver::Result::BUFFERED:
+            printf("res BUFFERED len=%zu\n", ddp.frame_len());
+            break;
+          case DdpReceiver::Result::PUSH:
+            printf("res PUSH len=%zu ", ddp.frame_len());
+            print_hex(ddp.frame_data(), ddp.frame_len());
+            printf("\n");
+            break;
+          case DdpReceiver::Result::QUERY_REPLY:
+            printf("res QUERY ");
+            print_hex(reply.data(), reply.size());
+            printf("\n");
+            break;
+        }
+      } else if (cmd == "h6072") {
+        int rev = 1;
+        unsigned lease = 300;
+        words >> rev >> lease;
+        H6072StreamFrame f;
+        if (ddp_to_h6072_stream(ddp.frame_data(), ddp.frame_len(), rev != 0, static_cast<uint16_t>(lease), f)) {
+          printf("h6072 %u %u ", static_cast<unsigned>(f.ww), static_cast<unsigned>(f.cw));
+          print_hex(f.pixels, sizeof(f.pixels));
+          printf("\n");
+        } else {
+          printf("h6072 invalid\n");
+        }
+      } else if (cmd == "h60b0") {
+        unsigned lease = 300;
+        words >> lease;
+        H60B0StreamFrameV2 f;
+        if (ddp_to_h60b0_stream_v2(ddp.frame_data(), ddp.frame_len(), static_cast<uint16_t>(lease), f)) {
+          printf("h60b0 ");
+          print_hex(f.ring, sizeof(f.ring));
+          printf(" %02X%02X%02X %u %u %u %u\n", f.ripple_r, f.ripple_g, f.ripple_b, f.ripple_ww, f.ripple_cw,
+                 f.bottom_ww, f.bottom_cw);
+        } else {
+          printf("h60b0 invalid\n");
+        }
+      } else if (cmd == "razer") {
+        int rev = 0;
+        words >> rev;
+        std::vector<uint8_t> pkt;
+        if (ddp_to_razer_b0(ddp.frame_data(), ddp.frame_len(), *profile, rev != 0, pkt)) {
+          bool ok = razer_packet_ok(pkt.data(), pkt.size(), profile->razer_max_points);
+          printf("razer ok=%d ", ok ? 1 : 0);
+          print_hex(pkt.data(), pkt.size());
+          printf("\n");
+        } else {
+          printf("razer invalid\n");
+        }
+      } else if (cmd == "stats") {
+        printf("stats rx=%u push=%u bad=%u query=%u\n", ddp.rx, ddp.push, ddp.bad, ddp.query);
+      } else if (cmd == "reset") {
+        ddp.reset();
+      }
+    }
   } else {
     return 2;
   }

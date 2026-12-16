@@ -207,6 +207,9 @@ librevee_lamp:
   # and auto-reverts to 115200 after 500 ms idle, 1500 ms Wi-Fi RX silence, or 2000 ms controller
   # revert. Strictly gated on E3 cap.
   fast_baud: 460800
+  # Direct DDP (UDP :4048) receiver for Hyperion, SignalRGB, LedFX, WLED and xLights streaming
+  # (9 RGB pixels: 8-LED side ring + PC6 ripple RGB, plus optional 4 white channels).
+  ddp: true
   # First-boot flash backup (the whole 4 MB chip, read-only). Press "Start flash backup" in
   # Home Assistant, then download twice and compare:
   #   curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"

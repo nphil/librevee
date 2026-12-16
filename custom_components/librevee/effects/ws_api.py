@@ -17,6 +17,7 @@ from ..looks import KIND_DIY
 from ..palettes.ws_api import _HEX, _STOP
 from ..preview import DEFAULT_SECONDS, MAX_SECONDS
 from ..stream_engine import HD_MOTIONS, normalize_stream_spec
+from ..stream_sync import DATA_KEY as SYNC_DATA_KEY, SYNC_MODES, StreamSyncManager, SyncError
 from .items import frames_result_for, prepare_apply
 from .encoder import NATIVE_MOTIONS
 
@@ -48,6 +49,14 @@ ITEM = vol.Schema(
 )
 
 
+def _sync_manager(hass: HomeAssistant) -> StreamSyncManager:
+    mgr = hass.data.get(SYNC_DATA_KEY)
+    if mgr is None:
+        mgr = StreamSyncManager(hass)
+        hass.data[SYNC_DATA_KEY] = mgr
+    return mgr
+
+
 @callback
 def async_register(hass: HomeAssistant) -> None:
     for handler in (
@@ -58,6 +67,9 @@ def async_register(hass: HomeAssistant) -> None:
         ws_stream_apply,
         ws_stream_save,
         ws_stream_stop,
+        ws_stream_sync,
+        ws_stream_sync_stop,
+        ws_stream_sync_status,
     ):
         websocket_api.async_register_command(hass, handler)
 
@@ -214,6 +226,74 @@ async def ws_stream_stop(hass: HomeAssistant, connection: websocket_api.ActiveCo
         _fail(connection, msg["id"], err)
         return
     connection.send_result(msg["id"], {"stopped": True})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "librevee/stream/sync",
+        vol.Required("entity_ids"): vol.All([cv.entity_id], vol.Length(min=2)),
+        vol.Required("spec"): dict,
+        vol.Optional("mode", default="mirror"): vol.In(SYNC_MODES),
+        vol.Optional("mic_source"): vol.Any(None, cv.entity_id),
+        vol.Optional("name"): vol.Any(None, vol.All(str, vol.Length(max=60))),
+    }
+)
+@websocket_api.async_response
+async def ws_stream_sync(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Start or live-update a synchronized HD stream across 2+ patched Librevee lamps."""
+    try:
+        res = await _sync_manager(hass).async_start_sync(
+            msg["entity_ids"],
+            msg["spec"],
+            mode=msg["mode"],
+            mic_source_entity_id=msg.get("mic_source"),
+            name=msg.get("name"),
+        )
+    except SyncError as err:
+        connection.send_error(msg["id"], err.code, str(err))
+        return
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_format", str(err))
+        return
+    connection.send_result(msg["id"], {"synced": True, **res})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "librevee/stream/sync_stop",
+        vol.Optional("entity_id"): vol.Any(None, cv.entity_id),
+    }
+)
+@websocket_api.async_response
+async def ws_stream_sync_stop(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Stop the active sync group containing `entity_id` (or all active sync groups)."""
+    try:
+        res = await _sync_manager(hass).async_stop_sync(msg.get("entity_id"))
+    except SyncError as err:
+        connection.send_error(msg["id"], err.code, str(err))
+        return
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_format", str(err))
+        return
+    connection.send_result(msg["id"], res)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "librevee/stream/sync_status",
+        vol.Optional("entity_id"): vol.Any(None, cv.entity_id),
+    }
+)
+@callback
+def ws_stream_sync_status(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Return active cross-room sync group status."""
+    connection.send_result(msg["id"], _sync_manager(hass).status(msg.get("entity_id")))
 
 
 def _check(lamp, msg: dict[str, Any]) -> None:
