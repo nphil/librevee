@@ -2,7 +2,7 @@
 
 **Observed** (static analysis of official `H6072_controller_HW3.02.00_SW2.04.10.bin`, 218,772 bytes, plus read-only Bluetooth 128 KiB boot ROM dump and full physical 512 KiB flash backup from an H6072 unit on 2026-12-15): the H6072 lighting/Bluetooth controller uses the **same Freqchip FR801xH mask ROM** as the H60B0 Uplighter (`docs/devices/h60b0-light-controller.md`), paired with a **512 KiB SPI flash chip** (`0x80000`) and an unencrypted Bluetooth link. Function addresses below use the image's `0x01000000` XIP base; offsets are from the start of the 2.04.10 file.
 
-**No custom firmware has been installed.** Every finding is marked **Observed** (binary/ROM/read-only probe) or **Inferred**.
+**Status update (2026-12-16):** Custom **`BootGuard + Patch 2`** controller firmware built on this analysis ([`tools/controller_patch_h6072.py`](../../tools/controller_patch_h6072.py)) is now **live-verified on H6072 hardware** (`v5` on Bank B, `0x73000 = 0xFC`, golden stock `2.04.10` `v4` untouched on Bank A; see [`custom-controller-firmware.md`](custom-controller-firmware.md#16-controller-bootguard-pmu-watchdog--fault-rollback-unicorn-verified-2026-12-15) and [`lamp-firmware-architecture.md`](lamp-firmware-architecture.md)). Sections below preserve the original static/ROM/flash analysis; every finding is marked **Observed** or **Inferred**.
 
 ---
 

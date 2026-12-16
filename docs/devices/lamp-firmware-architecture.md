@@ -1,0 +1,238 @@
+# Librevee Lamp Firmware & Platform Architecture
+
+This is the single starting reference for understanding how Librevee controls and liberates the **Govee H6072 Lyra** and **Govee H60B0 Uplighter** floor lamps end-to-end — from the Home Assistant dashboard card down to all four microcontrollers (two Realtek Wi-Fi chips and two Freqchip lighting-controller chips), wireless flashing, and automatic A/B rollback.
+
+**Status:** Both lamps are **live-verified on hardware** running custom firmware on **both** chips — **100% open-source ESPHome C++** on the Wi-Fi chip and **reproducible ARM Thumb `BootGuard + Patch 2`** on the lighting chip (with untouched stock firmware anchored permanently in Bank A for automatic rollback).
+
+---
+
+## 1. End-to-End System Topology
+
+Each lamp contains **two independent computers** connected over an internal 3.3 V UART link (`115200` baud idle, automatically switching to `460800` baud during high-FPS streaming):
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Home Assistant (custom_components/librevee)                                  │
+│                                                                              │
+│  Lucent Light Card (www/librevee-light-card.js)                              │
+│         │  HA entities + WebSocket (librevee/stream/*, ai/*, palettes/*)     │
+│         ▼                                                                    │
+│  LibreveeLamp (lamp.py)                                                      │
+│   ├── frames.py           20-byte Govee frames, scenes, native effects       │
+│   ├── stream_engine.py    35 fps (H6072 132-LED) / 50 fps (H60B0 3-zone)     │
+│   ├── preview.py          Temporary preview + backend revert timer           │
+│   ├── ai/ & palettes/     AI Look Builder + WLED / Color Hunt / LIFX         │
+│   └── Transport layer:                                                       │
+│        ├── esphome_transport.py  Encrypted Native API (TCP :6053, Noise PSK) │
+│        │                         + instant state_json push + pt_reply        │
+│        └── lan.py                UDP :4003 fast Razer/stream bypass          │
+│                                  (also standalone stock-lamp LAN control)    │
+└───────────────────────────────┬──────────────────────────────────────────────┘
+                                │ Wi-Fi (LAN only, zero cloud)
+                                │ Encrypted TCP :6053 + optional UDP :4003
+                                ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Chip 1 — Wi-Fi Module (Realtek AmebaZ2: RTL8720CF on H6072 / CM on H60B0)    │
+│ Firmware: 100% open-source ESPHome + LibreTiny (components/librevee_lamp/)   │
+│                                                                              │
+│  ├── librevee_lamp.cpp    ESPHome adapter, encrypted lamp_* API actions,     │
+│  │                        LwIP fast-select UDP wake (4–7 ms median)          │
+│  ├── lamp_core.h          Portable C++ UART codec, LAN JSON parser,          │
+│  │                        E3 PatchGate, E0 planners, E4 BaudManager          │
+│  ├── boot_guard.cpp       A/B OTA rollback (preserve_fallback_on_ota: true)  │
+│  └── flash_backup.cpp     Read-only HTTP full-chip flash dumper (:8099)      │
+└───────────────────────────────┬──────────────────────────────────────────────┘
+                                │ Internal UART0 (PA14 TX / PA13 RX)
+                                │ 115200 8N1 idle ↔ 460800 8N1 during E0 stream
+                                │ Framed: 55 01 <len:u32be> <cmd> <data> <sum8>
+                                ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Chip 2 — Lighting & BLE Controller (Freqchip FR801xH Cortex-M3, 128 KB ROM)   │
+│ Firmware: Stock Govee base + reproducible ARM Thumb BootGuard + Patch 2      │
+│           Bank A = untouched golden stock anchor (automatic rollback target) │
+│           Bank B = custom BootGuard + Patch 2 (active)                       │
+│                                                                              │
+│  ├── Stock base preserved: built-in scenes, native effects, BLE OTA,         │
+│  │                         power-rail sequencing, hardware calibration       │
+│  ├── BootGuard:           PMU direct-reset WDT + RAM fault catcher +         │
+│  │                        6-boot Bank B counter → bit-clear +0x58 → Bank A   │
+│  └── Patch 2 hooks:       E3 discovery, E0 direct LED/PWM stream, E4 fast    │
+│                           baud, E5 RF/button push, E1/E2 cold-start mic,     │
+│                           E6 motor control & E7 PSU budget (H60B0), low dim  │
+└───────────────────────────────┬──────────────────────────────────────────────┘
+                                │ Direct hardware peripherals
+                                ▼
+   H6072 Lyra:  132 RGB LEDs (PB6 SPI) · Warm/Cold White 20 kHz PWM (PC2/PC3)
+                RF Remote Receiver (PD7) · 8 kHz I²S Microphone
+   H60B0 Uplighter:  8-LED Side Ring (PD6 SPI) · Ripple RGB (PC6 SPI) +
+                     Ripple WW/CW 15 kHz PWM (PB7/PB6) · Bottom WW/CW (PD1/PD0)
+                     Ripple Motor PWM (PC4, 15–180 Hz fwd/rev/pendulum)
+                     2 Physical Buttons / 14 Gestures (PB1/PB5) · 8 kHz I²S Mic
+```
+
+---
+
+## 2. Four-Chip Hardware & Verified Flash Map
+
+Every flash offset below was verified from matching double-read full-chip backups on real hardware (never guessed from generic board definitions).
+
+### Wi-Fi Modules (Realtek AmebaZ2)
+
+| Property | H6072 Lyra (`RTL8720CF`) | H60B0 Uplighter (`RTL8720CM`) |
+|---|---|---|
+| **Flash size** | 2 MiB (`0x200000`) | 4 MiB (`0x400000`) |
+| **Bootloader** | `0x004000+0x008000` (serial-selecting, no `"fw1 USE"`) | `0x004000+0x008000` (serial-selecting, no `"fw1 USE"`) |
+| **OTA1 / OTA2** | `0x00C000+0xE0000` / `0x0EC000+0xE0000` (896 KiB each) | `0x00C000+0x1D0000` / `0x1DC000+0x1D0000` (1,856 KiB each) |
+| **ESPHome `kvs`** | `0x1F8000+0x7000` (`tail 0x1FF000+0x1000`) | `0x3FB000+0x4000` (`tail 0x3FF000+0x1000`) |
+| **Protected stock data** | `0x1FF000` (SDK Wi-Fi restore sector) | `0x3F7000` (GIDv2), **`0x3F8000` (Matter factory DAC/keys)**, `0x3FA000` (GID backup) |
+| **Wi-Fi UART0 pins** | `PA14` TX / `PA13` RX (`1024 B` RX buffer) | `PA14` TX / `PA13` RX (`1024 B` RX buffer) |
+| **ESPHome YAML** | [`esphome/librevee-h6072.yaml`](../../esphome/librevee-h6072.yaml) | [`esphome/librevee-h60b0.yaml`](../../esphome/librevee-h60b0.yaml) |
+| **Measured UDP latency** | `2.91 ms` min / **`6.81 ms` median** / `17.22 ms` p90 | `2.89 ms` min / **`4.05 ms` median** / `8.41 ms` p90 |
+| **Stage 2 image size** | `591,777 B` (of `917,504 B` slot) | `605,425 B` (of `1,900,544 B` slot, 34.5% flash, 5.1% RAM) |
+| **A/B Boot Guard** | Live-confirmed `'armed: boot confirmed'` | Live-confirmed `'armed: boot confirmed'` |
+
+> **Critical rule for H60B0 Wi-Fi:** LibreTiny's generic `generic-rtl8720cm-4mb-1712k` default places `kvs` at `0x3F8000+0x8000`, which would destroy the per-unit Matter attestation certificate and private keys. `esphome/librevee-h60b0.yaml` relocates `kvs` to `0x3FB000+0x4000`, keeping `0x3F7000–0x3FAFFF` 100% untouched.
+
+### Lighting & BLE Controllers (Freqchip FR801xH Cortex-M3)
+
+Both controllers share a nearly identical 128 KiB mask ROM (`131,069 / 131,072` bytes identical; `boot_select` and `ROM main` 100% bit-for-bit identical) and remap whichever flash bank boots to XIP base `0x01000000`.
+
+| Property | H6072 Lyra Controller | H60B0 Uplighter Controller |
+|---|---|---|
+| **Stock base / HW** | `2.04.10` / HW `3.02.00` | `1.00.15` / HW `3.05.01` (`8018HD`) |
+| **Flash size** | 512 KiB (`0x80000`) | 1 MiB (`0x100000`) |
+| **Bank A (golden stock)** | `0x00000–0x39FFF` (`0x3A000`, 232 KiB) | `0x00000–0x68FFF` (`0x69000`, 420 KiB) |
+| **Bank B (Patch 2)** | `0x3A000–0x73FFF` (`0x3A000`, 232 KiB) | `0x69000–0xD1FFF` (`0x69000`, 420 KiB) |
+| **BootGuard boot log** | `0x73000–0x73FFF` (last 4 KiB of Bank B; `0xFC` = healthy) | `0xD1000–0xD1FFF` (last 4 KiB of Bank B; `0xFC` = healthy) |
+| **Controller UART0** | `PD0` RX / `PD1` TX | `PA4` RX / `PA5` TX |
+| **Serial boot (recovery)** | `PA2` / `PA3` (`115200` baud, ~30 ms `freqchip`/`FR801HOK`) | `PA2` / `PA3` (`115200` baud, ~30 ms `freqchip`/`FR801HOK`) |
+| **BLE OTA link** | Plain `fe00` (XOR checksum) | Encrypted `fe00` (`E7 01`/`E7 02` AES-128-ECB + RC4) |
+| **LED / PWM outputs** | `PB6` 6 MHz SPI (132 RGB) · `PC2`/`PC3` 20 kHz WW/CW (`0..2399`) | `PD6` SPI (8 RGB ring) · `PC6` SPI (ripple RGB) + `PB7`/`PB6` 15 kHz WW/CW (`0..1700`) · `PD1`/`PD0` 15 kHz bottom WW/CW (`0..2399`) |
+| **Power-rail GPIOs** | `PC1`, `PD4` | `PC5`, `PD5`, `PC7` (LED rails), `PC0` (motor rail) |
+| **Extra peripherals** | `PD7` RF remote (100 µs Timer0) · 8 kHz I²S mic | `PC4` PWM4 ripple motor (`15–180 Hz`) · `PB1`/`PB5` buttons (14 gestures) · 8 kHz I²S mic |
+| **Patcher & size** | [`tools/controller_patch_h6072.py`](../../tools/controller_patch_h6072.py) (`+1,816 B`) | [`tools/controller_patch.py`](../../tools/controller_patch.py) (`+2,880 B`) |
+| **BLE OTA uploader** | [`tools/controller_ota_h6072.py`](../../tools/controller_ota_h6072.py) | [`tools/controller_ota_h60b0.py`](../../tools/controller_ota_h60b0.py) |
+
+---
+
+## 3. UART Protocol & Custom `E0`–`E7` Extension Contract
+
+All traffic between the Realtek Wi-Fi chip and the Freqchip lighting controller uses Govee's length-prefixed frame format:
+
+```text
+55 01  <length: u32 big-endian>  <cmd: u8>  <payload: length-1 bytes>  <sum8>
+       └── length = 1 + len(payload); sum8 = sum(all preceding bytes) & 0xFF
+```
+
+### Standard Govee Commands (Preserved 100%)
+- **Boot handshake:** `81`/`82` (versions), `A8` (device state/identity), replies to controller clock/config requests (`C8`, `CA`, `CC`, `CE`, `CF`, `13`). Provisioning, cloud, and reset requests are never acknowledged.
+- **Control:** `86` (power), `87` (brightness), `88` (colour/Kelvin), `83` (20-byte `33`/`A3`/`AA` `ptReal` commands for scenes, segments, zones, routines, hardware read-back), `30` (Razer `BB` packets).
+- **Live state push:** `C0`/`C1`/`C2`/`C3` (controller reports), `63`/`64` (`ptReal` replies forwarded via `pt_reply` for `librevee.sync_hardware`), plus H60B0 `AA 42` tail (live `ripple`/`side`/`bottom` zone state, Kelvin, speed, and bottom brightness).
+
+### Custom Patch 2 Extensions (`E0`–`E7`, Strictly `E3`-Gated)
+
+`PatchGate` in [`components/librevee_lamp/lamp_core.h`](../../components/librevee_lamp/lamp_core.h) sends an empty `E3` probe at link-up (`probe_patched_controller: true`). **If a stock controller does not reply with `protocol >= 2`, `PatchGate` declares it stock and refuses every `E0`–`E7` frame permanently.**
+
+| Opcode | Direction | H6072 Lyra (`proto=2 id=3 caps=0x1F px=132`) | H60B0 Uplighter (`proto=2 id=4 caps=0x7F px=8`) |
+|---|---|---|---|
+| **`E3`** | Both | Probe → reply `[02, 03, 1F, E8, 03, 84]` (`max_lease=1000 ms`, `132 px`) | Probe → reply `[02, 04, 7F, E8, 03, 08]` (`max_lease=1000 ms`, `8 px`) |
+| **`E0`** | Wi-Fi → Ctrl | **404 bytes:** `seq:u16`, `lease_ms:u16`, `pixels[396]` (132×RGB, bottom-to-top mapped by HA), `ww:u16`, `cw:u16` (`0..2399`, PSU-capped). `lease_ms=0` stops stream. | **35 bytes:** `seq:u16`, `lease_ms:u16`, `ring[24]` (8×RGB), `ripple_rgb[3]`, `ripple_cw:u8`, `ripple_ww:u8`, `bottom_cw:u8`, `bottom_ww:u8`. Drives all 3 zones simultaneously (PSU-capped). |
+| **`E1` / `E2`** | Ctrl ↔ Wi-Fi | `E2 01`/`00` enables/disables opt-in mic (always off at boot). Controller sends `E1 <level> <beat> <peak>` at ≤ 10 Hz. | Same, plus **cold-starts** the `8 kHz` I²S codec and audio analyser independently of music scenes (works even when lamp is off). |
+| **`E4`** | Both | On-demand UART0 fast baud: Wi-Fi negotiates `460800` only while `E0` streams, auto-reverts to `115200` after `500 ms` idle, `1500 ms` Wi-Fi silence, or `2000 ms` controller timeout. | Same fail-safe `115200 ↔ 460800` state machine. |
+| **`E5`** | Ctrl → Wi-Fi | Pushes decoded `PD7` RF remote key presses (triggers HA `librevee_rf_remote` event and hands control back from active streams/previews). | Pushes 2-byte `[button_id, gesture]` for all 14 `PB1`/`PB5` gestures (triggers HA `librevee_button` event and hands control back). |
+| **`E6`** | Wi-Fi → Ctrl | *(not applicable)* | Ripple motor control (`PC4`/`PWM4` + `PC0` rail): `mode` (`0`=stock, `1`=forward, `2`=reverse, `3`=pendulum), `freq_hz` (`0` or `15–180 Hz`), `osc_period_s` (`3–60 s`, safe `150 ms` stop before flip). |
+| **`E7`** | Wi-Fi → Ctrl | *(not applicable)* | Opt-in combined 3-zone PSU budget (`100–150%`, resets to `100%` on every boot; per-zone ceilings stay strictly `<= 100%`). |
+
+---
+
+## 4. Dual-Layer Safety & Automatic A/B Rollback
+
+Both chips on both lamps implement software-assisted A/B rollback so an application bug, Wi-Fi misconfiguration, or runtime fault automatically falls back to a known-good image without opening the lamp.
+
+### Layer 1: Wi-Fi Chip (`boot_guard:` in `components/librevee_lamp/boot_guard.cpp`)
+1. **Boot-time geometry check:** Reads the Realtek ROM export table (`fw_img_export_info_type_t`) and refuses to activate (`INERT`) unless the ROM table, YAML `ota1`/`ota2` offsets, and serial-selecting bootloader all match.
+2. **Failed-boot counter:** Uses bit-clear-only writes in the running slot's last 4 KiB sector. After `2 min` healthy uptime with Wi-Fi connected (`confirm_after: 2min`, `require_wifi: true`), marks the boot confirmed (`'armed: boot confirmed'`).
+3. **Automatic fallback:** If a new firmware fails to confirm `12` times in a row (above ESPHome `safe_mode`'s `10` boots), `BootGuard` clears byte `+0xE8` (`type_id`) inside the running slot's HMAC-signed header so the AmebaZ2 ROM skips it and boots the other valid slot.
+4. **Surviving future ESPHome OTAs (`preserve_fallback_on_ota: true`):** Stock LibreTiny invalidates the old slot on every OTA. `BootGuardComponent` hooks `OTAGlobalStateListener::OTA_COMPLETED`, verifies `new_serial > current_serial`, and calls `lt_ota_image_revalidate(loaded)` so the previously working ESPHome build stays valid as an automatic A/B fallback across every future update.
+
+### Layer 2: Lighting Controller (`BootGuard` in `tools/controller_patch*.py`)
+1. **Bank A permanent anchor:** Untouched golden stock firmware stays in Bank A (`2.04.10` `v4` on H6072; `1.00.15` `v2` on H60B0). Custom `BootGuard + Patch 2` runs in Bank B (`v5` on H6072; `v3` on H60B0).
+2. **Hardware watchdog + RAM fault catcher:** At the end of `user_entry(0)` (after `SCB->VTOR = 0x20000000` and SRAM flash helpers are ready), `BootGuard` arms the FR801xH PMU hardware watchdog in direct-reset mode (`irq_en = 0`, 15 s — escapes even `cpsid i` or ROM `b .` hangs) and hooks `HardFault`/`BusFault`/`UsageFault` vectors in SRAM.
+3. **6-boot confirmation & Bank B rollback:** Tracks unconfirmed boots in Bank B's last 4 KiB sector (`0x73000` on H6072; `0xD1000` on H60B0). Once BLE + app tasks run cleanly for >60 s, marks the sector `0xFC` (healthy). If Bank B crashes or hangs 6 times in a row, `BootGuard` verifies hardware remap registers (`0x50000018 == BANK_B_OFFSET && 0x50000014 == 0x01000000`), bit-clears Bank B's `+0x58` check word (`0x51525251 → 0`), and resets — causing the mask ROM to boot untouched golden stock from Bank A.
+
+### Honest Residual Risk Boundaries
+Neither rollback mechanism can recover from (a) a corrupt header or early crash *before* `setup()` / `user_entry(0)` runs, or (b) power loss during the one-time write that places a golden stock anchor in Bank A. Those rare cases require wired serial recovery (`PA2`/`PA3` on FR801xH; UART download pins on AmebaZ2).
+
+---
+
+## 5. Wireless Flashing Workflows (Zero Disassembly)
+
+### Wi-Fi Module Migration (`stock → stock serial bump → Stage 1 ESPHome → full backup → Stage 2 ESPHome`)
+1. **H6072 (`tools/h6072_ble_provision.py` + `tools/h6072_local_ota_bridge.py`):** Provisions a local `baseUrl` over plain BLE `0xA1 0x11` (via an ESPHome Bluetooth proxy), answers HTTPS `:443` registration with an Amazon Root CA 1 cert, handles QCloud TLS MQTT `:8883` (`CONNECT` 12-byte remaining-length drain + `channelRollback`), and serves `wifiCheckVersion` + HTTP `:80` Range OTA.
+2. **H60B0 (`tools/h60b0_ble_provision.py` + `tools/h60b0_local_ota_bridge.py`):** Provisions `baseUrl` over encrypted BLE `0xA1 0x11`, serves HTTPS `:443` (`urls.otaUrl` + `wifiCheckVersion`), runs a minimal TLS MQTT `:8883` responder (`CONNACK`/`SUBACK`/`PINGRESP` so stock `1.06.24` syncs NTP and stops reconnect churn), and paces HTTP `:80` Range transfers in 4 KiB chunks (`SO_SNDBUF=32768`).
+3. **Mandatory safety order on every new unit:**
+   - First deliver a stock-identical serial bump (`2.06.02 → 2.06.99` or `1.06.24 → 1.07.99`) to prove delivery and slot switching.
+   - Next deliver Stage 1 ESPHome (`lan_api: off`, `boot_guard` disabled, `flash_backup` enabled).
+   - Take **two matching full-chip flash backups** (`2 MiB` or `4 MiB`) over `:8099/flash.bin` and verify the real ROM partition table at `0x000000`.
+   - Upgrade over native encrypted ESPHome OTA to Stage 2 (`lan_api: stream_only` + `boot_guard` with `preserve_fallback_on_ota: true`), verify `'armed: boot confirmed'`, and switch the Home Assistant Librevee entry in-place under **Configure** to `transport: esphome`.
+   - Remove temporary local DNS overrides and stop the bridge immediately afterward.
+
+### Lighting Controller Migration (BLE OTA via ESPHome Bluetooth Proxy)
+- **Tools:** [`tools/controller_ota_h6072.py`](../../tools/controller_ota_h6072.py) (plain `fe00`) and [`tools/controller_ota_h60b0.py`](../../tools/controller_ota_h60b0.py) (encrypted `E7 01`/`E7 02` AES-128-ECB + RC4).
+- **Hard safety invariants built into both uploaders:**
+  - Always defaults to `--dry-run` (must pass `--flash` explicitly).
+  - Enforces `--expect-running-version` and `--expect-target-bank` so Bank A is never overwritten accidentally.
+  - Enforces a `< 3.8 s` chunk/erase window guard (under the FR801xH 5 s BLE OTA watchdog) with zero streaming retries.
+  - Performs **100% pre-reboot `0x06` flash read-back verification** (using the `+0x80000` un-remapped alias for H6072 Bank A) before ever sending `0x09` commit/reboot.
+  - Always ensures Bank A holds golden unmodified stock before flashing `BootGuard + Patch 2` into Bank B.
+
+---
+
+## 6. Codebase & Documentation Map
+
+Use this table to jump straight to the right file for any task:
+
+| Want to understand or change… | Open these files | Deep-dive docs |
+|---|---|---|
+| **Home Assistant lamp state, commands, services** | `custom_components/librevee/lamp.py`, `frames.py`, `models.py`, `services.yaml` | [`docs/lamps.md`](../lamps.md) |
+| **Encrypted ESPHome transport & UDP bypass** | `custom_components/librevee/esphome_transport.py`, `lan.py`, `config_flow.py` | [`docs/lamps.md`](../lamps.md) · [`docs/devices/esphome-lamps.md`](esphome-lamps.md) |
+| **35 fps H6072 / 50 fps H60B0 live animation engine** | `custom_components/librevee/stream_engine.py`, `effects/ws_api.py`, `preview.py` | [`docs/devices/effect-format.md`](effect-format.md) |
+| **AI Look Builder & Palettes** | `custom_components/librevee/ai/`, `palettes/` | [`docs/ai-effects.md`](../ai-effects.md) · [`docs/palette-sources.md`](../palette-sources.md) |
+| **Lucent Light Card UI** | `custom_components/librevee/www/librevee-light-card.js` | [`docs/lamps.md`](../lamps.md) |
+| **Wi-Fi ESPHome C++ protocol core & adapter** | `components/librevee_lamp/lamp_core.h`, `librevee_lamp.cpp`, `boot_guard.cpp`, `flash_backup.cpp` | [`docs/devices/esphome-lamps.md`](esphome-lamps.md) |
+| **Wi-Fi ESPHome Device YAMLs** | `esphome/librevee-h6072.yaml`, `esphome/librevee-h60b0.yaml` | [`docs/devices/esphome-lamps.md`](esphome-lamps.md) |
+| **Stock Wi-Fi reverse-engineering** | `tools/prepare_esphome_ota.py`, `tools/h6072_*.py`, `tools/h60b0_*.py` | [`docs/devices/h6072-wifi.md`](h6072-wifi.md) · [`docs/devices/h60b0-wifi.md`](h60b0-wifi.md) |
+| **Lighting controller hardware & decompiled maps** | `tools/controller_backup.py` | [`docs/devices/h6072-light-controller.md`](h6072-light-controller.md) · [`docs/devices/h60b0-light-controller.md`](h60b0-light-controller.md) |
+| **Controller `BootGuard + Patch 2` & BLE OTA** | `tools/controller_patch_h6072.py`, `tools/controller_patch.py`, `tools/controller_ota_h6072.py`, `tools/controller_ota_h60b0.py` | [`docs/devices/custom-controller-firmware.md`](custom-controller-firmware.md) |
+| **Govee Home app & BLE encryption study** | `docs/devices/govee-app.md`, `docs/devices/unused-hardware.md` | [`docs/devices/README.md`](README.md) |
+| **Project status, release history & open work** | `docs/HANDOFF.md`, `AGENTS.md` | [`docs/HANDOFF.md`](../HANDOFF.md) |
+
+---
+
+## 7. Verification Matrix (Offline, Zero Hardware Touched)
+
+All automated tests run against loopback fakes, host-compiled C++ harnesses, or Capstone/Unicorn ARM emulators — never against real household lamps:
+
+```bash
+# 1. Home Assistant integration, LAN/ESPHome transport, AI, palettes, card contract
+pytest tests/test_lamp_frames.py tests/test_lan.py tests/test_lamp.py \
+       tests/test_lamp_platform.py tests/test_esphome_lamp_transport.py \
+       tests/test_h60b0_patch2.py tests/test_card_contract.py \
+       tests/test_effects.py tests/test_ai.py tests/test_palettes.py
+node --check custom_components/librevee/www/librevee-light-card.js
+
+# 2. Wi-Fi C++ protocol core & BootGuard fake-flash tests (requires C++ compiler)
+pytest tests/test_lamp_core.py
+
+# 3. Wi-Fi OTA bridges & AmebaZ2 packager self-test
+pytest tests/test_h6072_ota_bridge.py tests/test_h60b0_ota_bridge.py
+python3 tools/prepare_esphome_ota.py --self-test
+
+# 4. Controller ARM Thumb BootGuard + Patch 2 Unicorn emulation & BLE OTA uploaders
+pytest -rs tests/controller_sim tests/test_controller_backup.py \
+           tests/test_controller_ota_h6072.py tests/test_controller_ota_h60b0.py
+
+# 5. ESPHome firmware compile checks (both lamps)
+esphome compile esphome/librevee-h6072.yaml
+esphome compile esphome/librevee-h60b0.yaml
+```
