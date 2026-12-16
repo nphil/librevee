@@ -36,11 +36,16 @@ CONF_WIFI_VERSION_SOFT = "wifi_version_soft"
 CONF_PROBE_PATCHED_CONTROLLER = "probe_patched_controller"
 CONF_RAZER_DIRECT = "razer_direct"
 CONF_STREAM_LEASE = "stream_lease"
+CONF_FAST_BAUD = "fast_baud"
 CONF_RING = "ring"
 CONF_RIPPLE_A = "ripple_a"
 CONF_RIPPLE_B = "ripple_b"
 CONF_WARM = "warm"
 CONF_COLD = "cold"
+CONF_PIXELS_B64 = "pixels_b64"
+CONF_WW = "ww"
+CONF_CW = "cw"
+CONF_LEASE_MS = "lease_ms"
 
 MODELS = ("h6072", "h60b0")
 CONF_LOG_PAYLOADS = "log_payloads"
@@ -75,6 +80,7 @@ LibreveeLamp = librevee_lamp_ns.class_("LibreveeLamp", cg.Component, uart.UARTDe
 BootGuardComponent = librevee_lamp_ns.class_("BootGuardComponent", cg.Component)
 StreamAction = librevee_lamp_ns.class_("StreamAction", automation.Action, cg.Parented.template(LibreveeLamp))
 StreamStopAction = librevee_lamp_ns.class_("StreamStopAction", automation.Action, cg.Parented.template(LibreveeLamp))
+StreamH6072Action = librevee_lamp_ns.class_("StreamH6072Action", automation.Action, cg.Parented.template(LibreveeLamp))
 TurnAction = librevee_lamp_ns.class_("TurnAction", automation.Action, cg.Parented.template(LibreveeLamp))
 BrightnessAction = librevee_lamp_ns.class_("BrightnessAction", automation.Action, cg.Parented.template(LibreveeLamp))
 ColorWcAction = librevee_lamp_ns.class_("ColorWcAction", automation.Action, cg.Parented.template(LibreveeLamp))
@@ -163,8 +169,10 @@ def _consume_sockets(config):
 
 
 def _check_options(config):
-    if config[CONF_PROBE_PATCHED_CONTROLLER] and config[CONF_MODEL] != "h60b0":
-        raise cv.Invalid(f"{CONF_PROBE_PATCHED_CONTROLLER} is only for model h60b0 (the patched controller is the uplighter's)")
+    if config[CONF_FAST_BAUD] > 115200 and not config[CONF_PROBE_PATCHED_CONTROLLER]:
+        raise cv.Invalid(
+            f"{CONF_FAST_BAUD} needs {CONF_PROBE_PATCHED_CONTROLLER}: true (E4 baud switch is a patched-controller feature)"
+        )
     if config[CONF_LAN_API] != "off" and not config[CONF_BOOT_HANDSHAKE]:
         raise cv.Invalid(
             f"{CONF_LAN_API} needs {CONF_BOOT_HANDSHAKE}: the controller identity and state "
@@ -200,10 +208,11 @@ CONFIG_SCHEMA = cv.All(
             # version defaults to the lamp's own (1.02.00 H6072, 1.04.01 H60B0).
             cv.Optional(CONF_WIFI_VERSION_HARD): _VERSION,
             cv.Optional(CONF_WIFI_VERSION_SOFT, default="9.00.01"): _VERSION,
-            # H60B0 only. Send E3 at link-up; E-commands (direct frames, microphone) are used only
-            # if the controller answers as a patched one. Off: nothing in the E range is ever sent.
+            # Send E3 at link-up; E-commands (direct frames, microphone, fast baud, RF events) are
+            # used only if the controller answers as a patched one (protocol >= 2). Safe on stock
+            # controllers (drops unknown E3 silently; declares stock after 5 s).
             cv.Optional(CONF_PROBE_PATCHED_CONTROLLER, default=False): cv.boolean,
-            # On a patched controller, LAN razer packets drive the ring through direct frames.
+            # On a patched controller, LAN razer packets drive the LEDs through E0 direct frames.
             cv.Optional(CONF_RAZER_DIRECT, default=True): cv.boolean,
             # Lease carried by each direct frame; the lamp returns to its own effect after this long
             # without a new frame. The controller caps it at 1 s.
@@ -211,6 +220,9 @@ CONFIG_SCHEMA = cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(min=TimePeriod(milliseconds=50), max=TimePeriod(milliseconds=1000)),
             ),
+            # Optional on-demand UART0 fast baud during active E0 streaming (E4; patched controller
+            # only). 0 or 115200 keeps UART0 at 115200. Automatically reverts to 115200 when idle.
+            cv.Optional(CONF_FAST_BAUD, default=0): cv.one_of(0, 115200, 230400, 460800, 921600, int=True),
             # Private: logs up to 48 payload bytes of every frame at INFO. For bench captures only.
             cv.Optional(CONF_LOG_PAYLOADS, default=False): cv.boolean,
             # Stage 2. Off by default. Accepts off/false, stream_only, or full/true.
@@ -280,6 +292,7 @@ async def to_code(config):
     cg.add(var.set_probe_patched_controller(config[CONF_PROBE_PATCHED_CONTROLLER]))
     cg.add(var.set_razer_direct(config[CONF_RAZER_DIRECT]))
     cg.add(var.set_stream_lease_ms(config[CONF_STREAM_LEASE]))
+    cg.add(var.set_fast_baud(config[CONF_FAST_BAUD]))
 
     if CONF_TIME_ID in config:
         clock = await cg.get_variable(config[CONF_TIME_ID])
@@ -331,6 +344,27 @@ async def stream_to_code(config, action_id, template_arg, args):
 async def stream_stop_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+STREAM_H6072_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(LibreveeLamp),
+        cv.Required(CONF_PIXELS_B64): cv.templatable(cv.string),
+        cv.Optional(CONF_WW, default=0): cv.templatable(cv.int_range(min=0, max=2399)),
+        cv.Optional(CONF_CW, default=0): cv.templatable(cv.int_range(min=0, max=2399)),
+        cv.Optional(CONF_LEASE_MS, default=-1): cv.templatable(cv.int_range(min=-1, max=1000)),
+    }
+)
+
+
+@automation.register_action("librevee_lamp.stream_h6072", StreamH6072Action, STREAM_H6072_SCHEMA, synchronous=True)
+async def stream_h6072_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_pixels_b64(await cg.templatable(config[CONF_PIXELS_B64], args, cg.std_string)))
+    for key in (CONF_WW, CONF_CW, CONF_LEASE_MS):
+        cg.add(getattr(var, f"set_{key}")(await cg.templatable(config[key], args, cg.int32)))
     return var
 
 

@@ -252,6 +252,46 @@
     "sync_hardware": {
       "name": "Sync settings from lamp",
       "description": "Read the lamp's current segments, gradient, eye protection, wake and sleep settings directly from the controller (Librevee ESPHome lamps)."
+    },
+    "set_microphone": {
+      "name": "Set hardware microphone",
+      "description": "Enable or disable opt-in live microphone reports on a lamp with patched controller firmware.",
+      "fields": {
+        "enabled": {
+          "name": "Enabled",
+          "description": "Turn hardware microphone reporting on or off."
+        }
+      }
+    },
+    "stream_pixels": {
+      "name": "Stream pixels",
+      "description": "Stream a live 132-LED RGB + dual-white frame to a patched H6072 lamp. Fewer than 132 colours are smoothly upsampled across the full strip.",
+      "fields": {
+        "colors": {
+          "name": "Colours",
+          "description": "List of 1 to 132 RGB triples ([r, g, b], 0–255)."
+        },
+        "gradient": {
+          "name": "Blend gradient",
+          "description": "Smoothly blend between colours when fewer than 132 are provided (off for crisp bands)."
+        },
+        "warm_white": {
+          "name": "Warm white",
+          "description": "Warm white channel level (0–100%)."
+        },
+        "cold_white": {
+          "name": "Cold white",
+          "description": "Cold white channel level (0–100%)."
+        },
+        "lease_ms": {
+          "name": "Lease duration",
+          "description": "How long the lamp holds this streamed frame before returning to its normal mode (50–1000 ms)."
+        }
+      }
+    },
+    "stop_stream": {
+      "name": "Stop pixel stream",
+      "description": "Immediately release an active pixel stream lease and restore normal lighting mode."
     }
   },
   "issues": {

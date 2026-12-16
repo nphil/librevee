@@ -9,10 +9,13 @@ high-rate `razer` streaming frames can bypass TCP directly over UDP port 4003.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Callable
 from dataclasses import dataclass
+import inspect
 import json
 import logging
+import math
 import re
 import socket
 from typing import TYPE_CHECKING, Any
@@ -35,6 +38,9 @@ _LOGGER = logging.getLogger(__name__)
 _CTRL_VER_RE = re.compile(
     r"(?P<sku>H[0-9A-Za-z]+)\s+BLE\s+hw\s+(?P<ble_hw>\S+)\s+sw\s+(?P<ble_sw>\S+)"
 )
+
+H6072_RGB_BYTES = 132 * 3  # 396 bytes (132 x RGB)
+H6072_WHITE_CH_CAP = 2399
 
 
 def _import_aioesphomeapi() -> Any:
@@ -73,6 +79,8 @@ class EsphomeLampTransport:
         on_connected: Callable[[bool], None] | None = None,
         on_seen: Callable[[LanDevice], None] | None = None,
         on_pt_reply: Callable[[str], None] | None = None,
+        on_rf_event: Callable[[dict[str, Any]], None] | None = None,
+        on_microphone: Callable[[dict[str, Any]], None] | None = None,
         client_factory: Callable[..., Any] | None = None,
         reconnect_factory: Callable[..., Any] | None = None,
     ) -> None:
@@ -92,6 +100,8 @@ class EsphomeLampTransport:
         self._on_connected = on_connected
         self._on_seen = on_seen
         self._on_pt_reply = on_pt_reply
+        self._on_rf_event = on_rf_event
+        self._on_microphone = on_microphone
         self._client_factory = client_factory
         self._reconnect_factory = reconnect_factory
 
@@ -101,6 +111,13 @@ class EsphomeLampTransport:
         self.controller_link_ok: bool | None = None
         self.last_command_at: float | None = None
         self.last_pt_reply: str | None = None
+        self.controller_patched: bool = False
+        self.controller_patch_caps: int = 0
+        self.controller_num_pixels: int | None = None
+        self.microphone_enabled: bool | None = None
+        self.microphone_level: int | None = None
+        self.microphone_peak: int | None = None
+        self.microphone_beat: bool | None = None
 
         self._client: Any = None
         self._reconnect: Any = None
@@ -109,6 +126,10 @@ class EsphomeLampTransport:
         self._rebind_lock = asyncio.Lock()
         self._services: dict[str, Any] = {}
         self._entity_keys: dict[int, str] = {}
+        self._mic_switch_key: int | None = None
+        self._mic_switch_device_id: int = 0
+        self._rf_event_primed: bool = False
+        self._last_rf_seq: int | None = None
         self._wifi_hw: str = ""
         self._wifi_sw: str = ""
         self._ble_hw: str = ""
@@ -134,6 +155,18 @@ class EsphomeLampTransport:
     @property
     def udp_stream(self) -> bool:
         return self._udp_stream
+
+    @property
+    def has_microphone_switch(self) -> bool:
+        return self._mic_switch_key is not None
+
+    @property
+    def has_stream_h6072(self) -> bool:
+        return "lamp_stream_h6072" in self._services
+
+    @property
+    def has_stream_stop(self) -> bool:
+        return "lamp_stream_stop" in self._services
 
     def set_ip(self, ip: str) -> None:
         if ip == self._ip:
@@ -221,6 +254,13 @@ class EsphomeLampTransport:
         self._client = None
         self._services.clear()
         self._entity_keys.clear()
+        self._mic_switch_key = None
+        self._mic_switch_device_id = 0
+        self._rf_event_primed = False
+        self._last_rf_seq = None
+        self.microphone_level = None
+        self.microphone_peak = None
+        self.microphone_beat = None
         if reconnect is not None:
             try:
                 await reconnect.stop()
@@ -300,6 +340,10 @@ class EsphomeLampTransport:
         self._wifi_hw = str(getattr(info, "model", "") or "")
         self._services = {svc.name: svc for svc in services}
         self._entity_keys = {}
+        self._mic_switch_key = None
+        self._mic_switch_device_id = 0
+        self._rf_event_primed = False
+        self._last_rf_seq = None
         for ent in entities:
             oid = str(getattr(ent, "object_id", "") or "").lower()
             key = getattr(ent, "key", None)
@@ -315,6 +359,18 @@ class EsphomeLampTransport:
                 self._entity_keys[key] = "device_id"
             elif oid.endswith("controller_link_ok"):
                 self._entity_keys[key] = "controller_link_ok"
+            elif oid.endswith("rf_event") or oid.endswith("rf_remote_event"):
+                self._entity_keys[key] = "rf_event"
+            elif oid.endswith("microphone_level"):
+                self._entity_keys[key] = "microphone_level"
+            elif oid.endswith("microphone_peak"):
+                self._entity_keys[key] = "microphone_peak"
+            elif oid.endswith("microphone_beat"):
+                self._entity_keys[key] = "microphone_beat"
+            elif oid == "microphone" or oid.endswith("_microphone"):
+                self._entity_keys[key] = "microphone"
+                self._mic_switch_key = key
+                self._mic_switch_device_id = int(getattr(ent, "device_id", 0) or 0)
 
         client.subscribe_states(self._on_entity_state)
         self._api_connected = True
@@ -330,6 +386,13 @@ class EsphomeLampTransport:
         if not expected_disconnect:
             _LOGGER.debug("ESPHome lamp %s disconnected unexpectedly", self._ip)
         self._services.clear()
+        self._mic_switch_key = None
+        self._mic_switch_device_id = 0
+        self._rf_event_primed = False
+        self._last_rf_seq = None
+        self.microphone_level = None
+        self.microphone_peak = None
+        self.microphone_beat = None
         self._api_connected = False
         self._refresh_connected()
 
@@ -374,9 +437,44 @@ class EsphomeLampTransport:
         role = self._entity_keys.get(getattr(state, "key", -1))
         if role is None:
             return
-        if getattr(state, "missing_state", False):
-            return
+        missing = bool(getattr(state, "missing_state", False))
         val = getattr(state, "state", None)
+        if role == "rf_event":
+            # ESPHome replays the last published text_sensor state on subscribe_states.
+            # A missing/empty initial state simply primes the stream so the first real press fires;
+            # a cached non-empty JSON state records its seq without firing a stale button press.
+            if missing or not isinstance(val, str) or not val:
+                self._rf_event_primed = True
+                return
+            try:
+                ev = json.loads(val)
+            except ValueError:
+                _LOGGER.debug("Ignoring malformed rf_event from %s: %r", self._ip, val)
+                self._rf_event_primed = True
+                return
+            if not isinstance(ev, dict):
+                self._rf_event_primed = True
+                return
+            key_name = str(ev.get("key") or "").strip()
+            try:
+                code = int(ev.get("code") or 0)
+                seq = int(ev.get("seq") or 0)
+            except (TypeError, ValueError):
+                self._rf_event_primed = True
+                return
+            if not self._rf_event_primed:
+                self._rf_event_primed = True
+                if seq > 0:
+                    self._last_rf_seq = seq
+                return
+            if not key_name or seq <= 0 or seq == self._last_rf_seq:
+                return
+            self._last_rf_seq = seq
+            if self._on_rf_event is not None:
+                self._on_rf_event({"key": key_name, "code": code, "seq": seq})
+            return
+        if missing:
+            return
         if role == "state_json":
             if not isinstance(val, str) or not val:
                 return
@@ -387,6 +485,25 @@ class EsphomeLampTransport:
                 return
             if not isinstance(data, dict):
                 return
+            patched = bool(data.get("patched", False))
+            self.controller_patched = patched
+            if patched:
+                try:
+                    self.controller_patch_caps = int(data.get("patch_caps") or 0)
+                except (TypeError, ValueError):
+                    self.controller_patch_caps = 0
+                try:
+                    num_px = int(data.get("num_pixels") or 0)
+                except (TypeError, ValueError):
+                    num_px = 0
+                self.controller_num_pixels = num_px if num_px > 0 else None
+            else:
+                self.controller_patch_caps = 0
+                self.controller_num_pixels = None
+                self.microphone_enabled = None
+                self.microphone_level = None
+                self.microphone_peak = None
+                self.microphone_beat = None
             # Firmware `state_json` emits flat `r`/`g`/`b`/`kelvin` fields; normalize into
             # the `devStatus` shape (`color: {r, g, b}`, `colorTemInKelvin`) expected by `LibreveeLamp`.
             if "color" not in data and any(k in data for k in ("r", "g", "b")):
@@ -439,6 +556,34 @@ class EsphomeLampTransport:
         elif role == "controller_link_ok":
             self.controller_link_ok = bool(val)
             self._refresh_connected()
+        elif role == "microphone":
+            self.microphone_enabled = bool(val)
+            if not self.microphone_enabled:
+                self.microphone_level = 0
+                self.microphone_peak = 0
+                self.microphone_beat = False
+            if self._on_microphone is not None:
+                self._on_microphone({"enabled": self.microphone_enabled})
+        elif role in ("microphone_level", "microphone_peak"):
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                return
+            if math.isnan(num) or math.isinf(num):
+                return
+            clamped = max(0, min(255, round(num)))
+            if role == "microphone_level":
+                self.microphone_level = clamped
+                if self._on_microphone is not None:
+                    self._on_microphone({"level": clamped})
+            else:
+                self.microphone_peak = clamped
+                if self._on_microphone is not None:
+                    self._on_microphone({"peak": clamped})
+        elif role == "microphone_beat":
+            self.microphone_beat = bool(val)
+            if self._on_microphone is not None:
+                self._on_microphone({"beat": self.microphone_beat})
 
     # -- queueing & sending -------------------------------------------------------------
 
@@ -566,6 +711,66 @@ class EsphomeLampTransport:
             await client.execute_service(svc, data)
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("ESPHome service %s failed on %s: %s", name, self._ip, err)
+
+    # -- Patched H6072 controller controls (opt-in microphone & 132-LED E0 stream) ------
+
+    async def async_set_microphone(self, enabled: bool) -> None:
+        """Toggle the optional ESPHome hardware microphone switch on a patched lamp."""
+        client = self._client
+        if not self.connected or client is None:
+            raise RuntimeError("ESPHome lamp is not connected")
+        if self._mic_switch_key is None:
+            raise RuntimeError("ESPHome firmware does not expose a microphone switch")
+        if self._mic_switch_device_id:
+            res = client.switch_command(
+                self._mic_switch_key, bool(enabled), device_id=self._mic_switch_device_id
+            )
+        else:
+            res = client.switch_command(self._mic_switch_key, bool(enabled))
+        if inspect.isawaitable(res):
+            await res
+        self.last_command_at = asyncio.get_running_loop().time()
+
+    async def async_stream_h6072(
+        self,
+        pixels_rgb: bytes,
+        ww: int = 0,
+        cw: int = 0,
+        lease_ms: int = 300,
+    ) -> None:
+        """Send one 132-LED RGB + dual-white PWM frame over ESPHome `lamp_stream_h6072`."""
+        if len(pixels_rgb) != H6072_RGB_BYTES:
+            raise ValueError(f"pixels_rgb must be exactly {H6072_RGB_BYTES} bytes (got {len(pixels_rgb)})")
+        ww_i = int(ww)
+        cw_i = int(cw)
+        lease_i = int(lease_ms)
+        if not (0 <= ww_i <= H6072_WHITE_CH_CAP and 0 <= cw_i <= H6072_WHITE_CH_CAP):
+            raise ValueError(f"ww and cw must be in 0..{H6072_WHITE_CH_CAP}")
+        if not (-1 <= lease_i <= 1000):
+            raise ValueError("lease_ms must be in -1..1000")
+        client = self._client
+        svc = self._services.get("lamp_stream_h6072")
+        if not self.connected or client is None:
+            raise RuntimeError("ESPHome lamp is not connected")
+        if svc is None:
+            raise RuntimeError("ESPHome firmware does not expose lamp_stream_h6072")
+        pixels_b64 = base64.b64encode(pixels_rgb).decode("ascii")
+        await client.execute_service(
+            svc,
+            {"pixels_b64": pixels_b64, "ww": ww_i, "cw": cw_i, "lease_ms": lease_i},
+        )
+        self.last_command_at = asyncio.get_running_loop().time()
+
+    async def async_stop_stream(self) -> None:
+        """Immediately release an active E0 stream lease via ESPHome `lamp_stream_stop`."""
+        client = self._client
+        svc = self._services.get("lamp_stream_stop")
+        if not self.connected or client is None:
+            raise RuntimeError("ESPHome lamp is not connected")
+        if svc is None:
+            raise RuntimeError("ESPHome firmware does not expose lamp_stream_stop")
+        await client.execute_service(svc, {})
+        self.last_command_at = asyncio.get_running_loop().time()
 
 
 async def async_test_esphome_connection(

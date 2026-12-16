@@ -42,7 +42,7 @@ Entity ids come from the device name (`<lamp>` below), HA's `has_entity_name` st
 
 | Entity | Both | H60B0 only | Notes |
 | --- | --- | --- | --- |
-| `light.<lamp>` | yes | | Power, brightness, RGB, colour temperature (H6072 2000–9000 K, H60B0 2700–6500 K), `effect` = scene. Attributes: `looks`, `active_look`, `state_source`, `music_on`; H6072 also `segment_count`, `segment_colors`; H60B0 also `zones` |
+| `light.<lamp>` | yes | | Power, brightness, RGB, colour temperature (H6072 2000–9000 K, H60B0 2700–6500 K), `effect` = scene. Attributes: `looks`, `active_look`, `state_source`, `music_on`, `controller_patched`; H6072 also `segment_count`, `segment_colors`; H60B0 also `zones`. On patched ESPHome lamps (`controller_patched: true`): `controller_patch_caps`, `controller_num_pixels`, `last_rf_key`, `microphone_enabled`, `microphone_level`, `microphone_peak`, `microphone_beat` |
 | `light.<lamp>_ripple`, `_side`, `_bottom` | | yes | One zone each. Bottom is white (colour temperature) only. Attributes: `zone` (on, brightness, rgb, kelvin); side also `segment_count`, `segment_colors` |
 | `switch.<lamp>_ripple_light`, `_side_light`, `_bottom_light` | | yes | Same state model as the zone lights: always agree |
 | `number.<lamp>_ripple_flow` | | yes | Ripple speed 0–100 (0 stops it) |
@@ -96,7 +96,16 @@ Each service runs **once per lamp**, however many of its lights are targeted (fo
 | `set_wake` | `enabled`, `hour`, `minute`, `final_brightness`, `ramp_minutes`, `repeat_mask` | On-lamp Sunrise Wake routine (`33 12`, model-specific layout for H6072 and H60B0). Also inside **Routines & lamp settings** |
 | `set_sleep` | `enabled`, `start_brightness`, `duration_minutes` | On-lamp Sleep Fade routine (`33 11`, model-specific layout for H6072 and H60B0). Also inside **Routines & lamp settings** |
 | `sync_hardware` | *(none)* | ESPHome lamps only: queries read-only `AA` frames (`AA A3`, `AA 11`, `AA 12`, plus `AA BA 01` and `AA A5 1..3` on H6072) and updates state from `pt_reply` |
+| `set_microphone` | `enabled` (`true`/`false`) | Patched ESPHome lamps only: toggles opt-in hardware microphone reports (`E2`/`E1`). Also inside the Light Card under **Routines & lamp settings → Custom firmware** |
+| `stream_pixels` | `colors` (1–132 `[r, g, b]` triples), `gradient` (default `true`), `warm_white` (`0–100%`), `cold_white` (`0–100%`), `lease_ms` (`50–1000`, default `300`) | Patched H6072 ESPHome lamps only: streams a 132-LED RGB + dual-white PWM frame over `E0`. Fewer than 132 colours are smoothly upsampled across all 132 LEDs (or divided into crisp bands when `gradient: false`) |
+| `stop_stream` | *(none)* | Patched ESPHome lamps only: immediately releases an active `E0` pixel stream lease and restores normal lighting mode |
 | `send_frames` | `frames` (hex list) | Advanced: send raw frames, paced and batched. A frame is 20 bytes; up to 19 bytes are padded and get the XOR checksum added |
+
+## Events (patched ESPHome lamps)
+
+| Event | Payload fields | Fires when |
+| --- | --- | --- |
+| `librevee_rf_remote` | `entity_id`, `device_id`, `name`, `key`, `code`, `seq` | Each physical RF remote button press pushed over `E5` (`power`, `brightness_up`, `brightness_down`, `cooler`, `warmer`, `color_cycle`, `music_cycle`, or hex code). Initial cached state on connect/reconnect is skipped; repeated presses of the same button carry a new `seq` and always fire. |
 
 ## Verified and unverified
 

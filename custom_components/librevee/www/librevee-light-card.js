@@ -82,8 +82,18 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.3.0";
+const CARD_VERSION = "0.4.0";
 const CARD_TAG = "librevee-light-card";
+
+const RF_KEY_LABELS = {
+  power: "Power",
+  brightness_up: "Brighter",
+  brightness_down: "Dimmer",
+  cooler: "Cooler",
+  warmer: "Warmer",
+  color_cycle: "Color",
+  music_cycle: "Music",
+};
 
 const MODELS = {
   h6072: { id: "h6072", title: "Lyra floor lamp", kelvin: [2000, 9000], zones: false, segLabel: "Light bar" },
@@ -1571,6 +1581,7 @@ ha-card {
 
 /* Music */
 .ll-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; padding: 4px 4px 4px 14px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); }
+.ll-toggle-row > div { min-width: 0; }
 .ll-toggle-row b { font-weight: 600; font-size: 14.5px; }
 .ll-toggle-row small { display: block; color: var(--ll-fg2); font-size: 12.5px; }
 .ll-styles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
@@ -1795,6 +1806,22 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-gain { display: grid; grid-template-columns: 44px minmax(0, 1fr) 40px; align-items: center; gap: 8px; font-size: 12.5px; }
 .ll-gain input[type="range"] { width: 100%; accent-color: var(--ll-accent); min-height: 32px; touch-action: pan-y; }
 .ll-gain span:last-child { text-align: right; color: var(--ll-fg2); font-variant-numeric: tabular-nums; }
+.ll-fw-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.ll-fw-head b { font-size: 14px; }
+.ll-fw-pill { padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--ll-accent-soft); color: var(--primary-text-color); border: 1px solid color-mix(in srgb, var(--ll-accent) 28%, transparent); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-mic-meter { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
+.ll-mic-bar { position: relative; flex: 1; min-width: 0; height: 8px; border-radius: 999px; background: var(--ll-track); overflow: hidden; }
+.ll-mic-fill { position: absolute; inset: 0 auto 0 0; width: 0%; border-radius: 999px; background: var(--ll-accent); transition: width 90ms linear; }
+.ll-mic-peak { position: absolute; top: 0; bottom: 0; width: 2px; left: 0%; background: var(--primary-text-color); opacity: 0.65; transition: left 120ms ease-out; }
+.ll-mic-beat { flex: none; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-fg2); transition: background 100ms ease, color 100ms ease, border-color 100ms ease; }
+.ll-mic-beat.is-on { background: var(--ll-accent); color: var(--ll-accent-ink, #111); border-color: transparent; }
+.ll-rf-block { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--ll-border); min-width: 0; max-width: 100%; }
+.ll-rf-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.ll-rf-label { font-size: 13px; font-weight: 600; }
+.ll-rf-pill { padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-fg2); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-rf-pill.is-set { background: var(--ll-accent-soft); color: var(--primary-text-color); border-color: color-mix(in srgb, var(--ll-accent) 28%, transparent); }
+.ll-rf-hint { font-size: 12px; color: var(--ll-fg2); line-height: 1.35; overflow-wrap: anywhere; }
+.ll-rf-hint code { font-family: var(--ha-font-family-code, ui-monospace, SFMono-Regular, monospace); font-size: 11.5px; padding: 1px 5px; border-radius: 5px; background: var(--ll-surface-2); color: var(--primary-text-color); }
 
 /* Themes */
 .ll-themes { display: grid; min-width: 0; }
@@ -3991,6 +4018,28 @@ class LibreveeLightCard extends HTMLElement {
     this._rtServer = srv;
     const hasEye = Boolean(a.supports_eye_protection);
     const canSync = Boolean(a.can_sync_hardware);
+    const isPatched = Boolean(a.controller_patched);
+    const patchCaps = Number(a.controller_patch_caps) || 0;
+    const numPixels = toNum(a.controller_num_pixels);
+    const hasMic = isPatched && (patchCaps === 0 || Boolean(patchCaps & 0x02));
+    const hasRf = isPatched && (patchCaps === 0 || Boolean(patchCaps & 0x10));
+
+    const srvMic = Boolean(a.microphone_enabled);
+    if (this._rtMicOpt && a.microphone_enabled === this._rtMicOpt.val) {
+      this._rtMicOpt = null;
+    }
+    const micOpt = this._rtMicOpt && Date.now() < this._rtMicOpt.until ? this._rtMicOpt.val : undefined;
+    this._rtFw = {
+      patched: isPatched,
+      numPixels,
+      hasMic,
+      hasRf,
+      micEnabled: micOpt !== undefined ? micOpt : srvMic,
+      micLevel: clamp(toNum(a.microphone_level) ?? 0, 0, 255),
+      micPeak: clamp(toNum(a.microphone_peak) ?? 0, 0, 255),
+      micBeat: Boolean(a.microphone_beat),
+      lastRfKey: a.last_rf_key ? String(a.last_rf_key) : "",
+    };
 
     const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
     const badges = [];
@@ -4020,7 +4069,7 @@ class LibreveeLightCard extends HTMLElement {
       }
     }
 
-    const shapeSig = `${hasEye ? 1 : 0}|${canSync ? 1 : 0}`;
+    const shapeSig = `${hasEye ? 1 : 0}|${canSync ? 1 : 0}|${isPatched ? 1 : 0}|${hasMic ? 1 : 0}|${hasRf ? 1 : 0}`;
     if (this._rtShapeSig !== shapeSig) {
       this._rtShapeSig = shapeSig;
       const dayDefs = [
@@ -4096,6 +4145,43 @@ class LibreveeLightCard extends HTMLElement {
                 <button type="button" class="ll-btn primary sm" data-act="rt-eye-save">Apply colour balance</button>
               </div>`
             : ""
+        }
+
+        ${
+          isPatched && (hasMic || hasRf)
+            ? `<div class="ll-rt-card" data-rt-el="fw-card">
+                <div class="ll-fw-head">
+                  <b>Custom firmware</b>
+                  <span class="ll-fw-pill" data-rt-txt="fw-pill">Custom firmware</span>
+                </div>
+                ${
+                  hasMic
+                    ? `<div class="ll-toggle-row">
+                        <div><b>Hardware microphone</b><small data-rt-txt="mic-sub"></small></div>
+                        <button type="button" class="ll-toggle" data-act="rt-mic-toggle" data-rt-el="mic-toggle" aria-pressed="false" aria-label="Hardware microphone"><i></i></button>
+                      </div>
+                      <div class="ll-mic-meter" data-rt-el="mic-meter" hidden>
+                        <div class="ll-mic-bar" role="meter" aria-label="Microphone level" aria-valuemin="0" aria-valuemax="255" aria-valuenow="0" data-rt-el="mic-bar">
+                          <div class="ll-mic-fill" data-rt-el="mic-fill"></div>
+                          <div class="ll-mic-peak" data-rt-el="mic-peak"></div>
+                        </div>
+                        <span class="ll-mic-beat" data-rt-el="mic-beat">Beat</span>
+                      </div>`
+                    : ""
+                }
+                ${
+                  hasRf
+                    ? `<div class="ll-rf-block">
+                        <div class="ll-rf-row">
+                          <span class="ll-rf-label">Last RF remote button</span>
+                          <span class="ll-rf-pill" data-rt-el="rf-pill" data-rt-txt="rf-key">None yet</span>
+                        </div>
+                        <small class="ll-rf-hint">Automations can trigger on <code>librevee_rf_remote</code>.</small>
+                      </div>`
+                    : ""
+                }
+              </div>`
+            : ""
         }`;
 
       if (!this._rtBound) {
@@ -4165,6 +4251,47 @@ class LibreveeLightCard extends HTMLElement {
       const on = e.enabled && Number(b.dataset.rV) === e.r && Number(b.dataset.gV) === e.g && Number(b.dataset.bV) === e.b;
       b.classList.toggle("is-on", on);
     });
+
+    // Custom firmware (patched controller only; patched in-place so mic/RF updates never steal focus)
+    const fw = this._rtFw;
+    if (fw && fw.patched) {
+      setTxt("fw-pill", fw.numPixels ? `Custom ${fw.numPixels}-LED · 1% floor` : "Custom firmware");
+      if (fw.hasMic) {
+        const micOn = Boolean(fw.micEnabled);
+        setTxt(
+          "mic-sub",
+          micOn ? "Listening for live sound level and beat" : "Off by default; turn on for live level and beat"
+        );
+        body.querySelector('[data-rt-el="mic-toggle"]')?.setAttribute("aria-pressed", String(micOn));
+        const meter = body.querySelector('[data-rt-el="mic-meter"]');
+        if (meter) {
+          meter.hidden = !micOn;
+          if (micOn) {
+            const bar = meter.querySelector('[data-rt-el="mic-bar"]');
+            const fill = meter.querySelector('[data-rt-el="mic-fill"]');
+            const peak = meter.querySelector('[data-rt-el="mic-peak"]');
+            const beat = meter.querySelector('[data-rt-el="mic-beat"]');
+            const lvlPct = `${((fw.micLevel / 255) * 100).toFixed(1)}%`;
+            const pkNum = (fw.micPeak / 255) * 100;
+            const pkLeft = `calc(${pkNum.toFixed(1)}% - ${((2 * pkNum) / 100).toFixed(2)}px)`;
+            if (bar) bar.setAttribute("aria-valuenow", String(fw.micLevel));
+            if (fill && fill.style.width !== lvlPct) fill.style.width = lvlPct;
+            if (peak && peak.style.left !== pkLeft) peak.style.left = pkLeft;
+            if (beat) beat.classList.toggle("is-on", Boolean(fw.micBeat));
+          }
+        }
+      }
+      if (fw.hasRf) {
+        const label = fw.lastRfKey
+          ? Object.hasOwn(RF_KEY_LABELS, fw.lastRfKey)
+            ? RF_KEY_LABELS[fw.lastRfKey]
+            : fw.lastRfKey
+          : "None yet";
+        setTxt("rf-key", label);
+        const pill = body.querySelector('[data-rt-el="rf-pill"]');
+        if (pill) pill.classList.toggle("is-set", Boolean(fw.lastRfKey));
+      }
+    }
   }
 
   _onRoutineInput(inp) {
@@ -4238,6 +4365,30 @@ class LibreveeLightCard extends HTMLElement {
     }
   }
 
+  async _toggleMic() {
+    const fw = this._rtFw;
+    if (!fw || !fw.patched) return;
+    const next = !fw.micEnabled;
+    fw.micEnabled = next;
+    if (!next) {
+      fw.micLevel = 0;
+      fw.micPeak = 0;
+      fw.micBeat = false;
+    }
+    this._rtMicOpt = { val: next, until: Date.now() + 2500 };
+    this._patchRoutinesDom();
+    const ok = await this._call("librevee", "set_microphone", {
+      entity_id: this._map.primary,
+      enabled: next,
+    });
+    if (ok) {
+      this._toast(next ? "Hardware microphone turned on" : "Hardware microphone turned off");
+    } else {
+      this._rtMicOpt = null;
+      if (this._v) this._updateRoutines(this._v);
+    }
+  }
+
   _updateMusic(v) {
     const r = this._r;
     const sw = this._st("musicSwitch");
@@ -4280,6 +4431,7 @@ class LibreveeLightCard extends HTMLElement {
       () => true,
       (err) => {
         this._opt = {};
+        this._rtMicOpt = null;
         this.dispatchEvent(
           new CustomEvent("hass-notification", {
             detail: { message: `The lamp did not accept that: ${err?.message || err}` },
@@ -5672,6 +5824,9 @@ class LibreveeLightCard extends HTMLElement {
         break;
       case "rt-eye-save":
         this._sendEye();
+        break;
+      case "rt-mic-toggle":
+        this._toggleMic();
         break;
       case "tab":
         this._selectTab(t.dataset.tab);

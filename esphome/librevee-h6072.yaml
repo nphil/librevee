@@ -91,6 +91,23 @@ api:
     - action: lamp_request_state
       then:
         - librevee_lamp.request_state:
+    # Patched H6072 controller (BootGuard + Patch 2): direct 132-LED RGB + dual-white PWM frames
+    # over the encrypted API. Refused automatically on stock controllers.
+    - action: lamp_stream_h6072
+      variables:
+        pixels_b64: string  # base64 of 396 bytes (132 x RGB)
+        ww: int             # warm white PWM 0..2399
+        cw: int             # cold white PWM 0..2399
+        lease_ms: int       # 1..1000 ms (0 stops stream, -1 uses default stream_lease)
+      then:
+        - librevee_lamp.stream_h6072:
+            pixels_b64: !lambda 'return pixels_b64;'
+            ww: !lambda 'return ww;'
+            cw: !lambda 'return cw;'
+            lease_ms: !lambda 'return lease_ms;'
+    - action: lamp_stream_stop
+      then:
+        - librevee_lamp.stream_stop:
 
 ota:
   - platform: esphome
@@ -149,6 +166,15 @@ librevee_lamp:
   #                  unauthenticated UDP power/colour/ptReal writes (pair with ESPHome HA backend)
   #   full / true  : full Govee LAN UDP compatibility
   lan_api: off
+  # Patched H6072 controller probe (E3): safe on stock controllers (sends E3 3 times at boot,
+  # declares stock after 5 s if unanswered, never sends E0/E1/E2/E4 unless E3 answers proto >= 2).
+  probe_patched_controller: true
+  # On a patched H6072 controller, Razer B0 packets upsample onto all 132 pixels via E0 frames.
+  razer_direct: true
+  stream_lease: 300ms
+  # Optional on-demand UART0 fast baud during active 132-LED E0 streaming (E4). Stays at 115200
+  # while idle and auto-reverts to 115200 after 500 ms idle or 1500 ms silence. Inert on stock.
+  fast_baud: 460800
   # First-boot flash backup. Press "Start flash backup" in Home Assistant, then download twice
   # and compare: curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
   flash_backup:
@@ -165,25 +191,39 @@ librevee_lamp:
     require_wifi: true
     preserve_fallback_on_ota: true
 
-# Optional standalone ESPHome light + gradient switch (uncomment ONLY if you are NOT using the
-# Librevee custom Home Assistant integration, to avoid duplicate light entities in Home Assistant):
+# Optional standalone ESPHome light (uncomment ONLY if you are NOT using the Librevee custom
+# Home Assistant integration, to avoid duplicate light entities in Home Assistant; also uncomment
+# `gradient:` under `switch:` below if you want the segment blending toggle in standalone mode):
 # light:
 #   - platform: librevee_lamp
 #     librevee_lamp_id: lamp_hub
 #     name: "Floor Lamp"
-# switch:
-#   - platform: librevee_lamp
-#     librevee_lamp_id: lamp_hub
-#     gradient:
-#       name: "Blend Segments"
+
+switch:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    # Opt-in microphone reports from a patched H6072 controller (off at every boot; inert on stock).
+    microphone:
+      name: "Microphone"
+    # Uncomment for standalone mode (no custom HA integration):
+    # gradient:
+    #   name: "Blend Segments"
 
 binary_sensor:
   - platform: librevee_lamp
     librevee_lamp_id: lamp_hub
     controller_link_ok:
       name: "Controller Link OK"
+    microphone_beat:
+      name: "Microphone Beat"
 
 sensor:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    microphone_level:
+      name: "Microphone Level"
+    microphone_peak:
+      name: "Microphone Peak"
   - platform: wifi_signal
     name: "Wi-Fi Signal"
     update_interval: 60s
@@ -213,6 +253,10 @@ text_sensor:
       name: "Flash Backup Status"
     boot_guard_status:
       name: "Boot Guard Status"
+    controller_patch:
+      name: "Controller Patch"
+    rf_event:
+      name: "RF Remote Event"
 
 button:
   - platform: librevee_lamp

@@ -76,3 +76,34 @@ class CardContractTest(unittest.TestCase):
         self.assertNotIn("librevee/", build)
         self.assertIn("this._updateBasic()", CARD)  # `_update` hands basic models to their own updater
 
+    def test_patch2_custom_firmware_drawer_contract(self) -> None:
+        """Patched controller controls stay inside Routines & lamp settings and stay hidden on stock."""
+        self.assertIn('const CARD_VERSION = "0.4.0";', CARD)
+        self.assertIn("Boolean(a.controller_patched)", CARD)
+        self.assertIn("isPatched && (hasMic || hasRf)", CARD)
+        self.assertIn('_call("librevee", "set_microphone"', CARD)
+        self.assertIn("librevee_rf_remote", CARD)
+        self.assertIn("Object.hasOwn(RF_KEY_LABELS,", CARD)
+        self.assertIn(".ll-toggle-row > div { min-width: 0; }", CARD)
+        # Optimistic mic revert: `_call` clears `_rtMicOpt` before `_render(true)`, and `_toggleMic`
+        # re-syncs from `this._v` rather than mutating a stale local `fw` reference.
+        call_block = CARD[CARD.index("  _call(domain, service, data) {") : CARD.index("  _zoneLightEid(")]
+        self.assertIn("this._rtMicOpt = null;", call_block)
+        self.assertLess(call_block.index("this._rtMicOpt = null;"), call_block.index("this._render(true);"))
+        mic_block = CARD[CARD.index("  async _toggleMic() {") : CARD.index("  _updateMusic(")]
+        self.assertIn("if (this._v) this._updateRoutines(this._v);", mic_block)
+        self.assertNotIn("fw.micEnabled = !next;", mic_block)
+        # Peak marker offset avoids clipping at 100%
+        self.assertIn("calc(${pkNum.toFixed(1)}% - ${((2 * pkNum) / 100).toFixed(2)}px)", CARD)
+        # Every RF key decoded by lamp_core.h has a friendly label in the card
+        for key in (
+            "power",
+            "brightness_up",
+            "brightness_down",
+            "cooler",
+            "warmer",
+            "color_cycle",
+            "music_cycle",
+        ):
+            self.assertIn(f"{key}:", CARD)
+

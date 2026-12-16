@@ -27,7 +27,7 @@ from .const import TRANSPORT_ESPHOME
 from .entity import LibreveeEntity, register_platform_devices
 from .frames import parse_frame
 from .hub import LibreveeHub
-from .lamp import LibreveeLamp
+from .lamp import H6072_NUM_PIXELS, LibreveeLamp
 from .lamp_entity import LampEntity
 from .looks import KIND_SNAPSHOT, KINDS
 from .models import ZONE_NAMES, ZONES
@@ -154,6 +154,21 @@ def _async_setup_lamp(lamp: LibreveeLamp, async_add_entities: AddEntitiesCallbac
             vol.Optional("duration_minutes", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=240)),
         },
         "sync_hardware": {},
+        "set_microphone": {
+            vol.Required("enabled"): cv.boolean,
+        },
+        "stream_pixels": {
+            vol.Required("colors"): vol.All(
+                cv.ensure_list,
+                vol.Length(min=1, max=H6072_NUM_PIXELS),
+                [_RGB],
+            ),
+            vol.Optional("gradient", default=True): cv.boolean,
+            vol.Optional("warm_white", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+            vol.Optional("cold_white", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+            vol.Optional("lease_ms", default=300): vol.All(vol.Coerce(int), vol.Range(min=50, max=1000)),
+        },
+        "stop_stream": {},
     }
     for name, schema in services.items():
         platform.async_register_entity_service(name, schema, _lamp_service(f"async_{name}"))
@@ -293,13 +308,48 @@ class _LampServices:
     async def async_sync_hardware(self) -> None:
         await self.lamp.async_sync_hardware()
 
+    async def async_set_microphone(self, enabled: bool) -> None:
+        await self.lamp.async_set_microphone(enabled)
+
+    async def async_stream_pixels(
+        self,
+        colors: list[tuple[int, int, int]],
+        gradient: bool = True,
+        warm_white: int = 0,
+        cold_white: int = 0,
+        lease_ms: int = 300,
+    ) -> None:
+        await self.lamp.async_stream_pixels(
+            colors,
+            gradient=gradient,
+            warm_white=warm_white,
+            cold_white=cold_white,
+            lease_ms=lease_ms,
+        )
+
+    async def async_stop_stream(self) -> None:
+        await self.lamp.async_stop_stream()
+
 
 class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
     """The whole lamp: power, brightness, colour, colour temperature and scene effects."""
 
     _attr_supported_features = LightEntityFeature.EFFECT
     _unrecorded_attributes = frozenset(
-        {"looks", "zones", "segment_colors", "preview", "eye_protection", "wake", "sleep"}
+        {
+            "looks",
+            "zones",
+            "segment_colors",
+            "preview",
+            "eye_protection",
+            "wake",
+            "sleep",
+            "last_rf_key",
+            "microphone_enabled",
+            "microphone_level",
+            "microphone_peak",
+            "microphone_beat",
+        }
     )
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
 
@@ -313,6 +363,10 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
         self._attr_max_color_temp_kelvin = lamp.model.max_kelvin
         # The H6072 reports power/brightness/colour; the H60B0 does not, so it is "last set".
         self._attr_assumed_state = lamp.model.zones
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.lamp.primary_entity_id = self.entity_id
 
     @property
     def is_on(self) -> bool | None:
@@ -366,7 +420,17 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             "sleep": s.sleep,
             "supports_eye_protection": self.lamp.model.eye_protection,
             "can_sync_hardware": self.lamp.transport_mode == TRANSPORT_ESPHOME,
+            "controller_patched": self.lamp.controller_patched,
         }
+        if self.lamp.controller_patched:
+            attrs["controller_patch_caps"] = self.lamp.controller_patch_caps
+            if self.lamp.controller_num_pixels is not None:
+                attrs["controller_num_pixels"] = self.lamp.controller_num_pixels
+            attrs["last_rf_key"] = self.lamp.last_rf_key
+            attrs["microphone_enabled"] = self.lamp.microphone_enabled
+            attrs["microphone_level"] = self.lamp.microphone_level
+            attrs["microphone_peak"] = self.lamp.microphone_peak
+            attrs["microphone_beat"] = self.lamp.microphone_beat
         if self.lamp.model.zones:
             attrs["zones"] = self.lamp.zone_attributes()
         else:

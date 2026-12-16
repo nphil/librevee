@@ -97,7 +97,8 @@ int main(int argc, char **argv) {
     const Profile *profile = argc >= 3 ? profile_by_name(argv[2]) : &PROFILE_H6072;
     if (profile == nullptr)
       return 2;
-    Reject r = translate_write(req, out, *profile);
+    uint8_t razer_override = argc >= 4 ? static_cast<uint8_t>(atoi(argv[3])) : 0;
+    Reject r = translate_write(req, out, *profile, razer_override);
     if (r != Reject::NONE) {
       printf("reject %d\n", static_cast<int>(r));
       return 0;
@@ -441,13 +442,162 @@ int main(int argc, char **argv) {
     st.b = 56;
     st.kelvin = 2700;
     st.mode = 4;
-    char jbuf[256];
-    format_state_json(jbuf, sizeof(jbuf), st, "uwEAsgAI");
+    bool patched = argc >= 3 && atoi(argv[2]) != 0;
+    uint8_t caps = argc >= 4 ? static_cast<uint8_t>(atoi(argv[3])) : 0;
+    uint8_t px = argc >= 5 ? static_cast<uint8_t>(atoi(argv[4])) : 0;
+    char jbuf[512];
+    format_state_json(jbuf, sizeof(jbuf), st, "uwEAsgAI", patched, caps, px);
     printf("%s\n", jbuf);
   } else if (mode == "ptreply" && argc >= 3) {
     std::vector<uint8_t> raw = from_hex(argv[2]);
     std::string s = format_pt_reply_b64(raw.data(), raw.size());
     printf("%s\n", s.c_str());
+  } else if (mode == "h6072patch") {
+    // Scripted harness for H6072 Patch 2: 404-byte E0 builder/planner, 1..132-pixel Razer upsampler,
+    // E5 RF remote decoder, and E4 BaudManager state machine.
+    PatchGate gate;
+    H6072StreamPlanner hplan;
+    BaudManager baud;
+    uint32_t now = 0;
+    uint32_t rf_seq = 0;
+    bool ready = true;
+    static const char *const SUBMIT[] = {"ACCEPTED", "NOT_PATCHED", "NOT_READY"};
+    static const char *const BSTATE[] = {"BASE", "SWITCHING_UP", "FAST", "SWITCHING_DOWN"};
+    static const char *const BACT[] = {"NONE", "SEND_E4", "SEND_KEEPALIVE", "APPLY_BAUD"};
+    std::istringstream lines(input);
+    std::string line;
+    while (std::getline(lines, line)) {
+      std::istringstream words(line);
+      std::string cmd;
+      words >> cmd;
+      if (cmd.empty())
+        continue;
+      if (cmd == "t") {
+        words >> now;
+      } else if (cmd == "restart") {
+        gate.restart(now);
+      } else if (cmd == "probe") {
+        gate.probe_due(now);
+      } else if (cmd == "e3") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        printf("e3 %s\n", gate.on_probe_reply(b.data(), b.size()) ? "accepted" : "refused");
+      } else if (cmd == "ready") {
+        int r = 1;
+        words >> r;
+        ready = r != 0;
+      } else if (cmd == "lease") {
+        unsigned l = 300;
+        words >> l;
+        hplan.set_lease(static_cast<uint16_t>(l));
+      } else if (cmd == "baudrate") {
+        uint32_t br = 115200;
+        words >> br;
+        hplan.set_min_interval_ms(H6072StreamPlanner::min_interval_for_baud(br));
+      } else if (cmd == "build_solid") {
+        unsigned r = 0, g = 0, b = 0, ww = 0, cw = 0, seq = 0, lease = 300;
+        words >> r >> g >> b >> ww >> cw >> seq >> lease;
+        H6072StreamFrame f;
+        for (size_t i = 0; i < H6072_NUM_PIXELS; i++) {
+          f.pixels[i * 3] = static_cast<uint8_t>(r);
+          f.pixels[i * 3 + 1] = static_cast<uint8_t>(g);
+          f.pixels[i * 3 + 2] = static_cast<uint8_t>(b);
+        }
+        f.ww = static_cast<uint16_t>(ww);
+        f.cw = static_cast<uint16_t>(cw);
+        std::vector<uint8_t> out;
+        if (build_h6072_stream_payload(gate, f, static_cast<uint16_t>(seq), static_cast<uint16_t>(lease), out)) {
+          printf("e0 ");
+          print_hex(out.data(), out.size());
+          printf("\n");
+        } else {
+          printf("e0 refused\n");
+        }
+      } else if (cmd == "submit_solid") {
+        unsigned r = 0, g = 0, b = 0, ww = 0, cw = 0, lease_ov = 0;
+        words >> r >> g >> b >> ww >> cw >> lease_ov;
+        H6072StreamFrame f;
+        for (size_t i = 0; i < H6072_NUM_PIXELS; i++) {
+          f.pixels[i * 3] = static_cast<uint8_t>(r);
+          f.pixels[i * 3 + 1] = static_cast<uint8_t>(g);
+          f.pixels[i * 3 + 2] = static_cast<uint8_t>(b);
+        }
+        f.ww = static_cast<uint16_t>(ww);
+        f.cw = static_cast<uint16_t>(cw);
+        printf("submit %s\n",
+               SUBMIT[static_cast<int>(hplan.submit(gate, ready, f, static_cast<uint16_t>(lease_ov)))]);
+      } else if (cmd == "razer") {
+        std::string hex;
+        words >> hex;
+        auto pkt = from_hex(hex);
+        H6072StreamFrame f;
+        if (!razer_to_h6072_stream(pkt.data(), pkt.size(), f)) {
+          printf("razer invalid\n");
+        } else {
+          printf("pixels ");
+          print_hex(f.pixels, sizeof(f.pixels));
+          printf("\n");
+          printf("submit %s\n", SUBMIT[static_cast<int>(hplan.submit(gate, ready, f))]);
+        }
+      } else if (cmd == "stop") {
+        hplan.stop();
+      } else if (cmd == "released") {
+        hplan.on_controller_released();
+      } else if (cmd == "poll") {
+        std::vector<uint8_t> out;
+        if (hplan.poll(gate, now, out)) {
+          printf("e0 ");
+          print_hex(out.data(), out.size());
+          printf("\n");
+        } else {
+          printf("e0 none\n");
+        }
+      } else if (cmd == "e5") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        RfKeyEvent ev;
+        if (decode_rf_key(gate, b.data(), b.size(), rf_seq, ev)) {
+          char jbuf[96];
+          format_rf_event_json(jbuf, sizeof(jbuf), ev);
+          printf("rf %s\n", jbuf);
+        } else {
+          printf("rf refused\n");
+        }
+      } else if (cmd == "bcfg") {
+        uint32_t fb = 0;
+        words >> fb;
+        baud.configure(fb);
+      } else if (cmd == "bpoll") {
+        int want = 0;
+        words >> want;
+        std::vector<uint8_t> tx;
+        auto act = baud.poll(gate, now, want != 0, tx);
+        printf("bpoll %s %s %u", BACT[static_cast<int>(act)], BSTATE[static_cast<int>(baud.state())],
+               baud.current_baud());
+        if (!tx.empty()) {
+          printf(" ");
+          print_hex(tx.data(), tx.size());
+        }
+        printf("\n");
+      } else if (cmd == "bsent") {
+        baud.on_e4_tx_sent(now);
+      } else if (cmd == "brx") {
+        baud.on_rx(now);
+      } else if (cmd == "be4") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        uint32_t apply = 0;
+        bool ok = baud.on_reply(gate, b.data(), b.size(), now, apply);
+        printf("be4 %s %s apply=%u cur=%u\n", ok ? "handled" : "ignored", BSTATE[static_cast<int>(baud.state())],
+               apply, baud.current_baud());
+      } else if (cmd == "bforce") {
+        bool need = baud.force_base(now);
+        printf("bforce apply=%d cur=%u\n", need ? 1 : 0, baud.current_baud());
+      }
+    }
   } else {
     return 2;
   }

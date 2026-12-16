@@ -230,3 +230,57 @@ sync_hardware:
     entity:
       integration: librevee
       domain: light
+
+set_microphone:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    enabled:
+      required: true
+      selector:
+        boolean:
+
+stream_pixels:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    colors:
+      required: true
+      example: "[[255, 80, 0], [0, 120, 255]]"
+      selector:
+        object:
+    gradient:
+      default: true
+      selector:
+        boolean:
+    warm_white:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    cold_white:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    lease_ms:
+      default: 300
+      selector:
+        number:
+          min: 50
+          max: 1000
+          unit_of_measurement: ms
+
+stop_stream:
+  target:
+    entity:
+      integration: librevee
+      domain: light
