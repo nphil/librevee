@@ -565,6 +565,9 @@ int main(int argc, char **argv) {
         hplan.stop();
       } else if (cmd == "released") {
         hplan.on_controller_released();
+      } else if (cmd == "active") {
+        hplan.expire(now);
+        printf("active %d\n", hplan.active_or_pending() ? 1 : 0);
       } else if (cmd == "poll") {
         std::vector<uint8_t> out;
         if (hplan.poll(gate, now, out)) {
@@ -738,6 +741,9 @@ int main(int argc, char **argv) {
         }
       } else if (cmd == "stop") {
         planner.stop();
+      } else if (cmd == "active") {
+        planner.expire(now);
+        printf("active %d\n", planner.active_or_pending() ? 1 : 0);
       } else if (cmd == "poll") {
         std::vector<uint8_t> out;
         if (planner.poll(gate, now, out)) {
