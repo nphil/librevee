@@ -134,6 +134,26 @@ def _async_setup_lamp(lamp: LibreveeLamp, async_add_entities: AddEntitiesCallbac
             kinds: vol.In(KINDS),
         },
         "delete_look": {vol.Required("name"): cv.string, kinds: vol.In(KINDS)},
+        "set_eye_protection": {
+            vol.Required("enabled"): cv.boolean,
+            vol.Optional("r", default=100): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+            vol.Optional("g", default=100): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+            vol.Optional("b", default=100): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+        },
+        "set_wake": {
+            vol.Required("enabled"): cv.boolean,
+            vol.Optional("hour", default=7): vol.All(vol.Coerce(int), vol.Range(min=0, max=23)),
+            vol.Optional("minute", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=59)),
+            vol.Optional("final_brightness", default=100): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
+            vol.Optional("ramp_minutes", default=30): vol.All(vol.Coerce(int), vol.Range(min=10, max=60)),
+            vol.Optional("repeat_mask", default=127): vol.All(vol.Coerce(int), vol.Range(min=0, max=127)),
+        },
+        "set_sleep": {
+            vol.Required("enabled"): cv.boolean,
+            vol.Optional("start_brightness", default=50): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
+            vol.Optional("duration_minutes", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=240)),
+        },
+        "sync_hardware": {},
     }
     for name, schema in services.items():
         platform.async_register_entity_service(name, schema, _lamp_service(f"async_{name}"))
@@ -235,12 +255,52 @@ class _LampServices:
     async def async_delete_look(self, name: str, kind: str = KIND_SNAPSHOT) -> None:
         await self.lamp.async_delete_look(name, kind)
 
+    async def async_set_eye_protection(
+        self, enabled: bool, r: int = 100, g: int = 100, b: int = 100
+    ) -> None:
+        await self.lamp.async_set_eye_protection(enabled, r=r, g=g, b=b)
+
+    async def async_set_wake(
+        self,
+        enabled: bool,
+        hour: int = 7,
+        minute: int = 0,
+        final_brightness: int = 100,
+        ramp_minutes: int = 30,
+        repeat_mask: int = 127,
+    ) -> None:
+        await self.lamp.async_set_wake(
+            enabled,
+            hour=hour,
+            minute=minute,
+            final_brightness=final_brightness,
+            ramp_minutes=ramp_minutes,
+            repeat_mask=repeat_mask,
+        )
+
+    async def async_set_sleep(
+        self,
+        enabled: bool,
+        start_brightness: int = 50,
+        duration_minutes: int = 30,
+    ) -> None:
+        await self.lamp.async_set_sleep(
+            enabled,
+            start_brightness=start_brightness,
+            duration_minutes=duration_minutes,
+        )
+
+    async def async_sync_hardware(self) -> None:
+        await self.lamp.async_sync_hardware()
+
 
 class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
     """The whole lamp: power, brightness, colour, colour temperature and scene effects."""
 
     _attr_supported_features = LightEntityFeature.EFFECT
-    _unrecorded_attributes = frozenset({"looks", "zones", "segment_colors", "preview"})
+    _unrecorded_attributes = frozenset(
+        {"looks", "zones", "segment_colors", "preview", "eye_protection", "wake", "sleep"}
+    )
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
 
     def __init__(self, lamp: LibreveeLamp) -> None:
@@ -301,6 +361,11 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             "looks": self.lamp.looks_by_kind(),
             "music_on": s.music_on,
             "preview": self.lamp.preview.info,
+            "eye_protection": s.eye_protection,
+            "wake": s.wake,
+            "sleep": s.sleep,
+            "supports_eye_protection": self.lamp.model.eye_protection,
+            "can_sync_hardware": self.lamp.transport_mode == TRANSPORT_ESPHOME,
         }
         if self.lamp.model.zones:
             attrs["zones"] = self.lamp.zone_attributes()

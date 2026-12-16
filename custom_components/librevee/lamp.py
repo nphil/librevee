@@ -135,6 +135,9 @@ class LampState:
     music_mode: str | None = None
     music_sensitivity: int = 50
     gradient: bool | None = None  # None: never set by us (`33 A3 <0|1>`)
+    eye_protection: dict[str, Any] | None = None  # {"enabled": bool, "r": 0..100, "g": 0..100, "b": 0..100}
+    wake: dict[str, Any] | None = None  # {"enabled", "hour", "minute", "final_brightness", "ramp_minutes", "repeat_mask"}
+    sleep: dict[str, Any] | None = None  # {"enabled", "start_brightness", "duration_minutes", "remaining_minutes"}
     segments: list[SegmentState] = field(default_factory=list)
     migrated: bool = False  # the old `govee` names/areas were already copied
     pending_ids: dict[str, str] = field(default_factory=dict)  # unique id -> legacy entity id not free yet
@@ -152,6 +155,9 @@ class LampState:
             "music_mode": self.music_mode,
             "music_sensitivity": self.music_sensitivity,
             "gradient": self.gradient,
+            "eye_protection": self.eye_protection,
+            "wake": self.wake,
+            "sleep": self.sleep,
             "segments": [seg.as_dict() for seg in self.segments],
             "migrated": self.migrated,
             "pending_ids": self.pending_ids,
@@ -172,6 +178,9 @@ class LampState:
         state.music_mode = data.get("music_mode")
         state.music_sensitivity = int(data.get("music_sensitivity", state.music_sensitivity))
         state.gradient = None if data.get("gradient") is None else bool(data.get("gradient"))
+        state.eye_protection = dict(data["eye_protection"]) if isinstance(data.get("eye_protection"), dict) else None
+        state.wake = dict(data["wake"]) if isinstance(data.get("wake"), dict) else None
+        state.sleep = dict(data["sleep"]) if isinstance(data.get("sleep"), dict) else None
         state.segments = [SegmentState.from_dict(v) for v in (data.get("segments") or [])]
         state.migrated = bool(data.get("migrated", False))
         state.pending_ids = dict(data.get("pending_ids") or {})
@@ -236,6 +245,7 @@ class LibreveeLamp:
                 on_status=self._handle_status,
                 on_connected=self._handle_connected,
                 on_seen=self._handle_seen,
+                on_pt_reply=self._handle_pt_reply,
                 **(esphome_kwargs or {}),
             )
         else:
@@ -760,6 +770,32 @@ class LibreveeLamp:
         if f[:2] == b"\x33\xa3":
             s.gradient = bool(f[2])
             return True
+        if f[:3] == b"\x33\xba\x01":
+            s.eye_protection = {
+                "enabled": bool(f[3]),
+                "r": min(100, f[4]),
+                "g": min(100, f[5]),
+                "b": min(100, f[6]),
+            }
+            return True
+        if f[:2] == b"\x33\x11":
+            s.sleep = {
+                "enabled": bool(f[2]),
+                "start_brightness": max(1, min(100, f[3])),
+                "duration_minutes": max(1, min(240, f[4])),
+                "remaining_minutes": max(1, min(240, f[5] if not self.model.zones and f[5] else f[4])),
+            }
+            return True
+        if f[:2] == b"\x33\x12":
+            s.wake = {
+                "enabled": bool(f[2]),
+                "final_brightness": max(1, min(100, f[3])),
+                "hour": min(23, f[4]),
+                "minute": min(59, f[5]),
+                "repeat_mask": f[6] & 0x7F,
+                "ramp_minutes": max(10, min(60, f[7])),
+            }
+            return True
         if self.model.zones:
             return self._interpret_zone_frame(f)
         return self._interpret_lyra_frame(f)
@@ -1040,6 +1076,169 @@ class LibreveeLamp:
                     seg.brightness = max(1, min(100, int(brightness_pct)))
         self.state.active = None
         self._leave_music()
+        self.commit()
+
+    # -- hardware read-back (ESPHome pt_reply), eye protection, wake & sleep routines --
+
+    @callback
+    def _handle_pt_reply(self, raw_b64: str) -> None:
+        """Decode controller `AA ...` read-back frames arriving on ESPHome's `pt_reply`."""
+        frames = fr.decode_pt_reply_frames(raw_b64)
+        if not frames:
+            return
+        changed = False
+        s = self.state
+        for f in frames:
+            if f[0] != 0xAA:
+                continue
+            op = f[1]
+            if op == 0xA3:
+                s.gradient = bool(f[2])
+                changed = True
+            elif op == 0xBA and f[2] == 0x01 and self.model.eye_protection:
+                s.eye_protection = {
+                    "enabled": bool(f[3]),
+                    "r": min(100, f[4]),
+                    "g": min(100, f[5]),
+                    "b": min(100, f[6]),
+                }
+                changed = True
+            elif op == 0x11:
+                dur = max(1, min(240, f[4])) if f[4] else 30
+                rem = max(1, min(240, f[5])) if (not self.model.zones and f[5]) else dur
+                s.sleep = {
+                    "enabled": bool(f[2]),
+                    "start_brightness": max(1, min(100, f[3])) if f[3] else 50,
+                    "duration_minutes": dur,
+                    "remaining_minutes": rem,
+                }
+                changed = True
+            elif op == 0x12:
+                s.wake = {
+                    "enabled": bool(f[2]),
+                    "final_brightness": max(1, min(100, f[3])) if f[3] else 100,
+                    "hour": min(23, f[4]),
+                    "minute": min(59, f[5]),
+                    "repeat_mask": f[6] & 0x7F,
+                    "ramp_minutes": max(10, min(60, f[7])) if f[7] else 30,
+                }
+                changed = True
+            elif op == 0xA5 and not self.model.zones:
+                # H6072 1-based group (1..3): 3 segments/group, slot s = bit s = Lyra index (7 - s)
+                group = f[2]
+                if group in (1, 2, 3):
+                    base_slot = (group - 1) * 3
+                    for k in range(3):
+                        slot = base_slot + k
+                        if slot >= 8:
+                            break
+                        idx = 7 - slot
+                        if idx < len(s.segments):
+                            off = 3 + 4 * k
+                            bri, r, g, b = f[off], f[off + 1], f[off + 2], f[off + 3]
+                            if bri:
+                                s.segments[idx].brightness = max(1, min(100, bri))
+                            if (r, g, b) != (0, 0, 0):
+                                s.segments[idx].rgb = (r, g, b)
+                                s.segments[idx].kelvin = None
+                            elif s.kelvin is not None:
+                                s.segments[idx].rgb = None
+                                s.segments[idx].kelvin = None
+                    changed = True
+        if changed:
+            self.commit()
+
+    async def async_sync_hardware(self) -> None:
+        """Query true controller settings over ESPHome `pt_reply` (read-only `AA` frames)."""
+        if self.transport_mode != TRANSPORT_ESPHOME:
+            raise ServiceValidationError(
+                "Hardware read-back requires the Librevee ESPHome connection"
+            )
+        queries: list[bytes] = [fr.query_gradient(), fr.query_sleep(), fr.query_wake()]
+        if self.model.eye_protection:
+            queries.append(fr.query_eye_protection())
+        if not self.model.zones:
+            queries.extend(fr.query_segments(g) for g in (1, 2, 3))
+        for frame in queries:
+            self._lan.send_frames([frame])
+
+    async def async_set_eye_protection(
+        self,
+        enabled: bool,
+        r: int = 100,
+        g: int = 100,
+        b: int = 100,
+    ) -> None:
+        """Configure H6072 hardware Eye Protection / RGB white-balance gains (`33 BA 01`)."""
+        if not self.model.eye_protection:
+            raise ServiceValidationError(f"{self.sku} does not support hardware Eye Protection")
+        self._user_action()
+        r_v = max(0, min(100, int(r)))
+        g_v = max(0, min(100, int(g)))
+        b_v = max(0, min(100, int(b)))
+        self.state.eye_protection = {
+            "enabled": bool(enabled),
+            "r": r_v,
+            "g": g_v,
+            "b": b_v,
+        }
+        self._lan.send_frames([fr.eye_protection(bool(enabled), r_v, g_v, b_v)], key="eye-protection")
+        self.commit()
+
+    async def async_set_wake(
+        self,
+        enabled: bool,
+        hour: int = 7,
+        minute: int = 0,
+        final_brightness: int = 100,
+        ramp_minutes: int = 30,
+        repeat_mask: int = 0x7F,
+    ) -> None:
+        """Configure the lamp's built-in Sunrise Wake routine (`33 12`)."""
+        self._user_action()
+        hr = max(0, min(23, int(hour)))
+        mn = max(0, min(59, int(minute)))
+        bri = max(10 if not self.model.zones else 1, min(100, int(final_brightness)))
+        ramp = max(10, min(60, int(ramp_minutes)))
+        mask = int(repeat_mask) & 0x7F
+        frame = (
+            fr.wake_alarm_h60b0(bool(enabled), bri, hr, mn, mask, ramp)
+            if self.model.zones
+            else fr.wake_alarm_h6072(bool(enabled), bri, hr, mn, mask, ramp)
+        )
+        self.state.wake = {
+            "enabled": bool(enabled),
+            "hour": hr,
+            "minute": mn,
+            "final_brightness": bri,
+            "ramp_minutes": ramp,
+            "repeat_mask": mask,
+        }
+        self._lan.send_frames([frame], key="wake")
+        self.commit()
+
+    async def async_set_sleep(
+        self,
+        enabled: bool,
+        start_brightness: int = 50,
+        duration_minutes: int = 30,
+    ) -> None:
+        """Configure the lamp's built-in Sleep Fade routine (`33 11`)."""
+        self._user_action()
+        bri = max(10 if not self.model.zones else 1, min(100, int(start_brightness)))
+        dur = max(1, min(240, int(duration_minutes)))
+        frame = (
+            fr.sleep_fade_h60b0(bool(enabled), bri, dur)
+            if self.model.zones
+            else fr.sleep_fade_h6072(bool(enabled), bri, dur)
+        )
+        self.state.sleep = {
+            "enabled": bool(enabled),
+            "start_brightness": bri,
+            "duration_minutes": dur,
+            "remaining_minutes": dur,
+        }
+        self._lan.send_frames([frame], key="sleep")
         self.commit()
 
     # -- gradient (segment blend `33 A3 <0|1>`) -----------------------------------------

@@ -49,6 +49,8 @@ class LampModel:
     basic: bool = False
     # False: the lamp has no white-temperature mode.
     colour_temp: bool = True
+    # True: supports `33 BA 01` hardware Eye Protection / RGB gain scaling (H6072 2.04.10+).
+    eye_protection: bool = False
 
     def music_code(self, mode: str) -> int:
         if mode in self.music_params:
@@ -65,6 +67,7 @@ MODELS: dict[str, LampModel] = {
     "H6072": LampModel(
         "H6072", "Lyra floor lamp", 2000, 9000, False, _H6072_MUSIC,
         music_opcode=0x0F, music_params=_H6072_MUSIC_PARAMS,
+        eye_protection=True,
     ),
     "H60B0": LampModel("H60B0", "Uplighter floor lamp", 2700, 6500, True, _H60B0_MUSIC),
     "H6095": LampModel(

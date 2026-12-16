@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.2.3";
+const CARD_VERSION = "0.3.0";
 const CARD_TAG = "librevee-light-card";
 
 const MODELS = {
@@ -1770,13 +1770,31 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-made { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--ll-border); font-size: 11.5px; color: var(--ll-fg2); }
 .ll-draft-tx small { font-size: 12.5px; color: var(--ll-fg2); line-height: 1.4; }
 .ll-draft-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.ll-hand { border-radius: var(--ll-r-in); border: 1px solid var(--ll-border); background: var(--ll-surface); }
-.ll-hand > summary { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 14px; list-style: none; cursor: pointer; font-size: 14px; font-weight: 600; border-radius: inherit; }
+.ll-hand { border-radius: var(--ll-r-in); border: 1px solid var(--ll-border); background: var(--ll-surface); min-width: 0; max-width: 100%; }
+.ll-hand > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 52px; padding: 10px 14px; list-style: none; cursor: pointer; font-size: 14px; font-weight: 600; border-radius: inherit; }
 .ll-hand > summary::-webkit-details-marker { display: none; }
 .ll-hand > summary > svg:last-child { margin-left: auto; color: var(--ll-fg2); transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 .ll-hand[open] > summary > svg:last-child { transform: rotate(90deg); }
-.ll-hand-body { display: grid; gap: 18px; padding: 4px 14px 16px; }
+.ll-hand-body { display: grid; gap: 18px; padding: 4px 14px 16px; min-width: 0; max-width: 100%; }
 .ll-hand-body .ll-savebar { padding: 0; border: 0; background: none; }
+.ll-hand > summary .ll-sum-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; margin-right: 4px; }
+.ll-hand > summary .ll-sum-badge { padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: color-mix(in srgb, var(--ll-accent) 16%, transparent); color: var(--primary-text-color); white-space: nowrap; }
+.ll-hand > summary .ll-sum-badges + svg { margin-left: 0; }
+.ll-rt-card { display: grid; gap: 12px; padding: 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--card-background-color, var(--ll-surface)); min-width: 0; max-width: 100%; }
+.ll-rt-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.ll-rt-row label { font-size: 13px; color: var(--ll-fg2); }
+.ll-rt-row input[type="range"] { touch-action: pan-y; }
+.ll-rt-time { min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: inherit; font: inherit; font-size: 14px; font-weight: 600; }
+.ll-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; min-width: 0; }
+.ll-day { min-height: 36px; border-radius: 9px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-fg2); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; padding: 0; }
+.ll-day.is-on { background: var(--ll-accent); color: var(--ll-accent-ink, #111); border-color: transparent; }
+.ll-pills { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.ll-pill { min-height: 34px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: inherit; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.ll-pill.is-on { background: var(--ll-accent); color: var(--ll-accent-ink, #111); border-color: transparent; }
+.ll-rgb-gains { display: grid; gap: 8px; min-width: 0; }
+.ll-gain { display: grid; grid-template-columns: 44px minmax(0, 1fr) 40px; align-items: center; gap: 8px; font-size: 12.5px; }
+.ll-gain input[type="range"] { width: 100%; accent-color: var(--ll-accent); min-height: 32px; touch-action: pan-y; }
+.ll-gain span:last-child { text-align: right; color: var(--ll-fg2); font-variant-numeric: tabular-nums; }
 
 /* Themes */
 .ll-themes { display: grid; min-width: 0; }
@@ -2230,6 +2248,10 @@ class LibreveeLightCard extends HTMLElement {
     this._sel.clear();
     this._opt = {};
     this._editing = null;
+    this._rtDraft = null;
+    this._rtServerSigs = null;
+    this._rtShapeSig = "";
+    this._rtServer = null;
     if (this._hass) this._render(true);
   }
 
@@ -2584,7 +2606,7 @@ class LibreveeLightCard extends HTMLElement {
               <div class="ll-ring-hint" data-r="ringHint" hidden>Tap segments to colour them · Done to finish</div>
               ${art}
             </div>
-            <div class="ll-assumed" title="The lamp cannot report its scene, zones or segments, so these show what was last set.">${icon("history", 15)}<span>Scenes and zones show what was last set.</span></div>
+            <div class="ll-assumed" data-r="assumedNote" title="The lamp cannot report its scene, zones or segments, so these show what was last set.">${icon("history", 15)}<span>Scenes and zones show what was last set.</span></div>
           </div>
           <div class="ll-side">
             <div data-r="offline"></div>
@@ -2616,6 +2638,10 @@ class LibreveeLightCard extends HTMLElement {
                 <div class="ll-section-head"><h3>Colour</h3></div>
                 <div data-r="pickSlot"></div>
               </section>
+              <details class="ll-hand" data-r="routines">
+                <summary>${icon("sun", 18)}<span>Routines &amp; lamp settings</span><span class="ll-sum-badges" data-r="rtBadges"></span>${icon("chevR", 16)}</summary>
+                <div class="ll-hand-body" data-r="rtBody"></div>
+              </details>
             </div>
 
             <div class="ll-pane" data-pane="scenes" role="tabpanel" aria-labelledby="llt-scenes" hidden>
@@ -2758,6 +2784,10 @@ class LibreveeLightCard extends HTMLElement {
       panelLightTitle: q('[data-r="panelLightTitle"]'),
       panelSeg: q('[data-r="panelSeg"]'),
       gradRow: q('[data-r="gradRow"]'),
+      assumedNote: q('[data-r="assumedNote"]'),
+      routines: q('[data-r="routines"]'),
+      rtBadges: q('[data-r="rtBadges"]'),
+      rtBody: q('[data-r="rtBody"]'),
       saveTitle: q('[data-r="saveTitle"]'),
       saveNote: q('[data-r="saveNote"]'),
       saveChanges: q('[data-r="saveChanges"]'),
@@ -3031,6 +3061,7 @@ class LibreveeLightCard extends HTMLElement {
     this._paintChips(v);
     this._paintTabs();
     this._updateLight(v);
+    this._updateRoutines(v);
     this._updateQuickScenes(v);
     if (this._tab === "studio") this._updateStudio(v);
     if (this._tab === "scenes") this._updateExplore(v, false);
@@ -3913,6 +3944,298 @@ class LibreveeLightCard extends HTMLElement {
     for (const c of cats) for (const s of c.scenes) catOf.set(s, c.name);
     this._catMemo = { id: ++this._catId, raw, options: st?.attributes?.options, cats, catOf, all: options };
     return this._catMemo;
+  }
+
+  _normRoutines(a) {
+    const num = (v, def, lo, hi) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? clamp(Math.round(n), lo, hi) : def;
+    };
+    const rw = a.wake && typeof a.wake === "object" ? a.wake : {};
+    const rs = a.sleep && typeof a.sleep === "object" ? a.sleep : {};
+    const re = a.eye_protection && typeof a.eye_protection === "object" ? a.eye_protection : {};
+    return {
+      wake: {
+        enabled: Boolean(rw.enabled),
+        hour: num(rw.hour, 7, 0, 23),
+        minute: num(rw.minute, 0, 0, 59),
+        final_brightness: num(rw.final_brightness, 100, 10, 100),
+        ramp_minutes: num(rw.ramp_minutes, 30, 10, 60),
+        repeat_mask: num(rw.repeat_mask, 127, 0, 127),
+      },
+      sleep: {
+        enabled: Boolean(rs.enabled),
+        start_brightness: num(rs.start_brightness, 50, 10, 100),
+        duration_minutes: num(rs.duration_minutes, 30, 1, 240),
+      },
+      eye: {
+        enabled: Boolean(re.enabled),
+        r: num(re.r, 100, 0, 100),
+        g: num(re.g, 100, 0, 100),
+        b: num(re.b, 100, 0, 100),
+      },
+    };
+  }
+
+  _updateRoutines(v) {
+    const r = this._r;
+    if (!r.routines || !r.rtBody) return;
+    const a = v.main?.attributes || {};
+    if (r.assumedNote) {
+      const push = a.state_source === "esphome_push";
+      r.assumedNote.querySelector("span").textContent = push
+        ? "Power, brightness and colour push live from the lamp."
+        : "Scenes and zones show what was last set.";
+    }
+    const srv = this._normRoutines(a);
+    this._rtServer = srv;
+    const hasEye = Boolean(a.supports_eye_protection);
+    const canSync = Boolean(a.can_sync_hardware);
+
+    const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
+    const badges = [];
+    if (srv.wake.enabled) badges.push(`Wake ${pad2(srv.wake.hour)}:${pad2(srv.wake.minute)}`);
+    if (srv.sleep.enabled) badges.push(`Sleep ${srv.sleep.duration_minutes}m`);
+    if (hasEye && srv.eye.enabled) badges.push("Eye care");
+    const badgeHtml = badges.map((b) => `<span class="ll-sum-badge">${esc(b)}</span>`).join("");
+    if (r.rtBadges.dataset.h !== badgeHtml) {
+      r.rtBadges.dataset.h = badgeHtml;
+      r.rtBadges.innerHTML = badgeHtml;
+    }
+
+    if (!this._rtDraft || !this._rtServerSigs) {
+      this._rtDraft = { wake: { ...srv.wake }, sleep: { ...srv.sleep }, eye: { ...srv.eye } };
+      this._rtServerSigs = {
+        wake: JSON.stringify(srv.wake),
+        sleep: JSON.stringify(srv.sleep),
+        eye: JSON.stringify(srv.eye),
+      };
+    } else {
+      for (const k of ["wake", "sleep", "eye"]) {
+        const s = JSON.stringify(srv[k]);
+        if (this._rtServerSigs[k] !== s) {
+          this._rtServerSigs[k] = s;
+          this._rtDraft[k] = { ...srv[k] };
+        }
+      }
+    }
+
+    const shapeSig = `${hasEye ? 1 : 0}|${canSync ? 1 : 0}`;
+    if (this._rtShapeSig !== shapeSig) {
+      this._rtShapeSig = shapeSig;
+      const dayDefs = [
+        ["S", "Sunday"], ["M", "Monday"], ["T", "Tuesday"], ["W", "Wednesday"],
+        ["T", "Thursday"], ["F", "Friday"], ["S", "Saturday"],
+      ];
+      const rampOpts = [15, 30, 45, 60];
+      const sleepOpts = [15, 30, 45, 60];
+      const eyePresets = [
+        { label: "Warm night", r: 100, g: 85, b: 60 },
+        { label: "Soft amber", r: 100, g: 75, b: 40 },
+        { label: "Natural", r: 100, g: 100, b: 100 },
+      ];
+      r.rtBody.innerHTML = `
+        ${
+          canSync
+            ? `<div class="ll-rt-row" style="justify-content:space-between">
+                <span class="ll-note" style="margin:0">Read segments, gradient and routines directly from the lamp.</span>
+                <button type="button" class="ll-btn sm" data-act="rt-sync">${icon("refresh", 15)}Sync from lamp</button>
+              </div>`
+            : ""
+        }
+        <div class="ll-rt-card">
+          <div class="ll-toggle-row">
+            <div><b>Sunrise wake</b><small data-rt-txt="wake-sub"></small></div>
+            <button type="button" class="ll-toggle" data-act="rt-wake-toggle" data-rt-el="wake-toggle" aria-pressed="false" aria-label="Sunrise wake"><i></i></button>
+          </div>
+          <div class="ll-rt-row">
+            <label for="ll-wake-time">Wake time</label>
+            <input id="ll-wake-time" type="time" class="ll-rt-time" data-rt="wake-time">
+            <label for="ll-wake-bri" data-rt-txt="wake-bri-lbl">Target 100%</label>
+            <input id="ll-wake-bri" type="range" min="10" max="100" data-rt="wake-bri" aria-label="Sunrise target brightness" style="flex:1;min-width:90px;accent-color:var(--ll-accent)">
+          </div>
+          <div class="ll-pills" role="group" aria-label="Sunrise ramp duration">
+            ${rampOpts.map((m) => `<button type="button" class="ll-pill" data-act="rt-wake-ramp" data-v="${m}">${m} min ramp</button>`).join("")}
+          </div>
+          <div class="ll-days" role="group" aria-label="Repeat days">
+            ${dayDefs.map(([lbl, full], i) => `<button type="button" class="ll-day" data-act="rt-wake-day" data-i="${i}" aria-label="${full}" aria-pressed="false">${lbl}</button>`).join("")}
+          </div>
+          <button type="button" class="ll-btn primary sm" data-act="rt-wake-save">Save sunrise wake</button>
+        </div>
+
+        <div class="ll-rt-card">
+          <div class="ll-toggle-row">
+            <div><b>Sleep fade</b><small data-rt-txt="sleep-sub"></small></div>
+            <button type="button" class="ll-toggle" data-act="rt-sleep-toggle" data-rt-el="sleep-toggle" aria-pressed="false" aria-label="Sleep fade"><i></i></button>
+          </div>
+          <div class="ll-rt-row">
+            <label for="ll-sleep-bri" data-rt-txt="sleep-bri-lbl">Start 50%</label>
+            <input id="ll-sleep-bri" type="range" min="10" max="100" data-rt="sleep-bri" aria-label="Sleep fade start brightness" style="flex:1;min-width:110px;accent-color:var(--ll-accent)">
+          </div>
+          <div class="ll-pills" role="group" aria-label="Sleep fade duration">
+            ${sleepOpts.map((m) => `<button type="button" class="ll-pill" data-act="rt-sleep-dur" data-v="${m}">${m} min</button>`).join("")}
+          </div>
+          <button type="button" class="ll-btn primary sm" data-act="rt-sleep-save">Apply sleep fade</button>
+        </div>
+
+        ${
+          hasEye
+            ? `<div class="ll-rt-card">
+                <div class="ll-toggle-row">
+                  <div><b>Eye protection &amp; tint</b><small data-rt-txt="eye-sub"></small></div>
+                  <button type="button" class="ll-toggle" data-act="rt-eye-toggle" data-rt-el="eye-toggle" aria-pressed="false" aria-label="Eye protection"><i></i></button>
+                </div>
+                <div class="ll-pills" role="group" aria-label="Eye protection presets">
+                  ${eyePresets.map((p) => `<button type="button" class="ll-pill" data-act="rt-eye-preset" data-r-v="${p.r}" data-g-v="${p.g}" data-b-v="${p.b}">${p.label}</button>`).join("")}
+                </div>
+                <div class="ll-rgb-gains">
+                  <div class="ll-gain"><span>Red</span><input type="range" min="0" max="100" data-rt="eye-r" aria-label="Red colour balance"><span data-rt-txt="eye-r-val"></span></div>
+                  <div class="ll-gain"><span>Green</span><input type="range" min="0" max="100" data-rt="eye-g" aria-label="Green colour balance"><span data-rt-txt="eye-g-val"></span></div>
+                  <div class="ll-gain"><span>Blue</span><input type="range" min="0" max="100" data-rt="eye-b" aria-label="Blue colour balance"><span data-rt-txt="eye-b-val"></span></div>
+                </div>
+                <button type="button" class="ll-btn primary sm" data-act="rt-eye-save">Apply colour balance</button>
+              </div>`
+            : ""
+        }`;
+
+      if (!this._rtBound) {
+        this._rtBound = true;
+        r.rtBody.addEventListener("input", (e) => {
+          const inp = e.target?.closest?.("[data-rt]");
+          if (inp) this._onRoutineInput(inp);
+        });
+        r.rtBody.addEventListener("change", (e) => {
+          const inp = e.target?.closest?.("[data-rt]");
+          if (inp) this._onRoutineInput(inp);
+        });
+      }
+    }
+
+    this._patchRoutinesDom();
+  }
+
+  _patchRoutinesDom() {
+    const body = this._r?.rtBody;
+    const d = this._rtDraft;
+    if (!body || !d) return;
+    const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
+    const active = this.shadowRoot?.activeElement;
+    const setTxt = (k, t) => {
+      const el = body.querySelector(`[data-rt-txt="${k}"]`);
+      if (el && el.textContent !== t) el.textContent = t;
+    };
+    const setVal = (k, val) => {
+      const el = body.querySelector(`[data-rt="${k}"]`);
+      if (el && el !== active && el.value !== String(val)) el.value = String(val);
+    };
+
+    // Sunrise wake
+    const w = d.wake;
+    setTxt("wake-sub", w.enabled ? `Ramps to ${w.final_brightness}% at ${pad2(w.hour)}:${pad2(w.minute)}` : "Gentle on-lamp sunrise alarm");
+    body.querySelector('[data-rt-el="wake-toggle"]')?.setAttribute("aria-pressed", String(Boolean(w.enabled)));
+    setVal("wake-time", `${pad2(w.hour)}:${pad2(w.minute)}`);
+    setVal("wake-bri", w.final_brightness);
+    setTxt("wake-bri-lbl", `Target ${w.final_brightness}%`);
+    body.querySelectorAll('[data-act="rt-wake-ramp"]').forEach((b) => b.classList.toggle("is-on", Number(b.dataset.v) === w.ramp_minutes));
+    body.querySelectorAll('[data-act="rt-wake-day"]').forEach((b) => {
+      const on = Boolean((w.repeat_mask >> Number(b.dataset.i)) & 1);
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+
+    // Sleep fade
+    const s = d.sleep;
+    setTxt("sleep-sub", s.enabled ? `Fading from ${s.start_brightness}% over ${s.duration_minutes} min` : "Gradual fade to off on the lamp");
+    body.querySelector('[data-rt-el="sleep-toggle"]')?.setAttribute("aria-pressed", String(Boolean(s.enabled)));
+    setVal("sleep-bri", s.start_brightness);
+    setTxt("sleep-bri-lbl", `Start ${s.start_brightness}%`);
+    body.querySelectorAll('[data-act="rt-sleep-dur"]').forEach((b) => b.classList.toggle("is-on", Number(b.dataset.v) === s.duration_minutes));
+
+    // Eye protection
+    const e = d.eye;
+    setTxt("eye-sub", e.enabled ? `Hardware RGB balance R${e.r} G${e.g} B${e.b}` : "Reduce blue light or calibrate RGB balance");
+    body.querySelector('[data-rt-el="eye-toggle"]')?.setAttribute("aria-pressed", String(Boolean(e.enabled)));
+    setVal("eye-r", e.r);
+    setVal("eye-g", e.g);
+    setVal("eye-b", e.b);
+    setTxt("eye-r-val", `${Math.round(50 + e.r / 2)}%`);
+    setTxt("eye-g-val", `${Math.round(50 + e.g / 2)}%`);
+    setTxt("eye-b-val", `${Math.round(50 + e.b / 2)}%`);
+    body.querySelectorAll('[data-act="rt-eye-preset"]').forEach((b) => {
+      const on = e.enabled && Number(b.dataset.rV) === e.r && Number(b.dataset.gV) === e.g && Number(b.dataset.bV) === e.b;
+      b.classList.toggle("is-on", on);
+    });
+  }
+
+  _onRoutineInput(inp) {
+    if (!this._rtDraft) return;
+    const k = inp.dataset.rt;
+    if (k === "wake-time") {
+      const [h, m] = String(inp.value || "").split(":").map(Number);
+      if (Number.isFinite(h) && Number.isFinite(m)) {
+        this._rtDraft.wake.hour = clamp(h, 0, 23);
+        this._rtDraft.wake.minute = clamp(m, 0, 59);
+      }
+    } else if (k === "wake-bri") {
+      this._rtDraft.wake.final_brightness = clamp(Number(inp.value), 10, 100);
+    } else if (k === "sleep-bri") {
+      this._rtDraft.sleep.start_brightness = clamp(Number(inp.value), 10, 100);
+    } else if (k === "eye-r" || k === "eye-g" || k === "eye-b") {
+      this._rtDraft.eye[k.slice(-1)] = clamp(Number(inp.value), 0, 100);
+    }
+    this._patchRoutinesDom();
+  }
+
+  async _sendWake() {
+    const w = this._rtDraft?.wake;
+    if (!w) return;
+    const ok = await this._call("librevee", "set_wake", {
+      entity_id: this._map.primary,
+      enabled: Boolean(w.enabled),
+      hour: w.hour,
+      minute: w.minute,
+      final_brightness: w.final_brightness,
+      ramp_minutes: w.ramp_minutes,
+      repeat_mask: w.repeat_mask,
+    });
+    if (ok) this._toast(w.enabled ? "Sunrise wake saved" : "Sunrise wake turned off");
+    else if (this._rtServer) {
+      this._rtDraft.wake = { ...this._rtServer.wake };
+      this._patchRoutinesDom();
+    }
+  }
+
+  async _sendSleep() {
+    const s = this._rtDraft?.sleep;
+    if (!s) return;
+    const ok = await this._call("librevee", "set_sleep", {
+      entity_id: this._map.primary,
+      enabled: Boolean(s.enabled),
+      start_brightness: s.start_brightness,
+      duration_minutes: s.duration_minutes,
+    });
+    if (ok) this._toast(s.enabled ? `Sleep fade started (${s.duration_minutes} min)` : "Sleep fade stopped");
+    else if (this._rtServer) {
+      this._rtDraft.sleep = { ...this._rtServer.sleep };
+      this._patchRoutinesDom();
+    }
+  }
+
+  async _sendEye() {
+    const e = this._rtDraft?.eye;
+    if (!e) return;
+    const ok = await this._call("librevee", "set_eye_protection", {
+      entity_id: this._map.primary,
+      enabled: Boolean(e.enabled),
+      r: e.r,
+      g: e.g,
+      b: e.b,
+    });
+    if (ok) this._toast(e.enabled ? "Eye protection applied" : "Eye protection turned off");
+    else if (this._rtServer) {
+      this._rtDraft.eye = { ...this._rtServer.eye };
+      this._patchRoutinesDom();
+    }
   }
 
   _updateMusic(v) {
@@ -5278,6 +5601,77 @@ class LibreveeLightCard extends HTMLElement {
       }
       case "power":
         this._power();
+        break;
+      case "rt-sync":
+        if (this._rtServer) {
+          this._rtDraft = {
+            wake: { ...this._rtServer.wake },
+            sleep: { ...this._rtServer.sleep },
+            eye: { ...this._rtServer.eye },
+          };
+          this._patchRoutinesDom();
+        }
+        this._call("librevee", "sync_hardware", { entity_id: this._map.primary }).then((ok) => {
+          if (ok) this._toast("Reading settings from lamp…");
+        });
+        break;
+      case "rt-wake-toggle":
+        if (this._rtDraft) {
+          this._rtDraft.wake.enabled = !this._rtDraft.wake.enabled;
+          this._patchRoutinesDom();
+          this._sendWake();
+        }
+        break;
+      case "rt-wake-ramp":
+        if (this._rtDraft) {
+          this._rtDraft.wake.ramp_minutes = Number(t.dataset.v) || 30;
+          this._patchRoutinesDom();
+        }
+        break;
+      case "rt-wake-day":
+        if (this._rtDraft) {
+          this._rtDraft.wake.repeat_mask ^= 1 << Number(t.dataset.i);
+          this._patchRoutinesDom();
+        }
+        break;
+      case "rt-wake-save":
+        this._sendWake();
+        break;
+      case "rt-sleep-toggle":
+        if (this._rtDraft) {
+          this._rtDraft.sleep.enabled = !this._rtDraft.sleep.enabled;
+          this._patchRoutinesDom();
+          this._sendSleep();
+        }
+        break;
+      case "rt-sleep-dur":
+        if (this._rtDraft) {
+          this._rtDraft.sleep.duration_minutes = Number(t.dataset.v) || 30;
+          this._patchRoutinesDom();
+        }
+        break;
+      case "rt-sleep-save":
+        this._sendSleep();
+        break;
+      case "rt-eye-toggle":
+        if (this._rtDraft) {
+          this._rtDraft.eye.enabled = !this._rtDraft.eye.enabled;
+          this._patchRoutinesDom();
+          this._sendEye();
+        }
+        break;
+      case "rt-eye-preset":
+        if (this._rtDraft) {
+          this._rtDraft.eye.enabled = true;
+          this._rtDraft.eye.r = Number(t.dataset.rV);
+          this._rtDraft.eye.g = Number(t.dataset.gV);
+          this._rtDraft.eye.b = Number(t.dataset.bV);
+          this._patchRoutinesDom();
+          this._sendEye();
+        }
+        break;
+      case "rt-eye-save":
+        this._sendEye();
         break;
       case "tab":
         this._selectTab(t.dataset.tab);
