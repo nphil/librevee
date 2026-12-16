@@ -189,11 +189,12 @@ Needs owner approval to commission the lamp and to turn on `enable_test_net_dcl`
 
 ## H6072 build
 
-**Live-verified on real H6072 hardware (2026-12-15, Stage 1 listen-only + Boot Guard).** Installed wirelessly from stock `2.06.99` -> ESPHome `2.07.00` (`596,996` bytes) via `tools/h6072_local_ota_bridge.py`. First-boot verification confirmed:
+**Live-verified on real H6072 hardware (2026-12-15, Stage 1 + Stage 2 `lan_api: true`).** Installed wirelessly from stock `2.06.99` -> ESPHome Stage 1 (`596,996` bytes) via `tools/h6072_local_ota_bridge.py`, then upgraded in 9.5 s over native encrypted ESPHome Wi-Fi OTA to Stage 2 (`lan_api: true`). Hardware verification confirmed:
 - **UART0 on PA14 (TX) / PA13 (RX) at 115200 8N1 is verified on hardware:** `Controller Link OK = True`, `Controller Version = H6072 BLE hw 3.02.00 sw 2.04.10`, `Reported Light State = off (40%)`, zero framing/checksum errors.
 - **Full 2 MiB Wi-Fi flash backup completed double-read verified** via `flash_backup` (two passes matched byte-for-byte and matched the lamp's on-chip CRC32 and SHA-256).
 - **Real partition table & bootloader verified from flash backup:** Bootloader `0x004000+0x008000` (standard Realtek AmebaZ2 `Sep 15 2020`, `boot_get_load_fw_idx`), `FW1/OTA1 = 0x00C000+0x0E0000`, `FW2/OTA2 = 0x0EC000+0x0E0000`, both with public default HMAC key `00 01 02 ... 1E 5F`; high sectors `0x1F8000..0x1FEFFF` unused by stock so `kvs 0x1F8000+0x7000` touches zero stock records (`0x1F7000` user config and `0x1FF000` untouched).
-- **Boot Guard verified on hardware:** ROM boot table matched YAML slots on boot 1, armed (`unconfirmed boot 1 of 12`), and confirmed healthy (`armed: boot confirmed`) after 2 min with Wi-Fi up while stock `2.06.99` remains untouched in OTA1. `lan_api` remains off until Stage 2 is approved.
+- **Boot Guard verified on hardware:** ROM boot table matched YAML slots on Stage 1 boot, armed (`unconfirmed boot 1 of 12`), confirmed healthy (`armed: boot confirmed`) after 2 min with Wi-Fi up while stock `2.06.99` was in OTA1, and safely went `inactive: no valid other image to fall back to` after the second ESPHome OTA invalidated the prior slot.
+- **Stage 2 LAN API verified live:** UDP multicast `scan` (`4001`), unicast `devStatus`/`status`/`online` (`4003`), and automatic Home Assistant Librevee reconnection (`wifiVersionSoft: 9.00.01`, `connected: on`) all worked with zero HA config changes; read-only `devStatus` latency (30 probes, 0 loss) measured **best 12.3 ms / median 19.4 ms / p90 28.3 ms / worst 69.0 ms** (vs stock median 57 ms / p90 152 ms / worst 449 ms).
 
 ### Files
 
