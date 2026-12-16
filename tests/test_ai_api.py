@@ -506,3 +506,81 @@ class WsTest(AiCase):
         self.assertEqual(conn.send_result.call_args.args[1], {"cancelled": False})
         conn = await self.ws(ai_ws.ws_provider_test, type="librevee/ai/provider/test", ai_kind="openai", ai_base_url=self.fake.base, ai_model="m")
         self.assertTrue(conn.send_result.call_args.args[1]["ok"])
+
+
+class WsPermissionTest(AiCase):
+    """A user needs read access to see a lamp's look data and control of it to change anything."""
+
+    FULL = {"entities": {"entity_ids": {"light.test_lamp": True}}}
+    READ_ONLY = {"entities": {"entity_ids": {"light.test_lamp": {"read": True}}}}
+    OTHER = {"entities": {"entity_ids": {"light.somewhere_else": True}}}
+
+    async def call(self, policy: dict[str, Any], handler, **msg: Any) -> MagicMock:
+        from homeassistant.auth.permissions import PermissionLookup, PolicyPermissions
+        from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+        msg = {"id": 1, **msg}
+        if callable(handler._ws_schema):
+            msg = handler._ws_schema(msg)
+        conn = MagicMock()
+        conn.user.permissions = PolicyPermissions(policy, PermissionLookup(er.async_get(self.hass), dr.async_get(self.hass)))
+        handler(self.hass, conn, msg)
+        for _ in range(500):
+            if conn.send_result.called or conn.send_error.called or conn.async_handle_exception.called:
+                break
+            await asyncio.sleep(0.01)
+        return conn
+
+    def assertDenied(self, conn: MagicMock) -> None:
+        from homeassistant.exceptions import Unauthorized
+
+        self.assertTrue(conn.async_handle_exception.called and not conn.send_result.called)
+        self.assertIsInstance(conn.async_handle_exception.call_args.args[1], Unauthorized)
+
+    async def test_who_may_read_and_who_may_change(self) -> None:
+        from custom_components.librevee.effects import ws_api as fx_ws
+        from custom_components.librevee.palettes import ws_api as pal_ws
+
+        await self.lamp("H60B0")
+        gen = dict(type="librevee/ai/generate", entity_id="light.test_lamp", mode="surprise", seed=1, apply=False)
+        # the full-access user keeps every card feature
+        self.assertTrue((await self.call(self.FULL, ai_ws.ws_generate, **gen)).send_result.called)
+        applied = await self.call(self.FULL, ai_ws.ws_generate, **{**gen, "apply": True})
+        token = applied.send_result.call_args.args[1]["undo_token"]
+        # read-only: may look, may not change anything
+        themes = dict(type="librevee/ai/themes", entity_id="light.test_lamp")
+        self.assertTrue((await self.call(self.READ_ONLY, ai_ws.ws_themes, **themes)).send_result.called)
+        self.assertDenied(await self.call(self.READ_ONLY, ai_ws.ws_generate, **gen))
+        self.assertDenied(await self.call(self.READ_ONLY, ai_ws.ws_revert, type="librevee/ai/revert", undo_token=token))
+        self.assertDenied(await self.call(self.READ_ONLY, fx_ws.ws_preview_stop, type="librevee/preview/stop", entity_id="light.test_lamp"))
+        self.assertDenied(await self.call(self.READ_ONLY, pal_ws.ws_apply, type="librevee/palettes/apply", entity_id="light.test_lamp", colors=["#ff0000", "#0000ff"]))
+        # no access to the lamp at all
+        self.assertDenied(await self.call(self.OTHER, ai_ws.ws_themes, **themes))
+        self.assertDenied(await self.call(self.OTHER, fx_ws.ws_stream_stop, type="librevee/stream/stop", entity_id="light.test_lamp"))
+        sync = dict(type="librevee/stream/sync", entity_ids=["light.test_lamp", "light.test_lamp_2"], spec={})
+        self.assertDenied(await self.call(self.OTHER, fx_ws.ws_stream_sync, **sync))
+        # the refused revert did not use the token up
+        undone = await self.call(self.FULL, ai_ws.ws_revert, type="librevee/ai/revert", undo_token=token)
+        self.assertEqual(undone.send_result.call_args.args[1], {"reverted": True})
+
+    async def test_sync_services_check_the_calling_user_but_trust_automations(self) -> None:
+        from homeassistant.auth.permissions import PermissionLookup, PolicyPermissions
+        from homeassistant.core import Context
+        from homeassistant.exceptions import Unauthorized, UnknownUser
+        from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+        from custom_components.librevee import _async_check_control
+
+        lookup = PermissionLookup(er.async_get(self.hass), dr.async_get(self.hass))
+        user = MagicMock(permissions=PolicyPermissions(self.READ_ONLY, lookup))
+        ids = ["light.test_lamp"]
+        call = MagicMock(context=Context(user_id="u1"))
+        with patch.object(self.hass, "auth", MagicMock(async_get_user=AsyncMock(return_value=user)), create=True):
+            with self.assertRaises(Unauthorized):
+                await _async_check_control(self.hass, call, ids)
+            user.permissions = PolicyPermissions(self.FULL, lookup)
+            await _async_check_control(self.hass, call, ids)  # may control it
+        with patch.object(self.hass, "auth", MagicMock(async_get_user=AsyncMock(return_value=None)), create=True):
+            with self.assertRaises(UnknownUser):
+                await _async_check_control(self.hass, call, ids)
+        await _async_check_control(self.hass, MagicMock(context=Context()), ids)  # an automation: no user

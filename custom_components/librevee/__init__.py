@@ -6,6 +6,7 @@ import asyncio
 import logging
 from pathlib import Path
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -21,7 +22,12 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    ServiceValidationError,
+    Unauthorized,
+    UnknownUser,
+)
 from homeassistant.helpers import (
     config_validation as cv,
     device_registry as dr,
@@ -201,6 +207,19 @@ async def _async_extract_sync_entity_ids(
     return entity_ids
 
 
+async def _async_check_control(hass: HomeAssistant, call: ServiceCall, entity_ids: list[str]) -> None:
+    """A call made by a user needs control of every lamp it names (what a light service checks).
+    Calls from automations and scripts carry no user and are trusted, as in Home Assistant itself."""
+    if call.context.user_id is None:
+        return
+    user = await hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context)
+    for entity_id in entity_ids:
+        if not user.permissions.check_entity(entity_id, POLICY_CONTROL):
+            raise Unauthorized(context=call.context, entity_id=entity_id, permission=POLICY_CONTROL)
+
+
 def _async_register_sync_services(hass: HomeAssistant) -> None:
     """Register domain-level cross-room sync streaming services."""
 
@@ -211,10 +230,11 @@ def _async_register_sync_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(
                 "Provide at least 2 lamp entities in entity_id, entity_ids, or target"
             )
+        mic_source = call.data.get("mic_source") or call.data.get("mic_source_entity_id")
+        await _async_check_control(hass, call, [*entity_ids, *filter(None, [mic_source])])
         raw_spec = call.data.get("spec")
         if raw_spec is None:
             raw_spec = {k: call.data[k] for k in _SPEC_FIELDS if k in call.data}
-        mic_source = call.data.get("mic_source") or call.data.get("mic_source_entity_id")
         return await mgr.async_start_sync(
             entity_ids,
             raw_spec,
@@ -226,8 +246,12 @@ def _async_register_sync_services(hass: HomeAssistant) -> None:
     async def _handle_stop_sync_stream(call: ServiceCall) -> dict:
         mgr: StreamSyncManager = hass.data[SYNC_DATA_KEY]
         entity_ids = await _async_extract_sync_entity_ids(hass, call)
-        if not entity_ids:
+        if not entity_ids:  # no target means every sync group: the caller must control all its lamps
+            await _async_check_control(
+                hass, call, [e for g in mgr.status()["groups"] for e in g["entity_ids"]]
+            )
             return await mgr.async_stop_sync(None)
+        await _async_check_control(hass, call, entity_ids)
         stopped_groups: list[str] = []
         for eid in entity_ids:
             res = await mgr.async_stop_sync(eid)

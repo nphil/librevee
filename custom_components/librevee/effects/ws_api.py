@@ -6,13 +6,14 @@ from typing import Any
 
 import voluptuous as vol
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from ..ai import AiError
-from ..ai.ws_api import _fail, _lamp
+from ..ai.ws_api import _authorized_lamp, _fail, authorize_entities
 from ..looks import KIND_DIY
 from ..palettes.ws_api import _HEX, _STOP
 from ..preview import DEFAULT_SECONDS, MAX_SECONDS
@@ -80,7 +81,7 @@ def async_register(hass: HomeAssistant) -> None:
 @websocket_api.async_response
 async def ws_frames(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"], POLICY_READ)
         res = frames_result_for(hass, lamp, msg["item"])
     except AiError as err:
         _fail(connection, msg["id"], err)
@@ -100,7 +101,7 @@ async def ws_frames(hass: HomeAssistant, connection: websocket_api.ActiveConnect
 async def ws_preview_start(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Play an item for a while, then put the lamp back. A second start keeps the first way back."""
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
         if not lamp.connected:
             raise AiError("lamp_unavailable", "the lamp is not answering on the network")
         name, play = prepare_apply(hass, lamp, msg["item"])
@@ -118,7 +119,7 @@ async def ws_preview_start(hass: HomeAssistant, connection: websocket_api.Active
 async def ws_preview_keep(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Cancel the revert: what plays now is the lamp's state."""
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
         _check(lamp, msg)
     except AiError as err:
         _fail(connection, msg["id"], err)
@@ -133,7 +134,7 @@ async def ws_preview_keep(hass: HomeAssistant, connection: websocket_api.ActiveC
 async def ws_preview_stop(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Put the lamp back now."""
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
         _check(lamp, msg)
     except AiError as err:
         _fail(connection, msg["id"], err)
@@ -153,7 +154,7 @@ async def ws_preview_stop(hass: HomeAssistant, connection: websocket_api.ActiveC
 async def ws_stream_apply(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Start or live-update the 132-LED + dual-white stream on a patched lamp."""
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
         if not lamp.supports_hd_stream:
             raise AiError("unsupported_lamp", f"{lamp.name} does not support live HD pixel streaming")
         if not lamp.connected:
@@ -184,7 +185,7 @@ async def ws_stream_apply(hass: HomeAssistant, connection: websocket_api.ActiveC
 async def ws_stream_save(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Save a 132-LED `StreamSpec` as a named DIY look (with 8-segment fallback frames)."""
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
         try:
             norm = normalize_stream_spec(msg["spec"])
         except ValueError as err:
@@ -220,7 +221,7 @@ async def ws_stream_save(hass: HomeAssistant, connection: websocket_api.ActiveCo
 async def ws_stream_stop(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Stop the active 132-LED stream cleanly."""
     try:
-        lamp = _lamp(hass, msg["entity_id"])
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"])
         await lamp.async_stop_stream_effect(send_stop=True)
     except AiError as err:
         _fail(connection, msg["id"], err)
@@ -243,6 +244,8 @@ async def ws_stream_sync(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Start or live-update a synchronized HD stream across 2+ patched Librevee lamps."""
+    # before the try: `Unauthorized` is a `HomeAssistantError` and must not become "invalid_format"
+    authorize_entities(hass, connection, [*msg["entity_ids"], *filter(None, [msg.get("mic_source")])])
     try:
         res = await _sync_manager(hass).async_start_sync(
             msg["entity_ids"],
@@ -271,6 +274,11 @@ async def ws_stream_sync_stop(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Stop the active sync group containing `entity_id` (or all active sync groups)."""
+    mgr = _sync_manager(hass)
+    if msg.get("entity_id"):
+        authorize_entities(hass, connection, [msg["entity_id"]])
+    else:  # "all groups": the caller must control every lamp in them
+        authorize_entities(hass, connection, [e for g in mgr.status()["groups"] for e in g["entity_ids"]])
     try:
         res = await _sync_manager(hass).async_stop_sync(msg.get("entity_id"))
     except SyncError as err:
@@ -293,7 +301,17 @@ def ws_stream_sync_status(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Return active cross-room sync group status."""
-    connection.send_result(msg["id"], _sync_manager(hass).status(msg.get("entity_id")))
+    status = _sync_manager(hass).status(msg.get("entity_id"))
+    if msg.get("entity_id"):
+        authorize_entities(hass, connection, [msg["entity_id"]], POLICY_READ)
+    else:  # only the groups made of lamps the caller may read
+        groups = [
+            g
+            for g in status["groups"]
+            if all(connection.user.permissions.check_entity(e, POLICY_READ) for e in g["entity_ids"])
+        ]
+        status = {"active": bool(groups), "groups": groups}
+    connection.send_result(msg["id"], status)
 
 
 def _check(lamp, msg: dict[str, Any]) -> None:

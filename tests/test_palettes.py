@@ -132,6 +132,11 @@ class SearchTest(LampTestCase):
         await other.async_search(source="wled")
         self.assertEqual(self.src.hits["wled"], 2)
 
+    async def test_wled_file_bigger_than_one_network_buffer_is_read_whole(self) -> None:
+        self.src.wled_body = wled_file(2500)  # ~330 kB: several buffers on loopback
+        res = await self.search(source="wled", page=62)
+        self.assertEqual(len(res["items"]), 20)  # 2500 good rows: page 62 is the last, rows 2480-2499
+
     async def test_wled_failure_keeps_old_list_or_reports(self) -> None:
         self.src.wled_status = 500
         with self.assertRaises(Exception) as ctx:

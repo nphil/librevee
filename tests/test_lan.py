@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import unittest
+from unittest.mock import patch
 
 from custom_components.librevee import frames as fr
 from custom_components.librevee.lan import LanLamp, msg_brightness, msg_turn
@@ -60,6 +61,13 @@ class DiscoveryTest(LanTestBase):
     async def test_scan_with_nobody_there(self) -> None:
         self.assertEqual(await self.client.async_scan(0.2, ["127.0.0.1"]), {})
 
+    async def test_a_scan_reply_cannot_name_another_address(self) -> None:
+        heard = []
+        self.client._scan_listeners.append(heard.append)
+        reply = b'{"msg":{"cmd":"scan","data":{"ip":"10.9.9.9","device":"AA:01","sku":"H6072"}}}'
+        self.client._on_datagram(reply, ("127.0.0.7", 4002))
+        self.assertEqual([d.ip for d in heard], ["127.0.0.7"])
+
 
 class PacingTest(LanTestBase):
     async def test_messages_are_spaced_and_frames_batched(self) -> None:
@@ -97,6 +105,23 @@ class PacingTest(LanTestBase):
         self.assertEqual(
             fake.actuations()[0]["data"]["command"], [base64.b64encode(frame).decode()]
         )
+
+
+class StaleCommandTest(LanTestBase):
+    async def test_commands_that_waited_for_the_lamp_are_dropped_not_sent_late(self) -> None:
+        expired: list[int] = []
+        lamp = await self.lan_lamp(device_id="AA:01", poll_interval=0.5, on_expired=expired.append)
+        with patch("custom_components.librevee.lan.QUEUE_TTL_S", 0.3):
+            lamp.send_message(msg_turn(False), key="power")
+            lamp.send_message(msg_brightness(30), key="brightness")
+            await asyncio.sleep(0.7)  # the lamp is not there: identity is unproven, nothing may go out
+            fake = await self.fake(device_id="AA:01")
+            self.assertTrue(await until(lambda: expired, 3.0))
+            self.assertTrue(await until(lambda: lamp.connected, 5.0))
+        await asyncio.sleep(0.5)
+        self.assertEqual(expired, [2])
+        self.assertEqual(fake.actuations(), [])  # the lamp never heard the stale off or dim
+        self.assertGreaterEqual(len(fake.commands("devStatus")), 1)  # the lamp's own state is read instead
 
 
 class PollingTest(LanTestBase):

@@ -98,6 +98,24 @@ def _white_kelvin(spec: dict[str, Any], look: dict[str, Any], low: int, high: in
     return pal.rgb_to_kelvin(palette_rgb(entry), low, high)
 
 
+def h6072_white_mix(kelvin: int) -> tuple[int, int]:
+    """Stock H6072 white mixer as `(warm %, cold %)` of the 2399-count channel cap.
+
+    Piecewise-linear around 5500 K, 2000-9000 K (`docs/devices/h6072-light-controller.md`, "Dual-channel
+    white PWM mixer", firmware `0x0100DD84` / `0x01002874`): below 5500 K, cold = 1559 t and
+    warm = 2399 - 840 t with t = (K - 2000) / 3500; above, cold = 2399 - 840 u and warm = 1559 u with
+    u = (9000 - K) / 3500. At 5500 K both channels sit at 1559 (65%), so the pair is NOT a 100% split.
+    """
+    k = max(2000, min(9000, kelvin))
+    if k <= 5500:
+        t = (k - 2000) / 3500.0
+        cold, warm = 1559.0 * t, 2399.0 - 840.0 * t
+    else:
+        u = (9000 - k) / 3500.0
+        cold, warm = 2399.0 - 840.0 * u, 1559.0 * u
+    return round(warm / 2399.0 * 100), round(cold / 2399.0 * 100)
+
+
 def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> StreamSpec:
     """Convert a validated AI spec into a live `StreamSpec` (132-LED H6072 or 3-zone H60B0)."""
     palette = spec.get("palette") or []
@@ -159,12 +177,16 @@ def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> Stre
     cold_white = int(wb.get("cold_white") or 0)
     if warm_white == 0 and cold_white == 0 and look.get("type") == "white" and palette:
         entry = palette[look["colors"][0]] if look.get("colors") else palette[0]
-        if "kelvin" in entry:
-            lo_k, hi_k = (2700, 6500) if is_h60b0 else (2000, 9000)
-            k = max(lo_k, min(hi_k, int(entry["kelvin"])))
-            ratio = (k - lo_k) / float(hi_k - lo_k)
+        if "kelvin" in entry and is_h60b0:
+            k = max(2700, min(6500, int(entry["kelvin"])))
+            ratio = (k - 2700) / float(6500 - 2700)
             warm_white = round((1.0 - ratio) * 100)
             cold_white = round(ratio * 100)
+        elif "kelvin" in entry:
+            warm_white, cold_white = h6072_white_mix(int(entry["kelvin"]))
+            if motion in ("still", "breathe", "sound"):
+                # The white channels carry these motions; RGB would only tint the white.
+                stops_list = [{"pos": 0.0, "color": [0, 0, 0]}, {"pos": 1.0, "color": [0, 0, 0]}]
 
     brightness = max(1, min(100, int(spec.get("brightness_pct", 100))))
     raw_stream: dict[str, Any] = {

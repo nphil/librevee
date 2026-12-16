@@ -80,6 +80,17 @@ _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 # How long a just-sent power ON is assumed to be in effect before it is reported.
 POWER_ON_SETTLE_SECONDS = 10.0
 
+# Most heaters one hub tracks. The broker is unauthenticated, so anything on the LAN can publish
+# a `GA/` status naming a new device id; without a cap that creates entities without end.
+MAX_DEVICES = 16
+# A heater's OTA check is a few hundred bytes of JSON; the endpoint is unauthenticated, so the
+# body is read in pieces and refused (413) as soon as it passes this size.
+MAX_OTA_BODY_BYTES = 16 * 1024
+
+
+class _SessionRefused(Exception):
+    """A second connection claims a heater whose live session comes from another address."""
+
 
 @dataclass
 class LibreveeDevice:
@@ -145,9 +156,17 @@ class LibreveeOtaView(HomeAssistantView):
                 status=503,
             )
 
+        if (request.content_length or 0) > MAX_OTA_BODY_BYTES:
+            return web.json_response({"message": "Request too large", "status": 413}, status=413)
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(4096):
+            body += chunk
+            if len(body) > MAX_OTA_BODY_BYTES:
+                return web.json_response({"message": "Request too large", "status": 413}, status=413)
+
         req_json: dict[str, Any] = {}
         try:
-            raw = await request.text()
+            raw = body.decode("utf-8")
             if raw.strip():
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
@@ -642,6 +661,12 @@ class LibreveeHub:
                         client_id,
                     )
 
+        except _SessionRefused:
+            _LOGGER.warning(
+                "Refused MQTT client %s (%s): a live heater session from another address is open",
+                client_id,
+                peer_str,
+            )
         except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
             _LOGGER.debug("MQTT client %s (%s) disconnected", client_id, peer_str)
         except asyncio.CancelledError:
@@ -680,6 +705,21 @@ class LibreveeHub:
         gd_topic: str,
         ga_topic: str,
     ) -> None:
+        live = dev.writer
+        if (
+            live is not None
+            and live is not writer
+            and dev.connected
+            and not live.is_closing()
+            and peer_ip
+            and dev.device_ip
+            and peer_ip != dev.device_ip
+            and time.monotonic() - dev.last_seen < DEFAULT_CLIENT_TIMEOUT_S
+        ):
+            # The broker has no passwords, so a second host could take over a heater's session
+            # and feed forged state. A heater that really moved to a new address gets in once
+            # its old session has been silent for the client timeout.
+            raise _SessionRefused
         old_writer = dev.writer
         if old_writer is not None and old_writer is not writer:
             try:
@@ -735,6 +775,9 @@ class LibreveeHub:
 
         is_new = device_id not in self.devices
         dev = self.devices.get(device_id)
+        if device_id not in self.devices and (len(self.devices) >= MAX_DEVICES or len(device_id) > 64):
+            _LOGGER.warning("Ignoring status for an unknown device (limit %d)", MAX_DEVICES)
+            return current_device_id
         if dev is None:
             dev = LibreveeDevice(
                 device_id=device_id,

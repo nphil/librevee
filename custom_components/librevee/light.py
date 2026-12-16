@@ -101,7 +101,9 @@ class LibreveeNightLight(LibreveeEntity, LightEntity):
 
 # --- Govee LAN lamps ---------------------------------------------------------------------
 
-_FRAMES = vol.All(cv.ensure_list, [cv.string], vol.Length(min=1))
+# A call may not queue more than ~15 s of the lamp's 150 ms pacing (12 frames per message): a
+# longer list would keep "turn off" waiting behind it, and any user may call these services.
+_FRAMES = vol.All(cv.ensure_list, [cv.string], vol.Length(min=1, max=1200))
 _RGB = vol.All(vol.ExactSequence((cv.byte, cv.byte, cv.byte)), vol.Coerce(tuple))
 
 

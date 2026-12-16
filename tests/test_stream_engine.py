@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from datetime import date
+from dataclasses import replace
 import json
 import math
 from typing import Any
@@ -34,7 +35,10 @@ from custom_components.librevee.stream_engine import (
     HD_MOTIONS,
     WHITE_CH_CAP,
     StreamSpec,
+    h60b0_controller_limits,
+    h6072_controller_limits,
     normalize_stream_spec,
+    render_h60b0_stream_frame,
     render_stream_frame,
     render_stream_preview_frames,
 )
@@ -147,16 +151,133 @@ class PureStreamRendererTest(unittest.TestCase):
 
     def test_brightness_scales_both_rgb_and_white_proportionally(self) -> None:
         full = normalize_stream_spec(
-            {"colors": [[200, 100, 50]], "motion": "still", "warm_white": 100, "cold_white": 50, "brightness": 100}
+            {"colors": [[20, 10, 5]], "motion": "still", "warm_white": 40, "cold_white": 20, "brightness": 100}
         )
         half = full.with_brightness(50)
         rgb_full, ww_full, cw_full = render_stream_frame(full, 0.0)
         rgb_half, ww_half, cw_half = render_stream_frame(half, 0.0)
-        self.assertEqual(tuple(rgb_full[:3]), (200, 100, 50))
-        self.assertEqual(tuple(rgb_half[:3]), (100, 50, 25))
-        self.assertEqual(ww_full, WHITE_CH_CAP)
-        self.assertEqual(ww_half, round(WHITE_CH_CAP * 0.5))
+        self.assertEqual(tuple(rgb_full[:3]), (20, 10, 5))
+        self.assertEqual(tuple(rgb_half[:3]), (10, 5, 3))
+        self.assertEqual(ww_full, round(WHITE_CH_CAP * 0.4))
+        self.assertEqual(cw_full, round(WHITE_CH_CAP * 0.2))
+        self.assertEqual(ww_half, round(ww_full * 0.5))
         self.assertEqual(cw_half, round(cw_full * 0.5))
+
+    def test_h6072_brightness_is_linear_below_the_controller_caps(self) -> None:
+        for colour, full_px in (((255, 255, 255), 163), ((255, 0, 0), 255), ((128, 128, 128), 128)):
+            spec = normalize_stream_spec({"colors": [list(colour)], "motion": "still"})
+            ref = render_stream_frame(spec, 0.0)[0][0]
+            self.assertEqual(ref, full_px)  # 100% is the controller's own per-pixel cap (490 / 3 = 163)
+            levels = [render_stream_frame(spec.with_brightness(p), 0.0)[0][0] for p in range(10, 101, 10)]
+            self.assertEqual(levels, sorted(set(levels)), colour)  # strictly rising: no dead slider range
+            for p, v in zip(range(10, 101, 10), levels):
+                self.assertEqual(v, int(ref * p / 100 + 0.5), (colour, p))
+        warm = normalize_stream_spec({"colors": [[0, 0, 0]], "motion": "still", "warm_white": 100})
+        self.assertEqual(render_stream_frame(warm, 0.0)[1], WHITE_CH_CAP)
+        self.assertEqual(render_stream_frame(warm.with_brightness(50), 0.0)[1], round(WHITE_CH_CAP / 2))
+
+    def test_h60b0_brightness_is_linear_below_the_controller_caps(self) -> None:
+        # Ring pixel cap 150 (50 per channel for white), ripple cap 204 (68 per channel for white).
+        for colour, ring_px, rip_px in (((255, 255, 255), 50, 68), ((255, 0, 0), 150, 204), ((128, 128, 128), 50, 68)):
+            spec = normalize_stream_spec({"colors": [list(colour)], "motion": "still", "ripple_color": list(colour)})
+            ring, rip, *_ = render_h60b0_stream_frame(spec, 0.0)
+            self.assertEqual((ring[0], rip[0]), (ring_px, rip_px), colour)
+            ring_levels, rip_levels = [], []
+            for p in range(10, 101, 10):
+                ring_p, rip_p, *_ = render_h60b0_stream_frame(spec.with_brightness(p), 0.0)
+                ring_levels.append(ring_p[0])
+                rip_levels.append(rip_p[0])
+                self.assertEqual(ring_p[0], int(ring_px * p / 100 + 0.5), (colour, p))
+                self.assertEqual(rip_p[0], int(rip_px * p / 100 + 0.5), (colour, p))
+            self.assertEqual(ring_levels, sorted(ring_levels))
+            self.assertGreater(ring_levels[-1], ring_levels[0])
+            self.assertGreater(rip_levels[-1], rip_levels[0])
+            self.assertGreater(ring_levels[8], ring_levels[4])  # 90% is brighter than 50%
+
+    def test_controller_limits_match_the_firmware_formulas(self) -> None:
+        # H6072: white pair 2399+2399 -> 1559 each; grey 163 per channel; PSU 2045/1024 scale.
+        px, ww, cw = h6072_controller_limits(bytes([255] * 396), 2399, 2399)
+        self.assertEqual((px[0], ww, cw), (81, 780, 780))
+        # H60B0: ring 1200 + ripple 204 fill the PSU exactly; a bottom white pair then scales everything.
+        ring, rip, rww, rcw, bww, bcw = h60b0_controller_limits(bytes([255] * 24), (255, 255, 255), 0, 0, 0, 0)
+        self.assertEqual((ring[0], rip, bww), (50, (68, 68, 68), 0))
+        ring, rip, _, _, bww, _ = h60b0_controller_limits(bytes([255] * 24), (255, 255, 255), 0, 0, 255, 0)
+        self.assertEqual((ring[0], rip, bww), (33, (45, 45, 45), 170))
+        ring, rip, _, _, bww, _ = h60b0_controller_limits(bytes([255] * 24), (255, 255, 255), 0, 0, 255, 0, 150)
+        self.assertEqual((ring[0], rip, bww), (50, (68, 68, 68), 255))  # E7 150% budget
+
+    def test_lamp_frames_are_already_inside_the_controller_caps(self) -> None:
+        for motion in HD_MOTIONS:
+            for pct in (100, 63, 7):
+                spec = normalize_stream_spec(
+                    {
+                        "stops": [{"pos": 0.0, "color": [255, 240, 10]}, {"pos": 1.0, "color": [255, 255, 255]}],
+                        "motion": motion,
+                        "warm_white": 60,
+                        "cold_white": 50,
+                        "ripple_warm_white": 60,
+                        "ripple_cold_white": 40,
+                        "brightness": pct,
+                    }
+                )
+                for t_s in (0.0, 0.7, 3.1):
+                    out = render_stream_frame(spec, t_s, mic_level=200, mic_peak=230, mic_beat=True)
+                    self.assertEqual(h6072_controller_limits(*out), out, (motion, pct))
+                    out60 = render_h60b0_stream_frame(spec, t_s, mic_level=200, mic_peak=230, mic_beat=True)
+                    self.assertEqual(h60b0_controller_limits(*out60), out60, (motion, pct))
+
+    def test_h6072_kelvin_white_look_matches_the_stock_mixer(self) -> None:
+        from custom_components.librevee.ai.render import spec_to_stream_spec
+
+        def white_spec(kelvin: int, motion: str = "none") -> dict[str, Any]:
+            return {
+                "palette": [{"kelvin": kelvin}],
+                "parts": {
+                    "body": {"on": True, "look": {"type": "white", "colors": [0]}, "motion": {"type": motion}},
+                },
+                "brightness_pct": 100,
+            }
+
+        # (kelvin, stock warm counts, stock cold counts) from docs/devices/h6072-light-controller.md
+        for kelvin, warm, cold in ((2700, 2231, 312), (4000, 1919, 890), (5500, 1559, 1559), (6500, 1113, 1799)):
+            spec = spec_to_stream_spec(white_spec(kelvin))
+            rgb, ww, cw = render_stream_frame(spec, 0.0)
+            self.assertFalse(any(rgb), kelvin)
+            self.assertLessEqual(abs(ww - warm), 13, (kelvin, ww, warm))
+            self.assertLessEqual(abs(cw - cold), 13, (kelvin, cw, cold))
+        moving = spec_to_stream_spec(white_spec(4000, "chase"))
+        self.assertTrue(any(render_stream_frame(moving, 1.0)[0]))  # motions that ride on RGB keep their RGB
+
+    def test_heads_glide_instead_of_hopping(self) -> None:
+        spec = normalize_stream_spec(
+            {
+                "stops": [
+                    {"pos": 0.0, "color": [255, 0, 0]},
+                    {"pos": 0.5, "color": [0, 255, 0]},
+                    {"pos": 1.0, "color": [0, 0, 255]},
+                ],
+                "speed": 50,
+            }
+        )
+
+        def max_step(render: Any, times: list[float]) -> int:
+            worst, prev = 0, None
+            for t_s in times:
+                cur = render(t_s)
+                if prev is not None:
+                    worst = max(worst, max(abs(a - b) for a, b in zip(cur, prev)))
+                prev = cur
+            return worst
+
+        around_h6072 = [1.9 + k * 0.001 for k in range(700)]  # covers the chase lap and the comet turn
+        around_h60b0 = [k * 0.001 for k in range(2500)]
+        for motion in ("chase", "comet"):
+            s = replace(spec, motion=motion)
+            step_a = max_step(lambda t: render_stream_frame(s, t, limits=False)[0], around_h6072)
+            step_b = max_step(lambda t: render_h60b0_stream_frame(s, t, limits=False)[0], around_h60b0)
+            # A hard-edged head moved 190-215 levels in one millisecond at this speed.
+            self.assertLess(step_a, 25, f"H6072 {motion}")
+            self.assertLess(step_b, 25, f"H60B0 {motion}")
 
     def test_smooth_vs_crisp_bands_and_sound_idle_vs_active(self) -> None:
         smooth = normalize_stream_spec({"colors": [[255, 0, 0], [0, 0, 255]], "smooth": True})
@@ -174,6 +295,37 @@ class PureStreamRendererTest(unittest.TestCase):
         self.assertNotEqual(idle0, idle1)  # gentle idle breath even when silent
         loud, _, _ = render_stream_frame(sound, 0.0, mic_level=240, mic_peak=250, mic_beat=True)
         self.assertGreater(sum(loud), sum(idle0))
+
+    def test_step_shows_the_requested_stop_colours_with_uneven_stops(self) -> None:
+        stops = [
+            {"pos": 0.0, "color": [255, 0, 0]},
+            {"pos": 0.8, "color": [0, 255, 0]},
+            {"pos": 1.0, "color": [0, 0, 255]},
+        ]
+        want = {(255, 0, 0), (0, 255, 0), (0, 0, 255)}
+        for smooth in (True, False):
+            spec = normalize_stream_spec({"stops": stops, "motion": "step", "smooth": smooth})
+            seen_6072: set[tuple[int, int, int]] = set()
+            seen_60b0: set[tuple[int, int, int]] = set()
+            for k in range(30):
+                rgb, _, _ = render_stream_frame(spec, k * 0.1, limits=False)
+                seen_6072 |= {tuple(rgb[i : i + 3]) for i in range(0, len(rgb), 3)}
+                ring = render_h60b0_stream_frame(spec, k * 0.1, limits=False)[0]
+                seen_60b0 |= {tuple(ring[i : i + 3]) for i in range(0, len(ring), 3)}
+            self.assertEqual(seen_6072, want, f"H6072 smooth={smooth}")
+            self.assertEqual(seen_60b0, want, f"H60B0 smooth={smooth}")
+
+    def test_palette_rotate_keeps_the_gradient_ramp(self) -> None:
+        from custom_components.librevee.palettes.layout import palette_to_stream_spec
+
+        stops = [(0.0, (255, 0, 0)), (1.0, (0, 0, 255))]
+        spec = palette_to_stream_spec(stops, gradient=True, rotate=2)
+        rgb, _, _ = render_stream_frame(spec, 0.0, limits=False)
+        # The ramp still passes through blends (not two solid blocks) and the palette's ends meet once.
+        blends = {tuple(rgb[i : i + 3]) for i in range(0, len(rgb), 3) if rgb[i] > 40 and rgb[i + 2] > 40}
+        self.assertGreater(len(blends), 20)
+        seams = [i for i in range(1, 132) if abs(rgb[i * 3] - rgb[(i - 1) * 3]) > 150]
+        self.assertEqual(len(seams), 1)
 
     def test_preview_frames_shape(self) -> None:
         still = normalize_stream_spec({"colors": ["#ff0000", "#0000ff"], "motion": "still", "warm_white": 25})
@@ -958,7 +1110,8 @@ class StreamIntegrationTest(PlatformTestCase):
                 release_send.set()
                 await asyncio.gather(t1, t2)
             # Second spec MUST have rendered immediately without waiting for STILL_KEEPALIVE_S (0.35s)
-            self.assertIn(round(0.80 * WHITE_CH_CAP), sent_wws)
+            # 80% warm over pure green exceeds the controller's PSU budget, so it is sent already scaled to 1691
+            self.assertIn(1691, sent_wws)
         finally:
             await lamp.async_stop()
 

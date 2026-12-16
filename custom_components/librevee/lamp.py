@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import Callable
 import copy
 from dataclasses import dataclass, field
+import functools
 import logging
 from typing import Any
 
@@ -96,6 +97,20 @@ _MOTOR_MODE_ALIASES: dict[str, str] = {
     "osc": "pendulum",
 }
 Rgb = tuple[int, int, int]
+
+
+def _delivered(method: Callable[..., Any]) -> Callable[..., Any]:
+    """A user-initiated command: return once the lamp took it, and raise `HomeAssistantError`
+    (which the caller sees, e.g. the card) if the transport reported the lamp refused it."""
+
+    @functools.wraps(method)
+    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        mark = self._lan.mark()
+        result = await method(self, *args, **kwargs)
+        await self._lan.async_delivered(mark)
+        return result
+
+    return wrapper
 
 
 def upsample_pixels(
@@ -379,6 +394,7 @@ class LibreveeLamp:
                 on_rf_event=self._handle_rf_event,
                 on_button_event=self._handle_button_event,
                 on_microphone=self._handle_microphone,
+                on_expired=self._handle_expired,
                 **(esphome_kwargs or {}),
             )
         else:
@@ -394,6 +410,7 @@ class LibreveeLamp:
                 on_status=self._handle_status,
                 on_connected=self._handle_connected,
                 on_seen=self._handle_seen,
+                on_expired=self._handle_expired,
                 **(lan_kwargs or {}),
             )
 
@@ -716,17 +733,29 @@ class LibreveeLamp:
 
     @callback
     def _handle_connected(self, connected: bool) -> None:
+        sync_mgr = self.hass.data.get("librevee_sync")
         if not connected:
             self.live_zones_reported = False
             self.microphone_level = None
             self.microphone_peak = None
             self.microphone_beat = None
-            sync_mgr = self.hass.data.get("librevee_sync")
             if sync_mgr is not None:
                 sync_mgr.on_lamp_disconnected(self.device_id)
+        elif sync_mgr is not None:
+            sync_mgr.on_lamp_connected(self.device_id)
         async_dispatcher_send(self.hass, self.signal)
         if not connected:
             self._ensure_rediscovery()
+
+    @callback
+    def _handle_expired(self, count: int) -> None:
+        """Queued commands were dropped unsent (they waited too long): the model may be wrong.
+        The transport has asked the lamp for its state; what it reports replaces the model."""
+        s = self.state
+        if self.model.zones and not self.live_zones_reported:
+            s.power = None  # a zone lamp's status only teaches power while it is unknown
+        s.active = None
+        self.commit()
 
     def _ensure_rediscovery(self) -> None:
         if self._client is None:
@@ -948,6 +977,7 @@ class LibreveeLamp:
             self.state.active = None
         self.commit()
 
+    @_delivered
     async def async_turn_on(
         self,
         brightness_pct: int | None = None,
@@ -1013,6 +1043,7 @@ class LibreveeLamp:
             if brightness_pct is not None:
                 z.brightness = max(1, min(100, int(brightness_pct)))
 
+    @_delivered
     async def async_turn_off(self) -> None:
         self._user_action()
         await self._stop_stream_for_handback(send_stop=True)
@@ -1043,6 +1074,7 @@ class LibreveeLamp:
         self._leave_music()
         self.commit()
 
+    @_delivered
     async def async_play_native(self, name: str, frames: list[bytes]) -> None:
         """Play an effect we encoded ourselves (AI, palette); it is remembered as the look."""
         self._user_action()
@@ -1059,6 +1091,7 @@ class LibreveeLamp:
         except ValueError as err:
             raise ServiceValidationError(f"Scene {name!r} cannot be played: {err}") from err
 
+    @_delivered
     async def async_apply_scene(self, name: str) -> None:
         frames = self.check_scene(name)
         self._user_action()
@@ -1068,6 +1101,7 @@ class LibreveeLamp:
     async def async_set_scene(self, name: str) -> None:
         await self.async_apply_scene(name)
 
+    @_delivered
     async def async_apply_look(self, kind: str, name: str) -> None:
         frames = self.looks.frames(self.device_id, kind, name)
         if frames is None:
@@ -1084,6 +1118,7 @@ class LibreveeLamp:
     async def async_play_look(self, kind: str, name: str) -> None:
         await self.async_apply_look(kind, name)
 
+    @_delivered
     async def async_clear_effect(self) -> None:
         """"None" in a scene select: forget the effect and re-send colour and brightness."""
         self._user_action()
@@ -1360,6 +1395,7 @@ class LibreveeLamp:
             zone: {**z.as_dict(), "on": self.zone_is_on(zone)} for zone, z in self.state.zones.items()
         }
 
+    @_delivered
     async def async_send_frames(self, frames: list[bytes]) -> None:
         self._user_action()
         await self._stop_stream_for_handback(send_stop=True)
@@ -1579,6 +1615,7 @@ class LibreveeLamp:
                 out.append(fr.bottom_brightness(brightness))
         return out
 
+    @_delivered
     async def async_zone_set(
         self,
         zone: str,
@@ -1643,6 +1680,7 @@ class LibreveeLamp:
         self._lan.send_frames(frames, key=None if has_power else f"zone-{zone}-{part}")
         self.commit()
 
+    @_delivered
     async def async_set_ripple_speed(self, speed: int) -> None:
         if not self.model.zones:
             raise ServiceValidationError(f"{self.sku} has no ripple")
@@ -1654,6 +1692,7 @@ class LibreveeLamp:
 
     # -- segments ----------------------------------------------------------------------
 
+    @_delivered
     async def async_set_segments(
         self,
         segments: list[int],
@@ -1662,7 +1701,6 @@ class LibreveeLamp:
         kelvin: int | None = None,
         brightness_pct: int | None = None,
     ) -> None:
-        self._user_action()
         count = self.segment_count
         if not segments or any(i < 0 or i >= count for i in segments):
             raise ServiceValidationError(f"Segments are numbered 0 to {count - 1}")
@@ -1670,6 +1708,7 @@ class LibreveeLamp:
             raise ServiceValidationError("Give a colour, a colour temperature or a brightness")
         if rgb is not None and kelvin is not None:
             raise ServiceValidationError("Give either a colour or a colour temperature, not both")
+        self._user_action()
         await self._stop_stream_for_handback(send_stop=True)
         mask = self.segment_mask(segments)
         out: list[bytes] = []
@@ -1792,6 +1831,7 @@ class LibreveeLamp:
         for frame in queries:
             self._lan.send_frames([frame])
 
+    @_delivered
     async def async_set_eye_protection(
         self,
         enabled: bool,
@@ -1815,6 +1855,7 @@ class LibreveeLamp:
         self._lan.send_frames([fr.eye_protection(bool(enabled), r_v, g_v, b_v)], key="eye-protection")
         self.commit()
 
+    @_delivered
     async def async_set_wake(
         self,
         enabled: bool,
@@ -1847,6 +1888,7 @@ class LibreveeLamp:
         self._lan.send_frames([frame], key="wake")
         self.commit()
 
+    @_delivered
     async def async_set_sleep(
         self,
         enabled: bool,
@@ -2220,6 +2262,7 @@ class LibreveeLamp:
 
     # -- gradient (segment blend `33 A3 <0|1>`) -----------------------------------------
 
+    @_delivered
     async def async_set_gradient(self, on: bool) -> None:
         """Toggle smooth colour blending between segments (`33 A3 <0|1>`)."""
         self._user_action()
@@ -2235,6 +2278,7 @@ class LibreveeLamp:
             return fr.music_h6072(code, sensitivity, self.model.music_extra(mode))
         return fr.music(code, sensitivity)
 
+    @_delivered
     async def async_set_music(
         self,
         *,

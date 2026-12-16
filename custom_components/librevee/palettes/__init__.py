@@ -111,9 +111,11 @@ class PaletteManager:
             method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_S), **kw
         ) as resp:
             resp.raise_for_status()
-            body = await resp.content.read(MAX_BYTES + 1)
-        if len(body) > MAX_BYTES:
-            raise ValueError("response too large")
+            body = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                body += chunk
+                if len(body) > MAX_BYTES:
+                    raise ValueError("response too large")
         return json.loads(body)
 
     async def _wled_items(self) -> list[dict[str, Any]]:

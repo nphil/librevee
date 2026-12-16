@@ -17,6 +17,8 @@ from .spec import COLOR_NAMES, ENERGIES, derive_spec, palette_rgb
 
 CANDIDATES = 24
 WILDNESS = ("calm", "balanced", "wild")
+PHOTO_MAX_BYTES = 8 * 1024 * 1024  # an uploaded photo is capped at 2 MB; this guards other callers
+PHOTO_MAX_PIXELS = 24_000_000  # the header's width x height, checked before anything is decoded
 
 _TEMPLATES = {
     "calm": ("analogous", "mono"),
@@ -597,13 +599,19 @@ def photo_palette(image_bytes: bytes, count: int = 4) -> list[pal.Rgb]:
         raise ValueError("photo colours need Pillow") from err
     import io
 
+    if len(image_bytes) > PHOTO_MAX_BYTES:
+        raise ValueError("the image file is too large")
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
+            if img.width * img.height > PHOTO_MAX_PIXELS:
+                raise ValueError("the image has too many pixels")
             img = img.convert("RGB")
             img.thumbnail((64, 64))
             quant = img.quantize(colors=10, method=Image.Quantize.MEDIANCUT)
             palette = quant.getpalette() or []
             counts = sorted(quant.getcolors() or [], reverse=True)
+    except ValueError:
+        raise
     except Exception as err:  # noqa: BLE001 - any decoder failure is just "unreadable"
         raise ValueError("could not read the image") from err
     candidates: list[tuple[float, pal.Rgb]] = []

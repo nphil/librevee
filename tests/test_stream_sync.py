@@ -425,14 +425,15 @@ class StreamSyncIntegrationTest(PlatformTestCase):
             lyra_px = base64.b64decode(lyra_comp_calls[-1][1]["pixels_b64"])
             upl_ring = base64.b64decode(upl_comp_calls[-1][1]["pixels_b64"])
             self.assertEqual(tuple(lyra_px[:3]), (255, 0, 0))
-            self.assertEqual(tuple(upl_ring[:3]), (0, 255, 255))
+            # The ring is the hue-shifted cyan after the controller's 150 per-pixel cap (255+255 -> 75+75).
+            self.assertEqual(tuple(upl_ring[:3]), (0, 75, 75))
             self.assertEqual(
                 (
                     upl_comp_calls[-1][1]["ripple_r"],
                     upl_comp_calls[-1][1]["ripple_g"],
                     upl_comp_calls[-1][1]["ripple_b"],
                 ),
-                (0, 255, 255),
+                (0, 102, 102),  # and the ripple after its 204 cap
             )
         finally:
             await self.sync_mgr.async_stop_sync(None)
@@ -840,6 +841,56 @@ class StreamSyncIntegrationTest(PlatformTestCase):
             await lyra.async_stop()
             await upl.async_stop()
             await lyra2.async_stop()
+
+    async def test_mic_left_on_by_a_sync_is_switched_off_when_its_lamp_comes_back(self) -> None:
+        lyra, cli_lyra = await self._make_h6072(initial_mic_on=False)
+        upl, _cli_upl = await self._make_h60b0()
+        try:
+            e_lyra = lyra.primary_entity_id
+            e_upl = upl.primary_entity_id
+            assert e_lyra and e_upl
+            sound_spec = {"colors": ["#ff4000", "#0080ff"], "motion": "sound", "speed": 60}
+            await self.sync_mgr.async_start_sync([e_lyra, e_upl], sound_spec, mode="mirror")
+            self.assertIs(lyra.microphone_enabled, True)  # the sync switched it on
+
+            cli_lyra.push_state(5, False)  # the mic lamp drops out mid-stream; the stop cannot reach it
+            await self.hass.async_block_till_done()
+            await self.sync_mgr.async_stop_sync(None)
+            self.assertIs(lyra.microphone_enabled, True)
+
+            cli_lyra.switch_calls.clear()
+            cli_lyra.push_state(5, True)  # it returns: the mic goes back to how the user had it
+            for _ in range(100):
+                if cli_lyra.switch_calls:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(cli_lyra.switch_calls, [(7, False)])
+            self.assertIs(lyra.microphone_enabled, False)
+        finally:
+            await self.sync_mgr.async_stop_sync(None)
+            await lyra.async_stop()
+            await upl.async_stop()
+
+    async def test_a_mic_the_user_switched_on_is_not_touched_when_the_lamp_returns(self) -> None:
+        lyra, cli_lyra = await self._make_h6072(initial_mic_on=True)
+        upl, _cli_upl = await self._make_h60b0()
+        try:
+            e_lyra = lyra.primary_entity_id
+            e_upl = upl.primary_entity_id
+            assert e_lyra and e_upl
+            sound_spec = {"colors": ["#ff4000", "#0080ff"], "motion": "sound", "speed": 60}
+            await self.sync_mgr.async_start_sync([e_lyra, e_upl], sound_spec, mode="mirror")
+            cli_lyra.push_state(5, False)
+            await self.hass.async_block_till_done()
+            await self.sync_mgr.async_stop_sync(None)
+            cli_lyra.push_state(5, True)
+            await asyncio.sleep(0.3)
+            self.assertEqual(cli_lyra.switch_calls, [])
+            self.assertIs(lyra.microphone_enabled, True)
+        finally:
+            await self.sync_mgr.async_stop_sync(None)
+            await lyra.async_stop()
+            await upl.async_stop()
 
     async def test_non_sound_motion_with_mic_source_does_not_enable_mic(self) -> None:
         lyra, cli_lyra = await self._make_h6072(initial_mic_on=False)

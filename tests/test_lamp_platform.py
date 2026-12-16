@@ -254,6 +254,13 @@ class ServiceTest(PlatformTestCase):
         colors = self.hass.states.get("light.test_lamp_side").attributes["segment_colors"]
         self.assertEqual((colors[0], colors[1], colors[3]), ([0, 255, 0], None, [0, 255, 0]))
 
+    async def test_a_frame_list_that_would_block_the_lamp_for_long_is_refused(self) -> None:
+        lamp, fake = await self._setup()
+        with self.assertRaises(vol.Invalid):
+            await self.call("send_frames", "light.test_lamp", frames=["33 30 03 00"] * 1201)
+        await self.hass.async_block_till_done()
+        self.assertEqual(fake.frames(), [])
+
 
 class WholeLampToZonesTest(PlatformTestCase):
     """A grow-light automation: bottom and side on, then one colour temperature and brightness for the lamp."""
