@@ -33,6 +33,7 @@ esphome:
       # the controller (observed in its code). The board wiring itself is not confirmed.
       - -DPIN_SERIAL0_TX=14u
       - -DPIN_SERIAL0_RX=13u
+      - -DLT_SERIAL_BUFFER_SIZE=1024
 
 rtl87xx:
   board: generic-rtl8720cm-4mb-1712k
@@ -111,7 +112,8 @@ uart:
   data_bits: 8
   parity: NONE
   stop_bits: 1
-  rx_buffer_size: 2048
+  # Matches -DLT_SERIAL_BUFFER_SIZE=1024 above (LibreTiny uses that macro for Serial0 RX).
+  rx_buffer_size: 1024
 
 librevee_lamp:
   id: lamp_hub

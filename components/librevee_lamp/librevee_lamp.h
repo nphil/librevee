@@ -226,6 +226,7 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   bool link_ok_{false};
   bool request_pending_{false};
   uint32_t request_ms_{0};
+  uint32_t last_recover_ms_{0};
 
   // Boot order and pacing (profile specific)
   uint32_t boot_ms_{0};

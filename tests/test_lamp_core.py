@@ -355,12 +355,27 @@ def test_e3_gates_every_e_command(core) -> None:
         "submit NOT_PATCHED", "e0 none", "e2 none", "probe none",
     ]
 
-    # Replies that do not prove a patched controller are refused: protocol 1, lease 0, wrong length,
-    # and one that was never asked for.
-    for reply in ("010201E803", "020200 0000".replace(" ", ""), "0202", "02020700", "0202 07E8 03 00".replace(" ", "")):
+    # Replies that do not prove a patched controller are refused: protocol 1, lease 0, wrong length
+    # (including 6 bytes with num_pixels == 0 or 7 bytes), and one that was never asked for.
+    for reply in (
+        "010201E803",
+        "020200 0000".replace(" ", ""),
+        "0202",
+        "02020700",
+        "0202 07E8 03 00".replace(" ", ""),
+        "02031FE8038400",
+    ):
         out = script(core, "h60b0", "restart", "t 0", "probe", "e3 " + reply, "state", "frame " + frame, "poll")
         assert out == ["probe due", "e3 refused", "state probing", "submit NOT_PATCHED", "e0 none"], reply
     assert script(core, "h60b0", "e3 " + PATCHED_E3, "state") == ["e3 refused", "state unknown"]
+
+    # 6-byte H6072 Patch 2 E3 reply (proto=2, patch_id=3, caps=0x1F, lease=1000, num_pixels=132).
+    assert script(core, "h6072", "restart", "probe", "e3 02031FE80384", "state", "pixels") == [
+        "probe due", "e3 accepted", "state patched", "pixels 132",
+    ]
+    assert script(core, "h60b0", "restart", "probe", "e3 " + PATCHED_E3, "pixels") == [
+        "probe due", "e3 accepted", "pixels 0",
+    ]
 
     # A reset (link lost, identity conflict) forgets the answer and everything it enabled.
     out = script(
