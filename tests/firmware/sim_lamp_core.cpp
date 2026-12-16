@@ -196,6 +196,8 @@ int main(int argc, char **argv) {
         printf("probe %s\n", gate.probe_due(now) ? "due" : "none");
       } else if (cmd == "e3") {
         printf("e3 %s\n", gate.on_probe_reply(bytes.data(), bytes.size()) ? "accepted" : "refused");
+      } else if (cmd == "pixels") {
+        printf("pixels %u\n", static_cast<unsigned>(gate.num_pixels()));
       } else if (cmd == "state") {
         printf("state %s\n", GATE[static_cast<int>(gate.state())]);
       } else if (cmd == "ready") {

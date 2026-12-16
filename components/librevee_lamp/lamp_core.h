@@ -1167,6 +1167,8 @@ static constexpr uint8_t TXRX_E_PROBE = 0xE3;
 static constexpr uint8_t PATCH_CAP_STREAM = 0x01;
 static constexpr uint8_t PATCH_CAP_MIC = 0x02;
 static constexpr uint8_t PATCH_CAP_EFFECT_GATE = 0x04;
+static constexpr uint8_t PATCH_CAP_BAUD_SWITCH = 0x08;
+static constexpr uint8_t PATCH_CAP_RF_PUSH = 0x10;
 static constexpr uint8_t PATCH_MIN_PROTOCOL = 2;
 static constexpr size_t STREAM_PAYLOAD_LEN = 32;
 
@@ -1201,12 +1203,13 @@ class PatchGate {
     return false;
   }
 
-  /// E3 reply: `proto, patch_id, caps, max_lease_ms (u16 LE)`. Only an answer to our own probe counts,
-  /// and only protocol >= 2 with a lease limit turns the gate on.
+  /// E3 reply: `proto, patch_id, caps, max_lease_ms (u16 LE)` plus optional non-zero `num_pixels`
+  /// (byte 5, e.g. 132 on H6072). Only an answer to our own probe counts, and only protocol >= 2
+  /// with a non-zero lease limit turns the gate on.
   bool on_probe_reply(const uint8_t *p, size_t len) {
     if (state_ == State::UNKNOWN)
       return false;
-    if (len != 5) {
+    if ((len != 5 && len != 6) || (len == 6 && p[5] == 0)) {
       malformed_++;
       return false;
     }
@@ -1219,6 +1222,7 @@ class PatchGate {
     patch_id_ = p[1];
     caps_ = p[2];
     max_lease_ms_ = lease;
+    num_pixels_ = (len == 6) ? p[5] : 0;
     state_ = State::PATCHED;
     return true;
   }
@@ -1227,10 +1231,13 @@ class PatchGate {
   bool patched() const { return state_ == State::PATCHED; }
   bool stream_ok() const { return patched() && (caps_ & PATCH_CAP_STREAM) != 0; }
   bool mic_ok() const { return patched() && (caps_ & PATCH_CAP_MIC) != 0; }
+  bool baud_switch_ok() const { return patched() && (caps_ & PATCH_CAP_BAUD_SWITCH) != 0; }
+  bool rf_push_ok() const { return patched() && (caps_ & PATCH_CAP_RF_PUSH) != 0; }
   uint8_t protocol() const { return protocol_; }
   uint8_t patch_id() const { return patch_id_; }
   uint8_t caps() const { return caps_; }
   uint16_t max_lease_ms() const { return max_lease_ms_; }
+  uint8_t num_pixels() const { return num_pixels_; }
   uint16_t malformed() const { return malformed_; }
 
  private:
@@ -1242,6 +1249,7 @@ class PatchGate {
   uint8_t patch_id_{0};
   uint8_t caps_{0};
   uint16_t max_lease_ms_{0};
+  uint8_t num_pixels_{0};
   uint16_t malformed_{0};
 };
 

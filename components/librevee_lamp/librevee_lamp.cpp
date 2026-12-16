@@ -122,8 +122,19 @@ void LibreveeLamp::rollback_to_stock() {
 
 void LibreveeLamp::read_uart_(uint32_t now) {
   size_t budget = UART_BYTES_PER_LOOP;
-  uint8_t byte;
-  while (budget-- != 0 && this->available() > 0 && this->read_byte(&byte)) {
+  while (budget-- != 0) {
+    uint8_t byte = 0;
+    bool got = false;
+    {
+      // LibreTiny's arduino::RingBufferN updates `_numElems` non-atomically in both
+      // the UART0 RX ISR (`store_char`) and main loop (`read_char`). Mask IRQs across
+      // `available()` + `read_byte()` so a concurrent RX IRQ can never desync `_numElems`.
+      InterruptLock lock;
+      if (this->available() > 0 && this->read_byte(&byte))
+        got = true;
+    }
+    if (!got)
+      break;
     if (this->parser_.feed(byte, now))
       this->handle_frames_(now);
   }
@@ -343,13 +354,20 @@ void LibreveeLamp::run_handshake_(uint32_t now) {
 
 void LibreveeLamp::update_link_(uint32_t now) {
   bool ok = this->have_frame_ && !(this->request_pending_ && now - this->request_ms_ > this->link_timeout_ms_);
-  if (ok == this->link_ok_)
-    return;
-  this->link_ok_ = ok;
-  ESP_LOGI(TAG, "Controller link %s", ok ? "ok" : "lost");
-  if (this->link_ok_bs_ != nullptr)
-    this->link_ok_bs_->publish_state(ok);
-  this->on_link_change_(ok, now);
+  if (ok != this->link_ok_) {
+    this->link_ok_ = ok;
+    ESP_LOGI(TAG, "Controller link %s", ok ? "ok" : "lost");
+    if (this->link_ok_bs_ != nullptr)
+      this->link_ok_bs_->publish_state(ok);
+    this->on_link_change_(ok, now);
+  }
+  // If a request ever timed out, retry TX_STATE_REQUEST every 5 s so the link self-heals
+  // automatically instead of staying marked lost forever.
+  if (this->have_frame_ && !this->link_ok_ && this->identity_.valid &&
+      now - this->last_recover_ms_ >= 5000) {
+    this->last_recover_ms_ = now;
+    this->queue_(core::TX_STATE_REQUEST, {});
+  }
 }
 
 void LibreveeLamp::watch_network_(uint32_t now) {
