@@ -41,6 +41,8 @@ ITEM = vol.Schema(
         vol.Optional("boost_saturation"): bool,
         vol.Optional("warm_white"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional("cold_white"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+        vol.Optional("ripple_warm_white"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+        vol.Optional("ripple_cold_white"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         vol.Optional("spec"): dict,
     }
 )
@@ -141,7 +143,7 @@ async def ws_stream_apply(hass: HomeAssistant, connection: websocket_api.ActiveC
     try:
         lamp = _lamp(hass, msg["entity_id"])
         if not lamp.supports_hd_stream:
-            raise AiError("unsupported_lamp", f"{lamp.name} does not support 132-LED live streaming")
+            raise AiError("unsupported_lamp", f"{lamp.name} does not support live HD pixel streaming")
         if not lamp.connected:
             raise AiError("lamp_unavailable", "the lamp is not answering on the network")
         try:

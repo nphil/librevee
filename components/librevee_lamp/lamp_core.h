@@ -950,24 +950,83 @@ inline size_t format_online_reply(char *buf, size_t cap) {
   return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
 }
 
+/// Zone state from the `AA 42` record in the C1 tail (docs/devices/h60b0-light-controller.md section 3):
+/// byte 0 bits 7..4 = master, ripple, side, bottom power; bytes 1-2 ripple Kelvin (BE), byte 3 ripple
+/// speed, bytes 4-5 bottom Kelvin (BE), byte 6 bottom brightness. The bottom zone is white only.
+struct Zones {
+  bool valid{false};
+  bool master{false};
+  bool ripple{false};
+  bool side{false};
+  bool bottom{false};
+  uint16_t ripple_kelvin{0};
+  uint8_t ripple_speed{0};
+  uint16_t bottom_kelvin{0};
+  uint8_t bottom_brightness{0};
+};
+
+/// Ripple motor state reported by a patched H60B0 controller in its `E6` reply:
+/// `[mode (0=stock, 1=fwd, 2=rev, 3=oscillate), freq_hz, osc_period_s, cur_dir]`.
+struct MotorState {
+  bool valid{false};
+  uint8_t mode{0};
+  uint8_t freq_hz{0};
+  uint8_t osc_period_s{0};
+  uint8_t dir{0};
+};
+
 /// Compact structured state snapshot pushed over the ESPHome API whenever the controller reports
-/// 0xC1 / 0xC2 / 0xC3 / 0x03. Matches the devStatus keys plus controller mode and cached pt blob,
-/// and includes patched-controller metadata once E3 has confirmed a patched controller.
+/// 0xC1 / 0xC2 / 0xC3 / 0x03 / 0xE6. Matches the devStatus keys plus controller mode and cached pt
+/// blob, includes patched-controller metadata once E3 has confirmed a patched controller, includes
+/// H60B0 live `AA 42` zone state whenever `zones->valid` is true (omitted on H6072), and includes
+/// H60B0 Patch 2 motor state whenever `motor->valid` is true.
 inline size_t format_state_json(char *buf, size_t cap, const LightState &s, const std::string &pt_b64,
-                                bool patched = false, uint8_t patch_caps = 0, uint8_t num_pixels = 0) {
-  int n;
+                                bool patched = false, uint8_t patch_caps = 0, uint8_t num_pixels = 0,
+                                const Zones *zones = nullptr, const MotorState *motor = nullptr,
+                                uint8_t power_budget = 0) {
+  int n = snprintf(buf, cap,
+                   "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,\"pt\":\"%s\"",
+                   s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str());
+  if (n < 0 || static_cast<size_t>(n) >= cap)
+    return 0;
+  size_t pos = static_cast<size_t>(n);
   if (patched) {
-    n = snprintf(buf, cap,
-                 "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,"
-                 "\"pt\":\"%s\",\"patched\":true,\"patch_caps\":%u,\"num_pixels\":%u}",
-                 s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str(),
+    n = snprintf(buf + pos, cap - pos, ",\"patched\":true,\"patch_caps\":%u,\"num_pixels\":%u",
                  static_cast<unsigned>(patch_caps), static_cast<unsigned>(num_pixels));
-  } else {
-    n = snprintf(buf, cap,
-                 "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,\"pt\":\"%s\"}",
-                 s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str());
+    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
+      return 0;
+    pos += static_cast<size_t>(n);
   }
-  return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
+  if (zones != nullptr && zones->valid) {
+    n = snprintf(buf + pos, cap - pos,
+                 ",\"zones\":{\"ripple\":%s,\"side\":%s,\"bottom\":%s,\"ripple_kelvin\":%u,\"ripple_speed\":%u,"
+                 "\"bottom_kelvin\":%u,\"bottom_brightness\":%u}",
+                 zones->ripple ? "true" : "false", zones->side ? "true" : "false", zones->bottom ? "true" : "false",
+                 static_cast<unsigned>(zones->ripple_kelvin), static_cast<unsigned>(zones->ripple_speed),
+                 static_cast<unsigned>(zones->bottom_kelvin), static_cast<unsigned>(zones->bottom_brightness));
+    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
+      return 0;
+    pos += static_cast<size_t>(n);
+  }
+  if (motor != nullptr && motor->valid) {
+    n = snprintf(buf + pos, cap - pos, ",\"motor\":{\"mode\":%u,\"freq_hz\":%u,\"osc_period_s\":%u,\"dir\":%u}",
+                 static_cast<unsigned>(motor->mode), static_cast<unsigned>(motor->freq_hz),
+                 static_cast<unsigned>(motor->osc_period_s), static_cast<unsigned>(motor->dir));
+    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
+      return 0;
+    pos += static_cast<size_t>(n);
+  }
+  if (power_budget >= 100 && power_budget <= 150) {
+    n = snprintf(buf + pos, cap - pos, ",\"power_budget\":%u", static_cast<unsigned>(power_budget));
+    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
+      return 0;
+    pos += static_cast<size_t>(n);
+  }
+  if (pos + 1 >= cap)
+    return 0;
+  buf[pos++] = '}';
+  buf[pos] = '\0';
+  return pos;
 }
 
 /// Encodes N x 20-byte controller app-reply frames (0x63 / 0x64) as comma-separated base64 strings
@@ -1007,21 +1066,6 @@ inline void build_gradient_frame(bool on, uint8_t out[20]) {
 static constexpr uint8_t ZONE_RIPPLE = 1;  // ids in `33 30 zone on`, the same ids the integration uses
 static constexpr uint8_t ZONE_SIDE = 2;
 static constexpr uint8_t ZONE_BOTTOM = 3;
-
-/// Zone state from the `AA 42` record in the C1 tail (docs/devices/h60b0-light-controller.md section 3):
-/// byte 0 bits 7..4 = master, ripple, side, bottom power; bytes 1-2 ripple Kelvin (BE), byte 3 ripple
-/// speed, bytes 4-5 bottom Kelvin (BE), byte 6 bottom brightness. The bottom zone is white only.
-struct Zones {
-  bool valid{false};
-  bool master{false};
-  bool ripple{false};
-  bool side{false};
-  bool bottom{false};
-  uint16_t ripple_kelvin{0};
-  uint8_t ripple_speed{0};
-  uint16_t bottom_kelvin{0};
-  uint8_t bottom_brightness{0};
-};
 
 /// Finds the `AA 42` record in the 20-byte records after the C1 header. Records must be XOR-checked;
 /// anything else in the tail is skipped, so a profile without zones simply gets `valid == false`.
@@ -1180,13 +1224,51 @@ static constexpr uint8_t TXRX_E_MIC_CONTROL = 0xE2;
 static constexpr uint8_t TXRX_E_PROBE = 0xE3;
 static constexpr uint8_t TXRX_E_BAUD = 0xE4;
 static constexpr uint8_t RX_E_RF_KEY = 0xE5;
+static constexpr uint8_t TXRX_E_MOTOR = 0xE6;
+static constexpr uint8_t TXRX_E_POWER_BUDGET = 0xE7;
 static constexpr uint8_t PATCH_CAP_STREAM = 0x01;
 static constexpr uint8_t PATCH_CAP_MIC = 0x02;
 static constexpr uint8_t PATCH_CAP_EFFECT_GATE = 0x04;
 static constexpr uint8_t PATCH_CAP_BAUD_SWITCH = 0x08;
 static constexpr uint8_t PATCH_CAP_RF_PUSH = 0x10;
+static constexpr uint8_t PATCH_CAP_MOTOR_CTRL = 0x20;
+static constexpr uint8_t PATCH_CAP_POWER_BUDGET = 0x40;
 static constexpr uint8_t PATCH_MIN_PROTOCOL = 2;
 static constexpr size_t STREAM_PAYLOAD_LEN = 32;
+
+// H60B0 Patch 2 (patch_id >= 4, 8-LED ring + PC6 ripple RGB + dual-white ripple & bottom, 24 W cap).
+// Exact per-zone limits & 512-unit zone weights match tools/controller_patch.py (`Lcmd_e0`):
+//   - ring per-pixel sum <= 150 (total max 1200 -> 512 units)
+//   - ripple RGB sum <= 204, ripple ww+cw <= 255, hybrid ripple RGB+W <= 512 units
+//   - bottom ww+cw <= 255 (-> 512 units)
+//   - combined w_ring + w_ripple_rgb + w_ripple_w + w_bottom <= (budget_pct << 10) / 100
+//     (default 100% = 1024 units = factory 24 W 2-of-3 limit; opt-in up to 150% = 1536 via E7).
+static constexpr uint8_t H60B0_PATCH_V2_ID = 4;
+static constexpr uint8_t H60B0_NUM_PIXELS = 8;
+static constexpr size_t H60B0_RING_BYTES = H60B0_NUM_PIXELS * 3;  // 24
+static constexpr size_t H60B0_STREAM_V2_PAYLOAD_LEN = 35;
+static constexpr uint32_t H60B0_RING_PIXEL_CAP = 150u;
+static constexpr uint32_t H60B0_RING_TOTAL_MAX = H60B0_NUM_PIXELS * H60B0_RING_PIXEL_CAP;  // 1200
+static constexpr uint32_t H60B0_RIPPLE_RGB_CAP = 204u;
+static constexpr uint32_t H60B0_WHITE_PAIR_MAX = 255u;
+static constexpr uint32_t H60B0_ZONE_UNIT_MAX = 512u;
+static constexpr uint32_t H60B0_PSU_CAP_UNITS = 1024u;
+
+static constexpr uint8_t MOTOR_MODE_STOCK = 0;
+static constexpr uint8_t MOTOR_MODE_FWD = 1;
+static constexpr uint8_t MOTOR_MODE_REV = 2;
+static constexpr uint8_t MOTOR_MODE_OSCILLATE = 3;
+static constexpr uint8_t MOTOR_MODE_MAX = 3;
+static constexpr uint8_t MOTOR_FREQ_MIN = 15;
+static constexpr uint8_t MOTOR_FREQ_MAX = 180;
+static constexpr uint8_t MOTOR_OSC_MIN_S = 3;
+static constexpr uint8_t MOTOR_OSC_MAX_S = 60;
+static constexpr uint8_t MOTOR_OSC_DEFAULT_S = 6;
+static constexpr size_t MOTOR_TX_LEN = 3;
+static constexpr size_t MOTOR_RX_LEN = 4;
+static constexpr uint8_t POWER_BUDGET_MIN_PCT = 100;
+static constexpr uint8_t POWER_BUDGET_MAX_PCT = 150;
+static constexpr size_t POWER_BUDGET_LEN = 1;
 
 // H6072 Patch 2 (132-LED RGB + dual-white PWM) E0 constants (tools/controller_patch_h6072.py).
 static constexpr uint8_t H6072_NUM_PIXELS = 132;
@@ -1259,6 +1341,11 @@ class PatchGate {
   bool mic_ok() const { return patched() && (caps_ & PATCH_CAP_MIC) != 0; }
   bool baud_switch_ok() const { return patched() && (caps_ & PATCH_CAP_BAUD_SWITCH) != 0; }
   bool rf_push_ok() const { return patched() && (caps_ & PATCH_CAP_RF_PUSH) != 0; }
+  bool motor_ctrl_ok() const { return patched() && (caps_ & PATCH_CAP_MOTOR_CTRL) != 0; }
+  bool power_budget_ok() const { return patched() && (caps_ & PATCH_CAP_POWER_BUDGET) != 0; }
+  bool h60b0_stream_v2_ok() const {
+    return stream_ok() && patch_id_ >= H60B0_PATCH_V2_ID && num_pixels_ != H6072_NUM_PIXELS;
+  }
   uint8_t protocol() const { return protocol_; }
   uint8_t patch_id() const { return patch_id_; }
   uint8_t caps() const { return caps_; }
@@ -1322,8 +1409,142 @@ inline bool build_stream_payload(const PatchGate &gate, const StreamFrame &f, ui
   return true;
 }
 
+/// One H60B0 Patch 2 (`patch_id >= 4`) E0 frame: 8 side-ring pixels (PD6, 24 B RGB), PC6 ripple RGB
+/// (3 B), PB7/PB6 ripple warm/cold white, and PD1/PD0 bottom warm/cold white.
+struct H60B0StreamFrameV2 {
+  uint8_t ring[H60B0_RING_BYTES]{};
+  uint8_t ripple_r{0};
+  uint8_t ripple_g{0};
+  uint8_t ripple_b{0};
+  uint8_t ripple_ww{0};
+  uint8_t ripple_cw{0};
+  uint8_t bottom_ww{0};
+  uint8_t bottom_cw{0};
+};
+
+/// H60B0 Patch 2 (`patch_id >= 4`) 35-byte E0 payload:
+///   [0..1]   seq (u16 LE)
+///   [2..3]   lease_ms (u16 LE; 0 releases active E0 lease and restores stock)
+///   [4..27]  ring_rgb[24] (8 x RGB on PD6)
+///   [28..30] ripple_rgb[3] (PC6 RGB)
+///   [31]     ripple_ww (PB7/PWM3)
+///   [32]     ripple_cw (PB6/PWM2)
+///   [33]     bottom_ww (PD1/PWM1)
+///   [34]     bottom_cw (PD0/PWM0)
+/// Enforces the exact same per-zone limits (`ring` pixel <= 150, `ripple_rgb` <= 204, `ripple_ww+cw`
+/// <= 255, hybrid ripple RGB+W <= 512 units, `bottom_ww+cw` <= 255) and equal 512-unit zone PSU
+/// budget `<= (budget_pct << 10) / 100` as `tools/controller_patch.py` (`Lcmd_e0`) so Wi-Fi and
+/// controller agree 100% with zero double-truncation or zone distortion.
+inline bool build_h60b0_stream_v2_payload(const PatchGate &gate, const H60B0StreamFrameV2 &f, uint16_t seq,
+                                          uint16_t lease_ms, std::vector<uint8_t> &out,
+                                          uint8_t budget_pct = POWER_BUDGET_MIN_PCT) {
+  out.clear();
+  if (!gate.h60b0_stream_v2_ok())
+    return false;
+  if (lease_ms > gate.max_lease_ms())
+    lease_ms = gate.max_lease_ms();
+
+  out.assign(H60B0_STREAM_V2_PAYLOAD_LEN, 0);
+  out[0] = static_cast<uint8_t>(seq);
+  out[1] = static_cast<uint8_t>(seq >> 8);
+  out[2] = static_cast<uint8_t>(lease_ms);
+  out[3] = static_cast<uint8_t>(lease_ms >> 8);
+  if (lease_ms == 0)
+    return true;
+
+  H60B0StreamFrameV2 c = f;
+
+  // 1. Ring per-pixel cap (<= 150 per pixel, matching stock Board[1] ch[0] limiter)
+  uint32_t ring_sum = 0;
+  for (size_t i = 0; i < H60B0_RING_BYTES; i += 3) {
+    uint32_t r = c.ring[i];
+    uint32_t g = c.ring[i + 1];
+    uint32_t b = c.ring[i + 2];
+    uint32_t s = r + g + b;
+    if (s > H60B0_RING_PIXEL_CAP) {
+      r = (r * H60B0_RING_PIXEL_CAP) / s;
+      g = (g * H60B0_RING_PIXEL_CAP) / s;
+      b = (b * H60B0_RING_PIXEL_CAP) / s;
+      s = r + g + b;
+    }
+    c.ring[i] = static_cast<uint8_t>(r);
+    c.ring[i + 1] = static_cast<uint8_t>(g);
+    c.ring[i + 2] = static_cast<uint8_t>(b);
+    ring_sum += s;
+  }
+
+  // 2. Ripple RGB cap (<= 204, matching stock Board[1] ch[1] limiter)
+  uint32_t rr = c.ripple_r;
+  uint32_t rg = c.ripple_g;
+  uint32_t rb = c.ripple_b;
+  uint32_t rip_rgb_sum = rr + rg + rb;
+  if (rip_rgb_sum > H60B0_RIPPLE_RGB_CAP) {
+    rr = (rr * H60B0_RIPPLE_RGB_CAP) / rip_rgb_sum;
+    rg = (rg * H60B0_RIPPLE_RGB_CAP) / rip_rgb_sum;
+    rb = (rb * H60B0_RIPPLE_RGB_CAP) / rip_rgb_sum;
+    rip_rgb_sum = rr + rg + rb;
+  }
+  c.ripple_r = static_cast<uint8_t>(rr);
+  c.ripple_g = static_cast<uint8_t>(rg);
+  c.ripple_b = static_cast<uint8_t>(rb);
+
+  // 3. Ripple white pair cap (<= 255) & hybrid ripple RGB+W zone ceiling (<= 512 units)
+  limit_pair(c.ripple_ww, c.ripple_cw);
+  uint32_t w_rip_rgb = (rip_rgb_sum << 9) / H60B0_RIPPLE_RGB_CAP;
+  uint32_t w_rip_w = ((static_cast<uint32_t>(c.ripple_ww) + c.ripple_cw) << 9) / H60B0_WHITE_PAIR_MAX;
+  uint32_t rip_zone = w_rip_rgb + w_rip_w;
+  if (rip_zone > H60B0_ZONE_UNIT_MAX) {
+    c.ripple_r = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_r) << 9) / rip_zone);
+    c.ripple_g = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_g) << 9) / rip_zone);
+    c.ripple_b = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_b) << 9) / rip_zone);
+    rip_rgb_sum = static_cast<uint32_t>(c.ripple_r) + c.ripple_g + c.ripple_b;
+    c.ripple_ww = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_ww) << 9) / rip_zone);
+    c.ripple_cw = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_cw) << 9) / rip_zone);
+    w_rip_rgb = (rip_rgb_sum << 9) / H60B0_RIPPLE_RGB_CAP;
+    w_rip_w = ((static_cast<uint32_t>(c.ripple_ww) + c.ripple_cw) << 9) / H60B0_WHITE_PAIR_MAX;
+  }
+
+  // 4. Bottom white pair cap (<= 255)
+  limit_pair(c.bottom_ww, c.bottom_cw);
+
+  // 5. Whole-lamp combined PSU budget: equal 512-unit zones <= (budget_pct << 10) / 100
+  uint8_t pct = POWER_BUDGET_MIN_PCT;
+  if (gate.power_budget_ok()) {
+    pct = budget_pct < POWER_BUDGET_MIN_PCT   ? POWER_BUDGET_MIN_PCT
+          : budget_pct > POWER_BUDGET_MAX_PCT ? POWER_BUDGET_MAX_PCT
+                                              : budget_pct;
+  }
+  uint32_t psu_cap = (static_cast<uint32_t>(pct) << 10) / 100u;
+  uint32_t w_ring = (ring_sum << 9) / H60B0_RING_TOTAL_MAX;
+  uint32_t w_bottom = ((static_cast<uint32_t>(c.bottom_ww) + c.bottom_cw) << 9) / H60B0_WHITE_PAIR_MAX;
+  uint32_t total_load = w_ring + w_rip_rgb + w_rip_w + w_bottom;
+
+  if (total_load > psu_cap) {
+    for (size_t i = 0; i < H60B0_RING_BYTES; i++)
+      c.ring[i] = static_cast<uint8_t>((static_cast<uint32_t>(c.ring[i]) * psu_cap) / total_load);
+    c.ripple_r = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_r) * psu_cap) / total_load);
+    c.ripple_g = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_g) * psu_cap) / total_load);
+    c.ripple_b = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_b) * psu_cap) / total_load);
+    c.ripple_ww = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_ww) * psu_cap) / total_load);
+    c.ripple_cw = static_cast<uint8_t>((static_cast<uint32_t>(c.ripple_cw) * psu_cap) / total_load);
+    c.bottom_ww = static_cast<uint8_t>((static_cast<uint32_t>(c.bottom_ww) * psu_cap) / total_load);
+    c.bottom_cw = static_cast<uint8_t>((static_cast<uint32_t>(c.bottom_cw) * psu_cap) / total_load);
+  }
+
+  memcpy(&out[4], c.ring, sizeof(c.ring));
+  out[28] = c.ripple_r;
+  out[29] = c.ripple_g;
+  out[30] = c.ripple_b;
+  out[31] = c.ripple_ww;
+  out[32] = c.ripple_cw;
+  out[33] = c.bottom_ww;
+  out[34] = c.bottom_cw;
+  return true;
+}
+
 /// Paces E0 frames: at most 50 per second, newest frame wins, each frame carries a short lease so the
 /// controller returns to its own effect by itself when the stream stalls, and `stop` ends it at once.
+/// Emits legacy 32-byte payloads when `gate.patch_id() < 4` and 35-byte V2 payloads when `>= 4`.
 class StreamPlanner {
  public:
   static constexpr uint32_t MIN_INTERVAL_MS = 20;  // 50 frames per second
@@ -1331,6 +1552,12 @@ class StreamPlanner {
   enum class Submit : uint8_t { ACCEPTED, NOT_PATCHED, NOT_READY };
 
   void set_lease(uint16_t ms) { lease_ms_ = ms; }
+  void set_power_budget_pct(uint8_t pct) {
+    budget_pct_ = pct < POWER_BUDGET_MIN_PCT   ? POWER_BUDGET_MIN_PCT
+                  : pct > POWER_BUDGET_MAX_PCT ? POWER_BUDGET_MAX_PCT
+                                               : pct;
+  }
+  uint8_t power_budget_pct() const { return budget_pct_; }
 
   /// `ready` = identity known, state valid, link ok and the lamp reported on.
   Submit submit(const PatchGate &gate, bool ready, const StreamFrame &f) {
@@ -1346,7 +1573,40 @@ class StreamPlanner {
       coalesced_++;
     pending_ = true;
     stop_pending_ = false;
-    frame_ = f;
+    lease_override_ = 0;
+    if (gate.h60b0_stream_v2_ok()) {
+      H60B0StreamFrameV2 v2;
+      memcpy(v2.ring, f.ring, sizeof(v2.ring));
+      v2.ripple_ww = f.ripple_a;
+      v2.ripple_cw = f.ripple_b;
+      v2.bottom_ww = f.warm;
+      v2.bottom_cw = f.cold;
+      frame_v2_ = v2;
+      v2_pending_ = true;
+    } else {
+      frame_ = f;
+      v2_pending_ = false;
+    }
+    return Submit::ACCEPTED;
+  }
+
+  /// Submits a 35-byte H60B0 Patch 2 frame (ring + PC6 ripple RGB + ripple/bottom white).
+  Submit submit_v2(const PatchGate &gate, bool ready, const H60B0StreamFrameV2 &f, uint16_t lease_override = 0) {
+    if (!gate.h60b0_stream_v2_ok()) {
+      rejected_stock_++;
+      return Submit::NOT_PATCHED;
+    }
+    if (!ready) {
+      rejected_not_ready_++;
+      return Submit::NOT_READY;
+    }
+    if (pending_)
+      coalesced_++;
+    pending_ = true;
+    stop_pending_ = false;
+    v2_pending_ = true;
+    frame_v2_ = f;
+    lease_override_ = lease_override;
     return Submit::ACCEPTED;
   }
 
@@ -1357,11 +1617,20 @@ class StreamPlanner {
       stop_pending_ = true;
   }
 
+  /// Called when the controller itself already exited E0 (e.g. physical H60B0 button press).
+  void on_controller_released() {
+    pending_ = false;
+    stop_pending_ = false;
+    lease_open_ = false;
+  }
+
   /// Link lost or controller replaced: nothing can be sent, the controller's lease lapses by itself.
   void reset() {
     pending_ = false;
     stop_pending_ = false;
     lease_open_ = false;
+    v2_pending_ = false;
+    budget_pct_ = POWER_BUDGET_MIN_PCT;
   }
 
   /// Fills `out` with the next E0 payload when one is due.
@@ -1374,14 +1643,31 @@ class StreamPlanner {
     }
     if (ever_sent_ && now - last_send_ms_ < MIN_INTERVAL_MS)
       return false;
+    bool use_v2 = gate.h60b0_stream_v2_ok();
     if (stop_pending_) {
-      StreamFrame zero;
-      build_stream_payload(gate, zero, seq_++, 0, out);
+      bool ok;
+      if (use_v2) {
+        H60B0StreamFrameV2 zero;
+        ok = build_h60b0_stream_v2_payload(gate, zero, seq_++, 0, out);
+      } else {
+        StreamFrame zero;
+        ok = build_stream_payload(gate, zero, seq_++, 0, out);
+      }
+      if (!ok)
+        return false;
       stop_pending_ = false;
       lease_open_ = false;
       stops_++;
     } else {
-      build_stream_payload(gate, frame_, seq_++, lease_ms_, out);
+      uint16_t lease = lease_override_ != 0 ? lease_override_ : lease_ms_;
+      bool ok;
+      if (use_v2) {
+        ok = build_h60b0_stream_v2_payload(gate, frame_v2_, seq_++, lease, out, budget_pct_);
+      } else {
+        ok = build_stream_payload(gate, frame_, seq_++, lease, out);
+      }
+      if (!ok)
+        return false;
       pending_ = false;
       lease_open_ = true;
       sent_++;
@@ -1392,6 +1678,7 @@ class StreamPlanner {
   }
 
   bool lease_open() const { return lease_open_; }
+  bool active_or_pending() const { return pending_ || stop_pending_ || lease_open_; }
   uint32_t sent() const { return sent_; }
   uint32_t stops() const { return stops_; }
   uint32_t coalesced() const { return coalesced_; }
@@ -1400,11 +1687,15 @@ class StreamPlanner {
 
  private:
   StreamFrame frame_;
+  H60B0StreamFrameV2 frame_v2_;
+  bool v2_pending_{false};
   bool pending_{false};
   bool stop_pending_{false};
   bool lease_open_{false};
   bool ever_sent_{false};
   uint16_t lease_ms_{DEFAULT_LEASE_MS};
+  uint16_t lease_override_{0};
+  uint8_t budget_pct_{POWER_BUDGET_MIN_PCT};
   uint16_t seq_{0};
   uint32_t last_send_ms_{0};
   uint32_t sent_{0}, stops_{0}, coalesced_{0}, rejected_stock_{0}, rejected_not_ready_{0};
@@ -1437,6 +1728,101 @@ inline bool razer_to_stream(const uint8_t *pkt, size_t n, const Profile &profile
     }
   }
   out = f;
+  return true;
+}
+
+/// Maps a validated razer B0 packet (1..9 points) onto an H60B0 Patch 2 frame: points 0..7 fill the
+/// 8-pixel side ring (stepped or linearly blended when < 8 points), and point 8 (when present) maps
+/// directly onto the PC6 ripple RGB channel. White channels stay 0.
+inline bool razer_to_h60b0_stream_v2(const uint8_t *pkt, size_t n, const Profile &profile, H60B0StreamFrameV2 &out) {
+  StreamFrame legacy;
+  if (!razer_to_stream(pkt, n, profile, legacy))
+    return false;
+  H60B0StreamFrameV2 f;
+  memcpy(f.ring, legacy.ring, sizeof(f.ring));
+  unsigned count = pkt[5];
+  if (count >= 9) {
+    const uint8_t *p8 = pkt + 6 + 8 * 3;
+    f.ripple_r = p8[0];
+    f.ripple_g = p8[1];
+    f.ripple_b = p8[2];
+  }
+  out = f;
+  return true;
+}
+
+// --- E6 H60B0 ripple motor control -------------------------------------------------------------------
+
+/// Builds a 3-byte `E6` motor control payload `[mode, freq_hz, osc_period_s]`.
+/// Strictly gated on `gate.motor_ctrl_ok()`. `mode` must be 0..3 (0=stock, 1=fwd, 2=rev, 3=oscillate).
+/// `freq_hz` is 0 (stop) or clamped to 15..180 Hz; `osc_period_s == 0` maps to default 6 s (matching
+/// `tools/controller_patch.py`), otherwise clamped to 3..60 s.
+inline bool build_motor_payload(const PatchGate &gate, int32_t mode, int32_t freq_hz, int32_t osc_period_s,
+                                std::vector<uint8_t> &out) {
+  out.clear();
+  if (!gate.motor_ctrl_ok())
+    return false;
+  if (mode < 0 || mode > MOTOR_MODE_MAX || freq_hz < 0 || freq_hz > 255 || osc_period_s < 0 || osc_period_s > 255)
+    return false;
+  uint8_t freq = 0;
+  if (freq_hz > 0) {
+    if (freq_hz < MOTOR_FREQ_MIN)
+      freq = MOTOR_FREQ_MIN;
+    else if (freq_hz > MOTOR_FREQ_MAX)
+      freq = MOTOR_FREQ_MAX;
+    else
+      freq = static_cast<uint8_t>(freq_hz);
+  }
+  uint8_t osc = osc_period_s == 0 ? MOTOR_OSC_DEFAULT_S : static_cast<uint8_t>(osc_period_s);
+  if (osc < MOTOR_OSC_MIN_S)
+    osc = MOTOR_OSC_MIN_S;
+  else if (osc > MOTOR_OSC_MAX_S)
+    osc = MOTOR_OSC_MAX_S;
+  out.resize(MOTOR_TX_LEN);
+  out[0] = static_cast<uint8_t>(mode);
+  out[1] = freq;
+  out[2] = osc;
+  return true;
+}
+
+/// Decodes a 4-byte `E6` motor state reply `[mode, freq_hz, osc_period_s, cur_dir]`.
+/// Strictly gated on `gate.motor_ctrl_ok()`.
+inline bool decode_motor_reply(const PatchGate &gate, const uint8_t *p, size_t len, MotorState &out) {
+  if (!gate.motor_ctrl_ok() || len != MOTOR_RX_LEN)
+    return false;
+  if (p[0] > MOTOR_MODE_MAX || p[3] > 2)
+    return false;
+  out.valid = true;
+  out.mode = p[0];
+  out.freq_hz = p[1];
+  out.osc_period_s = p[2];
+  out.dir = p[3];
+  return true;
+}
+
+// --- E7 opt-in combined 3-zone power budget (100..150%) ----------------------------------------------
+
+/// Builds a 1-byte `E7` power budget payload `[percent]` (clamped to 100..150%).
+/// Strictly gated on `gate.power_budget_ok()`. Boot default is always 100%; never auto-raises.
+inline bool build_power_budget_payload(const PatchGate &gate, int32_t percent, std::vector<uint8_t> &out) {
+  out.clear();
+  if (!gate.power_budget_ok() || percent < 0 || percent > 255)
+    return false;
+  uint8_t pct = percent < POWER_BUDGET_MIN_PCT   ? POWER_BUDGET_MIN_PCT
+                : percent > POWER_BUDGET_MAX_PCT ? POWER_BUDGET_MAX_PCT
+                                                 : static_cast<uint8_t>(percent);
+  out.assign(POWER_BUDGET_LEN, pct);
+  return true;
+}
+
+/// Decodes a 1-byte `E7` power budget reply `[percent]` (`100..150`).
+/// Strictly gated on `gate.power_budget_ok()`.
+inline bool decode_power_budget_reply(const PatchGate &gate, const uint8_t *p, size_t len, uint8_t &pct_out) {
+  if (!gate.power_budget_ok() || len != POWER_BUDGET_LEN)
+    return false;
+  if (p[0] < POWER_BUDGET_MIN_PCT || p[0] > POWER_BUDGET_MAX_PCT)
+    return false;
+  pct_out = p[0];
   return true;
 }
 
@@ -2026,6 +2412,78 @@ inline bool decode_rf_key(const PatchGate &gate, const uint8_t *p, size_t len, u
 
 inline size_t format_rf_event_json(char *buf, size_t cap, const RfKeyEvent &ev) {
   int n = snprintf(buf, cap, "{\"key\":\"%s\",\"code\":%u,\"seq\":%lu}", ev.name, static_cast<unsigned>(ev.code),
+                   static_cast<unsigned long>(ev.seq));
+  return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
+}
+
+// --- E5 H60B0 physical button events (2-byte [btn_id, event_type]) -----------------------------------
+
+struct ButtonEvent {
+  uint8_t btn_id{0};
+  uint8_t event_id{0};
+  uint32_t seq{0};
+  char button[16]{};
+  char event[16]{};
+};
+
+inline const char *h60b0_button_name(uint8_t btn_id) {
+  switch (btn_id) {
+    case 1:
+      return "power";
+    case 2:
+      return "mode";
+    default:
+      return nullptr;
+  }
+}
+
+inline const char *h60b0_button_event_name(uint8_t event_id) {
+  switch (event_id) {
+    case 0:
+      return "press";
+    case 1:
+      return "short";
+    case 2:
+      return "double";
+    case 3:
+      return "triple";
+    case 4:
+      return "long";
+    case 5:
+      return "hold";
+    case 6:
+      return "release";
+    default:
+      return nullptr;
+  }
+}
+
+/// Decodes an H60B0 Patch 2 `E5 [btn_id, event_type]` physical button event (`PB1` = 1 power,
+/// `PB5` = 2 mode; `event_type` 0..13). Strictly gated on `gate.rf_push_ok()` and `len == 2`,
+/// leaving 1-byte H6072 `decode_rf_key` completely unchanged.
+inline bool decode_button_event(const PatchGate &gate, const uint8_t *p, size_t len, uint32_t &seq_counter,
+                                ButtonEvent &out) {
+  if (!gate.rf_push_ok() || len != 2 || p[0] == 0 || p[1] > 13)
+    return false;
+  out.btn_id = p[0];
+  out.event_id = p[1];
+  out.seq = ++seq_counter;
+  const char *bname = h60b0_button_name(p[0]);
+  if (bname != nullptr)
+    snprintf(out.button, sizeof(out.button), "%s", bname);
+  else
+    snprintf(out.button, sizeof(out.button), "btn_%u", static_cast<unsigned>(p[0]));
+  const char *ename = h60b0_button_event_name(p[1]);
+  if (ename != nullptr)
+    snprintf(out.event, sizeof(out.event), "%s", ename);
+  else
+    snprintf(out.event, sizeof(out.event), "event_%u", static_cast<unsigned>(p[1]));
+  return true;
+}
+
+inline size_t format_button_event_json(char *buf, size_t cap, const ButtonEvent &ev) {
+  int n = snprintf(buf, cap, "{\"button\":\"%s\",\"event\":\"%s\",\"btn_id\":%u,\"event_id\":%u,\"seq\":%lu}",
+                   ev.button, ev.event, static_cast<unsigned>(ev.btn_id), static_cast<unsigned>(ev.event_id),
                    static_cast<unsigned long>(ev.seq));
   return (n < 0 || static_cast<size_t>(n) >= cap) ? 0 : static_cast<size_t>(n);
 }

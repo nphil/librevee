@@ -43,6 +43,7 @@ class _Session:
     until: datetime
     snapshot: LampState
     applied_at: float
+    motor: tuple[str, int, int] | None = None
 
 
 class LampPreview:
@@ -80,6 +81,15 @@ class LampPreview:
         seconds = max(1, min(MAX_SECONDS, int(seconds)))
         lamp = self._lamp
         snapshot = self._session.snapshot if self._session else LampState.from_dict(lamp.state.as_dict())
+        motor = (
+            self._session.motor
+            if self._session
+            else (
+                (lamp.motor_mode, lamp.motor_freq_hz, lamp.motor_osc_period_s)
+                if lamp.supports_motor_control
+                else None
+            )
+        )
         self._playing += 1
         try:
             await play()
@@ -88,7 +98,12 @@ class LampPreview:
         self._disarm()
         now = dt_util.utcnow()
         self._session = _Session(
-            uuid.uuid4().hex, name, now + timedelta(seconds=seconds), snapshot, lamp.hass.loop.time()
+            uuid.uuid4().hex,
+            name,
+            now + timedelta(seconds=seconds),
+            snapshot,
+            lamp.hass.loop.time(),
+            motor,
         )
         self._cancel = async_call_later(lamp.hass, seconds, self._expired)
         lamp.commit()
@@ -111,7 +126,7 @@ class LampPreview:
         self._session = None
         self._playing += 1
         try:
-            await self._lamp.async_restore(session.snapshot)
+            await self._lamp.async_restore(session.snapshot, motor=session.motor)
         finally:
             self._playing -= 1
         return True

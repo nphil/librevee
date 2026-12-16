@@ -124,9 +124,15 @@ def palette_to_stream_spec(
     boost_saturation: bool = False,
     warm_white: int = 0,
     cold_white: int = 0,
+    ripple_color: pal.Rgb | None = None,
+    ripple_warm_white: int = 0,
+    ripple_cold_white: int = 0,
+    motor_mode: str | None = None,
+    motor_freq: int | None = None,
+    motor_osc_s: int | None = None,
     brightness: int = 100,
 ) -> StreamSpec:
-    """Convert a palette (up to 16 stops with true positions) into a 132-LED `StreamSpec`."""
+    """Convert a palette (up to 16 stops with true positions) into a live `StreamSpec`."""
     # Downsample to at most 16 stops while preserving first/last endpoints and true positions
     work: list[Stop]
     if len(stops) <= STREAM_MAX_STOPS:
@@ -169,17 +175,28 @@ def palette_to_stream_spec(
     else:
         m_type = "still"
     speed = max(1, min(100, int((motion or {}).get("speed", 50))))
-    return normalize_stream_spec(
-        {
-            "stops": formatted_stops,
-            "smooth": smooth,
-            "motion": m_type,
-            "speed": speed,
-            "warm_white": max(0, min(100, int(warm_white))),
-            "cold_white": max(0, min(100, int(cold_white))),
-            "brightness": max(1, min(100, int(brightness))),
-        }
-    )
+    raw_spec: dict[str, Any] = {
+        "stops": formatted_stops,
+        "smooth": smooth,
+        "motion": m_type,
+        "speed": speed,
+        "warm_white": max(0, min(100, int(warm_white))),
+        "cold_white": max(0, min(100, int(cold_white))),
+        "brightness": max(1, min(100, int(brightness))),
+    }
+    if ripple_color is not None:
+        raw_spec["ripple_color"] = [ripple_color[0], ripple_color[1], ripple_color[2]]
+    if ripple_warm_white:
+        raw_spec["ripple_warm_white"] = max(0, min(100, int(ripple_warm_white)))
+    if ripple_cold_white:
+        raw_spec["ripple_cold_white"] = max(0, min(100, int(ripple_cold_white)))
+    if motor_mode is not None:
+        raw_spec["motor_mode"] = motor_mode
+    if motor_freq is not None:
+        raw_spec["motor_freq"] = motor_freq
+    if motor_osc_s is not None:
+        raw_spec["motor_osc_s"] = motor_osc_s
+    return normalize_stream_spec(raw_spec)
 
 
 def render_palette(
@@ -189,11 +206,17 @@ def render_palette(
 
     With a `motion` (flow, breathe, twinkle, chase, step) the lamp plays its own effect over
     the same colours (`engine` "native"); without one, or when it cannot, the look is still.
-    On patched 132-LED lamps, preserves up to 16 stops and supports all 12 `HD_MOTIONS` + dual white.
+    On patched H6072/H60B0 lamps, preserves up to 16 stops and supports all 12 `HD_MOTIONS` + white blend.
     """
     report: dict[str, list[str]] = {"clamped": [], "dropped": [], "approximated": []}
     warm_white = int(options.pop("warm_white", 0) or 0)
     cold_white = int(options.pop("cold_white", 0) or 0)
+    ripple_warm_white = int(options.pop("ripple_warm_white", 0) or 0)
+    ripple_cold_white = int(options.pop("ripple_cold_white", 0) or 0)
+    ripple_color_opt = options.pop("ripple_color", None)
+    motor_mode_opt = options.pop("motor_mode", None)
+    motor_freq_opt = options.pop("motor_freq", None)
+    motor_osc_opt = options.pop("motor_osc_s", None)
     ring = bool(lamp.model.zones)
     n = lamp.segment_count
     colours = segment_colors(stops, n, gradient=gradient, ring=ring, **options)
@@ -244,13 +267,74 @@ def render_palette(
     use_ripple = pal.to_lch(vivid)[1] > 0.04
     warm = max(swatches, key=lambda c: (c[0] - c[2], c[0] + c[1] + c[2]))
     kelvin = pal.rgb_to_kelvin(warm, 2700, 6500)
+    ripple_rgb = floor(vivid)
+
+    if lamp.supports_hd_stream:
+        # Patched H60B0: drive 8-LED ring + harmonious ceiling ripple + optional white blend via E0 stream!
+        m_raw = str((motion or {}).get("type") or "still").strip().lower()
+        is_still = m_raw in ("static", "none", "still", "")
+        chosen_ripple: pal.Rgb | None = None
+        if isinstance(ripple_color_opt, (list, tuple)) and len(ripple_color_opt) == 3:
+            chosen_ripple = (int(ripple_color_opt[0]), int(ripple_color_opt[1]), int(ripple_color_opt[2]))
+        elif is_still and use_ripple:
+            chosen_ripple = ripple_rgb
+        elif not use_ripple:
+            chosen_ripple = (0, 0, 0)
+        # If no colourful swatch and no explicit white requested, give a gentle bottom white glow
+        eff_ww = warm_white
+        eff_cw = cold_white
+        if not use_ripple and eff_ww == 0 and eff_cw == 0:
+            ratio = (kelvin - 2700) / 3800.0
+            eff_ww = round((1.0 - ratio) * 60)
+            eff_cw = round(ratio * 60)
+        stream_spec = palette_to_stream_spec(
+            stops,
+            gradient=gradient,
+            motion=motion,
+            layout=options.get("layout"),
+            reverse=bool(options.get("reverse", False)),
+            mirror=bool(options.get("mirror", False)),
+            rotate=int(options.get("rotate", 0) or 0),
+            boost_saturation=bool(options.get("boost_saturation", False)),
+            warm_white=eff_ww,
+            cold_white=eff_cw,
+            ripple_color=chosen_ripple,
+            ripple_warm_white=ripple_warm_white,
+            ripple_cold_white=ripple_cold_white,
+            motor_mode=motor_mode_opt,
+            motor_freq=motor_freq_opt,
+            motor_osc_s=motor_osc_opt,
+            brightness=lamp.state.brightness,
+        )
+        fallback = stream_spec_fallback_frames(lamp, stream_spec)
+        preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
+        preview["projector"] = {
+            "on": use_ripple or ripple_warm_white > 0 or ripple_cold_white > 0,
+            "color": list(chosen_ripple or ripple_rgb),
+            "motion": {"type": stream_spec.motor_mode or "ripple", "speed": RIPPLE_SPEED},
+        }
+        preview["base"] = {"on": bool(eff_ww or eff_cw), "kelvin": kelvin}
+        preview["white_blend"] = {
+            "warm": stream_spec.warm_white,
+            "cold": stream_spec.cold_white,
+            "ripple_warm": stream_spec.ripple_warm_white,
+            "ripple_cold": stream_spec.ripple_cold_white,
+        }
+        return Render(
+            fallback,
+            preview,
+            report,
+            None,
+            "stream",
+            stream_spec=stream_spec.as_dict(),
+        )
+
     lit = ["side", "ripple" if use_ripple else "bottom"]
     report["approximated"].append(
         "bottom light left off (the lamp lights only two of three)"
         if use_ripple
         else "ripple left off (no colourful swatch; the bottom white is used)"
     )
-    ripple_rgb = floor(vivid)
     native = native_frames(
         lamp, motion, [tuple(c) for c in colours], stop_rgb, ripple_rgb if use_ripple else None, report, smooth=smooth
     )

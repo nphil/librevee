@@ -98,8 +98,8 @@ def _white_kelvin(spec: dict[str, Any], look: dict[str, Any], low: int, high: in
     return pal.rgb_to_kelvin(palette_rgb(entry), low, high)
 
 
-def spec_to_stream_spec(spec: dict[str, Any]) -> StreamSpec:
-    """Convert a validated AI spec into a 132-LED + dual-white `StreamSpec`."""
+def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> StreamSpec:
+    """Convert a validated AI spec into a live `StreamSpec` (132-LED H6072 or 3-zone H60B0)."""
     palette = spec.get("palette") or []
     parts = spec.get("parts") or {}
     body = parts.get("body") if isinstance(parts.get("body"), dict) else {}
@@ -160,23 +160,51 @@ def spec_to_stream_spec(spec: dict[str, Any]) -> StreamSpec:
     if warm_white == 0 and cold_white == 0 and look.get("type") == "white" and palette:
         entry = palette[look["colors"][0]] if look.get("colors") else palette[0]
         if "kelvin" in entry:
-            k = max(2000, min(9000, int(entry["kelvin"])))
-            ratio = (k - 2000) / 7000.0
+            lo_k, hi_k = (2700, 6500) if is_h60b0 else (2000, 9000)
+            k = max(lo_k, min(hi_k, int(entry["kelvin"])))
+            ratio = (k - lo_k) / float(hi_k - lo_k)
             warm_white = round((1.0 - ratio) * 100)
             cold_white = round(ratio * 100)
 
     brightness = max(1, min(100, int(spec.get("brightness_pct", 100))))
-    return normalize_stream_spec(
-        {
-            "stops": stops_list,
-            "smooth": smooth,
-            "motion": motion,
-            "speed": speed,
-            "warm_white": warm_white,
-            "cold_white": cold_white,
-            "brightness": brightness,
-        }
-    )
+    raw_stream: dict[str, Any] = {
+        "stops": stops_list,
+        "smooth": smooth,
+        "motion": motion,
+        "speed": speed,
+        "warm_white": warm_white,
+        "cold_white": cold_white,
+        "brightness": brightness,
+    }
+    if is_h60b0:
+        projector = parts.get("projector") if isinstance(parts.get("projector"), dict) else {}
+        base_part = parts.get("base") if isinstance(parts.get("base"), dict) else {}
+        if projector.get("on") is False:
+            raw_stream["ripple_color"] = [0, 0, 0]
+        elif motion == "still" and palette and isinstance(projector.get("look"), dict):
+            rip_rgb, rip_k = layout_slots({**projector["look"], "type": "solid"}, palette, 1)[0]
+            rip_c = approx_rgb(rip_k) if rip_k else rip_rgb
+            raw_stream["ripple_color"] = [rip_c[0], rip_c[1], rip_c[2]]
+        # In animated modes with projector on, leave ripple_color unset so the 3-zone engine
+        # animates the ceiling ripple in harmony with the side ring!
+        rwb = spec.get("ripple_white_blend") if isinstance(spec.get("ripple_white_blend"), dict) else {}
+        raw_stream["ripple_warm_white"] = int(rwb.get("warm_white") or 0)
+        raw_stream["ripple_cold_white"] = int(rwb.get("cold_white") or 0)
+        if (
+            warm_white == 0
+            and cold_white == 0
+            and base_part.get("on")
+            and isinstance(base_part.get("look"), dict)
+            and palette
+        ):
+            bk = _white_kelvin(spec, base_part["look"], 2700, 6500)
+            ratio = (bk - 2700) / 3800.0
+            raw_stream["warm_white"] = round((1.0 - ratio) * 45)
+            raw_stream["cold_white"] = round(ratio * 45)
+        motor = spec.get("motor") if isinstance(spec.get("motor"), dict) else None
+        if motor is not None:
+            raw_stream["motor"] = motor
+    return normalize_stream_spec(raw_stream)
 
 
 def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
@@ -228,6 +256,49 @@ def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
         for (rgb, kelvin), idx in _groups(slots):
             frames.append(lamp.h6072_color_frame(rgb, kelvin, lamp.segment_mask(idx)))
         return Render(frames, preview, report, brightness)
+
+    if lamp.supports_hd_stream:
+        stream_spec = spec_to_stream_spec(spec, is_h60b0=True)
+        fallback = stream_spec_fallback_frames(lamp, stream_spec)
+        projector = parts["projector"]
+        ripple_rgb, ripple_kelvin = layout_slots({**projector["look"], "type": "solid"}, palette, 1)[0]
+        ripple_rgb = approx_rgb(ripple_kelvin) if ripple_kelvin else ripple_rgb
+        base_kelvin = _white_kelvin(spec, parts["base"]["look"], 2700, 6500)
+        preview["body"]["on"] = True
+        preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
+        preview["projector"] = {
+            "on": projector.get("on", True),
+            "color": list(stream_spec.ripple_color or ripple_rgb),
+            "motion": {
+                "type": stream_spec.motor_mode or "ripple",
+                "speed": int(projector["motion"].get("speed", 30)),
+            },
+        }
+        preview["base"] = {
+            "on": bool(stream_spec.warm_white or stream_spec.cold_white or parts["base"].get("on")),
+            "kelvin": base_kelvin,
+        }
+        preview["white_blend"] = {
+            "warm": stream_spec.warm_white,
+            "cold": stream_spec.cold_white,
+            "ripple_warm": stream_spec.ripple_warm_white,
+            "ripple_cold": stream_spec.ripple_cold_white,
+        }
+        if stream_spec.motor_mode is not None:
+            preview["motor"] = {
+                "mode": stream_spec.motor_mode,
+                "freq_hz": stream_spec.motor_freq,
+                "osc_period_s": stream_spec.motor_osc_s,
+            }
+        return Render(
+            fallback,
+            preview,
+            report,
+            brightness,
+            "stream",
+            name,
+            stream_spec=stream_spec.as_dict(),
+        )
 
     lit = lit_pair([p for p in PART_ORDER if parts.get(p, {}).get("on")])
     if set(lit) == {"projector", "base"}:  # the lamp's ripple and bottom light exclude each other

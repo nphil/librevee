@@ -400,7 +400,7 @@ class AiManager:
         self._take_slot(provider)
         messages = prompts.build_messages(sku, tail, hd=hd)
         temperature = TEMPERATURE["refine" if mode == "refine" else "create"]
-        schema = llm_schema(hd=hd)
+        schema = llm_schema(hd=hd, sku=sku)
         raw: dict[str, Any] | None = None
         for attempt in range(2):  # one repair retry, then give up
             try:

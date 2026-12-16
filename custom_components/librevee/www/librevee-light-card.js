@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.5.0";
+const CARD_VERSION = "0.6.0";
 const CARD_TAG = "librevee-light-card";
 
 const HD_MOTIONS = [
@@ -102,6 +102,20 @@ const HD_MOTIONS = [
 const HD_MOTION_LABELS = Object.fromEntries(HD_MOTIONS);
 const HD_MAX_STOPS = 12;
 
+const MOTOR_MODES = [
+  ["stock", "Stock"],
+  ["forward", "Forward"],
+  ["reverse", "Reverse"],
+  ["pendulum", "Pendulum"],
+];
+
+function motorSpeedCue(hz) {
+  const v = Number(hz) || 0;
+  if (v < 50) return "Ultra-slow drift";
+  if (v <= 150) return "Standard";
+  return "Fast";
+}
+
 const RF_KEY_LABELS = {
   power: "Power",
   brightness_up: "Brighter",
@@ -110,6 +124,303 @@ const RF_KEY_LABELS = {
   warmer: "Warmer",
   color_cycle: "Color",
   music_cycle: "Music",
+};
+
+const BUTTON_LABELS = {
+  power: "Power",
+  mode: "Mode",
+};
+
+const BUTTON_EVENT_LABELS = {
+  press: "Press",
+  short: "Short",
+  double: "Double",
+  triple: "Triple",
+  long: "Long",
+  hold: "Hold",
+  release: "Release",
+};
+
+function formatButtonEvent(ev) {
+  if (!ev || typeof ev !== "object") return "";
+  const rawBtn = String(ev.button || "").toLowerCase();
+  const rawEvt = String(ev.event || "").toLowerCase();
+  const btn = Object.hasOwn(BUTTON_LABELS, rawBtn)
+    ? BUTTON_LABELS[rawBtn]
+    : rawBtn
+      ? rawBtn[0].toUpperCase() + rawBtn.slice(1)
+      : "";
+  const evt = Object.hasOwn(BUTTON_EVENT_LABELS, rawEvt)
+    ? BUTTON_EVENT_LABELS[rawEvt]
+    : rawEvt
+      ? rawEvt[0].toUpperCase() + rawEvt.slice(1)
+      : "";
+  if (btn && evt) return `${btn} · ${evt}`;
+  return btn || evt;
+}
+
+const UNLOCKED_PRESETS = {
+  h6072: [
+    {
+      id: "h6072-comet",
+      name: "Single-LED comet",
+      sub: "132-LED comet trail",
+      icon: "comet",
+      colors: ["#00e5ff", "#5c48ff", "#ff2bd6"],
+      spec: {
+        stops: [
+          { pos: 0, color: [0, 229, 255] },
+          { pos: 0.5, color: [92, 72, 255] },
+          { pos: 1, color: [255, 43, 214] },
+        ],
+        smooth: true,
+        motion: "comet",
+        speed: 62,
+        warm_white: 0,
+        cold_white: 0,
+        brightness: 95,
+      },
+    },
+    {
+      id: "h6072-aurora",
+      name: "Aurora + warm white",
+      sub: "Color + warm white LEDs",
+      icon: "aurora",
+      colors: ["#22f0a8", "#12c6d6", "#8056ff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [34, 240, 168] },
+          { pos: 0.5, color: [18, 198, 214] },
+          { pos: 1, color: [128, 86, 255] },
+        ],
+        smooth: true,
+        motion: "aurora",
+        speed: 42,
+        warm_white: 22,
+        cold_white: 0,
+        brightness: 90,
+      },
+    },
+    {
+      id: "h6072-embers",
+      name: "Fireplace embers",
+      sub: "Warm ember shimmer",
+      icon: "flame",
+      colors: ["#d63014", "#ff7018", "#ffc440"],
+      spec: {
+        stops: [
+          { pos: 0, color: [214, 48, 20] },
+          { pos: 0.52, color: [255, 112, 24] },
+          { pos: 1, color: [255, 196, 64] },
+        ],
+        smooth: true,
+        motion: "embers",
+        speed: 34,
+        warm_white: 20,
+        cold_white: 0,
+        brightness: 85,
+      },
+    },
+    {
+      id: "h6072-rain",
+      name: "Midnight rain",
+      sub: "Falling pixel drops",
+      icon: "rain",
+      colors: ["#1638b2", "#24ccff", "#7c5cff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [22, 56, 178] },
+          { pos: 0.5, color: [36, 204, 255] },
+          { pos: 1, color: [124, 92, 255] },
+        ],
+        smooth: true,
+        motion: "rain",
+        speed: 52,
+        warm_white: 0,
+        cold_white: 0,
+        brightness: 88,
+      },
+    },
+    {
+      id: "h6072-sound",
+      name: "Sound-reactive bar",
+      sub: "Live hardware mic",
+      icon: "mic",
+      needsMic: true,
+      colors: ["#ff2d5f", "#ffb820", "#24e8a0", "#3094ff", "#be48ff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [255, 45, 95] },
+          { pos: 0.25, color: [255, 184, 32] },
+          { pos: 0.5, color: [36, 232, 160] },
+          { pos: 0.75, color: [48, 148, 255] },
+          { pos: 1, color: [190, 72, 255] },
+        ],
+        smooth: true,
+        motion: "sound",
+        speed: 65,
+        warm_white: 0,
+        cold_white: 0,
+        brightness: 95,
+      },
+    },
+    {
+      id: "h6072-night",
+      name: "1% night-light",
+      sub: "Ultra-dim 1% floor",
+      icon: "moon",
+      colors: ["#ff862a", "#ffb258"],
+      spec: {
+        stops: [
+          { pos: 0, color: [255, 134, 42] },
+          { pos: 1, color: [255, 178, 88] },
+        ],
+        smooth: true,
+        motion: "breathe",
+        speed: 22,
+        warm_white: 15,
+        cold_white: 0,
+        brightness: 1,
+      },
+    },
+  ],
+  h60b0: [
+    {
+      id: "h60b0-reverse",
+      name: "Ultra-slow reverse",
+      sub: "22 Hz reverse motor",
+      icon: "rotate",
+      colors: ["#14d6c6", "#4aa8ff", "#7a5cff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [20, 214, 198] },
+          { pos: 0.5, color: [74, 168, 255] },
+          { pos: 1, color: [122, 92, 255] },
+        ],
+        smooth: true,
+        motion: "aurora",
+        speed: 28,
+        warm_white: 0,
+        cold_white: 0,
+        brightness: 88,
+        ripple_color: [74, 168, 255],
+        motor_mode: "reverse",
+        motor_freq: 22,
+      },
+    },
+    {
+      id: "h60b0-pendulum",
+      name: "Pendulum nebula",
+      sub: "6 s pendulum swing",
+      icon: "pendulum",
+      colors: ["#4a48ee", "#e042d2", "#30d8ff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [74, 72, 238] },
+          { pos: 0.5, color: [224, 66, 210] },
+          { pos: 1, color: [48, 216, 255] },
+        ],
+        smooth: true,
+        motion: "prism",
+        speed: 38,
+        warm_white: 0,
+        cold_white: 0,
+        brightness: 90,
+        ripple_warm_white: 18,
+        motor_mode: "pendulum",
+        motor_freq: 38,
+        motor_osc_s: 6,
+      },
+    },
+    {
+      id: "h60b0-rgbw",
+      name: "RGB + white ripple",
+      sub: "5-ch ceiling projector",
+      icon: "wave",
+      colors: ["#26d6ff", "#ffc448", "#288cff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [38, 214, 255] },
+          { pos: 0.5, color: [255, 196, 72] },
+          { pos: 1, color: [38, 214, 255] },
+        ],
+        smooth: true,
+        motion: "flow",
+        speed: 40,
+        warm_white: 0,
+        cold_white: 0,
+        brightness: 90,
+        ripple_color: [40, 140, 255],
+        ripple_warm_white: 35,
+      },
+    },
+    {
+      id: "h60b0-cozy",
+      name: "All 3 zones cozy",
+      sub: "Ring, ripple + downlight",
+      icon: "sun",
+      colors: ["#ffa440", "#ff625c", "#9c6cff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [255, 164, 64] },
+          { pos: 0.5, color: [255, 98, 92] },
+          { pos: 1, color: [255, 164, 64] },
+        ],
+        smooth: true,
+        motion: "breathe",
+        speed: 26,
+        warm_white: 30,
+        cold_white: 0,
+        brightness: 82,
+        ripple_color: [156, 108, 255],
+      },
+    },
+    {
+      id: "h60b0-sound",
+      name: "Sound-reactive ceiling",
+      sub: "Live mic ring + ripple",
+      icon: "mic",
+      needsMic: true,
+      colors: ["#ff3a76", "#ffb830", "#28e0b2", "#4298ff"],
+      spec: {
+        stops: [
+          { pos: 0, color: [255, 58, 118] },
+          { pos: 0.33, color: [255, 184, 48] },
+          { pos: 0.66, color: [40, 224, 178] },
+          { pos: 1, color: [66, 152, 255] },
+        ],
+        smooth: true,
+        motion: "sound",
+        speed: 65,
+        warm_white: 0,
+        cold_white: 0,
+        brightness: 95,
+        ripple_color: [110, 172, 255],
+      },
+    },
+    {
+      id: "h60b0-night",
+      name: "2% night-light drift",
+      sub: "2% dim + 18 Hz drift",
+      icon: "moon",
+      colors: ["#ff762a", "#dc4e1c"],
+      spec: {
+        stops: [
+          { pos: 0, color: [255, 118, 42] },
+          { pos: 1, color: [220, 78, 28] },
+        ],
+        smooth: true,
+        motion: "still",
+        speed: 20,
+        warm_white: 18,
+        cold_white: 0,
+        brightness: 2,
+        ripple_warm_white: 18,
+        motor_mode: "forward",
+        motor_freq: 18,
+      },
+    },
+  ],
 };
 
 const MODELS = {
@@ -238,6 +549,13 @@ const ICONS = {
   heart: '<path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.5 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z"/>',
   download: '<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 20h14"/>',
   lamp: '<path d="M9 3h6l2 7H7zM12 10v10M8 20h8"/>',
+  comet: '<circle cx="17.5" cy="6.5" r="2.5"/><path d="M15 9L5 19M12.5 7.5L7 13M16.5 11.5L11 17"/>',
+  aurora: '<path d="M3 16c3-7 6-7 9-2s6 5 9-3M3 10c3-5 6-5 9-1s6 4 9-2"/>',
+  flame: '<path d="M12 3.5c2.2 3 5.5 5.4 5.5 9.8a5.5 5.5 0 1 1-11 0c0-2.5 1.3-4.6 2.8-6.2.1 1.6 1 2.6 2.2 2.9-.5-2.2-.2-4.6.5-6.5z"/>',
+  rain: '<path d="M8 5l-2 5M14 4l-2 6M19 6l-2 5M7 14l-2 5M13 13l-2 6M18 14l-2 5"/>',
+  mic: '<rect x="9" y="3.5" width="6" height="10" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"/>',
+  moon: '<path d="M19.5 14.5A7.5 7.5 0 1 1 9.5 4.5a6 6 0 0 0 10 10z"/>',
+  pendulum: '<path d="M5 9.5a7.5 7.5 0 0 1 14 0M5 9.5l.5-3.5M5 9.5l3.5-.5M19 9.5l-.5-3.5M19 9.5l-3.5-.5M12 11v6.5"/><circle cx="12" cy="19" r="2"/>',
 };
 
 function icon(name, size = 20) {
@@ -1104,20 +1422,26 @@ function heroUplighter() {
 
 // ---------- reusable controls ----------
 
-function makeSlider({ label, min, max, step = 1, format, onInput, onChange, ms = 170 }) {
+function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange, ms = 170 }) {
   const el = document.createElement("div");
   el.className = "ll-slider";
-  el.innerHTML = `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><output class="ll-slider-val"></output></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`;
+  el.innerHTML = cue
+    ? `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><span class="ll-slider-top-r"><span class="ll-slider-cue"></span><output class="ll-slider-val"></output></span></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`
+    : `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><output class="ll-slider-val"></output></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`;
   const input = el.querySelector("input");
   const out = el.querySelector("output");
+  const cueEl = el.querySelector(".ll-slider-cue");
   let fmt = format || ((v) => String(v));
+  let cueFn = cue || null;
   let dragging = false;
   let hold = 0;
   const paint = () => {
     const lo = Number(input.min);
     const hi = Number(input.max);
-    input.style.setProperty("--fill", `${hi > lo ? ((Number(input.value) - lo) / (hi - lo)) * 100 : 0}%`);
-    out.textContent = fmt(Number(input.value));
+    const val = Number(input.value);
+    input.style.setProperty("--fill", `${hi > lo ? ((val - lo) / (hi - lo)) * 100 : 0}%`);
+    out.textContent = fmt(val);
+    if (cueEl && cueFn) cueEl.textContent = cueFn(val);
   };
   const live = throttle((v) => onInput && onInput(v), ms);
   const end = () => {
@@ -1162,6 +1486,87 @@ function makeSlider({ label, min, max, step = 1, format, onInput, onChange, ms =
     },
     format(fn) {
       fmt = fn;
+      paint();
+    },
+  };
+}
+
+// Patched H60B0 ripple motor control: Stock / Forward / Reverse / Pendulum + Hz speed + Flip every.
+function makeMotorControl(cb) {
+  const el = document.createElement("div");
+  el.className = "ll-motor";
+  el.hidden = true;
+  el.innerHTML = `
+    <div class="ll-motor-head"><span class="ll-slider-label">Ripple motor</span></div>
+    <div class="ll-switch ll-motor-modes" role="radiogroup" aria-label="Ripple motor mode">
+      ${MOTOR_MODES.map(([k, l]) => `<button type="button" role="radio" data-mmode="${k}" aria-checked="${k === "stock"}" class="${k === "stock" ? "is-on" : ""}">${l}</button>`).join("")}
+    </div>
+    <div class="ll-motor-speed" hidden></div>
+    <div class="ll-motor-osc" data-open="0"><div class="ll-motor-osc-in"></div></div>`;
+  const speedWrap = el.querySelector(".ll-motor-speed");
+  const oscWrap = el.querySelector(".ll-motor-osc");
+  const oscIn = el.querySelector(".ll-motor-osc-in");
+  const state = { mode: "stock", freq: 60, oscS: 6, disabled: false };
+  const emit = (patch, flush) => {
+    Object.assign(state, patch);
+    paint();
+    cb.change({ mode: state.mode, freq: state.freq, oscS: state.oscS }, flush);
+  };
+  const speed = makeSlider({
+    label: "Speed",
+    min: 15,
+    max: 180,
+    step: 1,
+    ms: 140,
+    format: (v) => `${Math.round(v)} Hz`,
+    cue: (v) => motorSpeedCue(v),
+    onInput: (v) => emit({ freq: clamp(Math.round(v), 15, 180) }, false),
+    onChange: (v) => emit({ freq: clamp(Math.round(v), 15, 180) }, true),
+  });
+  const osc = makeSlider({
+    label: "Flip every",
+    min: 3,
+    max: 60,
+    step: 1,
+    ms: 160,
+    format: (v) => `${Math.round(v)} s`,
+    onInput: (v) => emit({ oscS: clamp(Math.round(v), 3, 60) }, false),
+    onChange: (v) => emit({ oscS: clamp(Math.round(v), 3, 60) }, true),
+  });
+  speedWrap.appendChild(speed.el);
+  oscIn.appendChild(osc.el);
+  const paint = () => {
+    const custom = state.mode !== "stock";
+    const pend = state.mode === "pendulum";
+    el.querySelectorAll("[data-mmode]").forEach((b) => {
+      const on = b.dataset.mmode === state.mode;
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-checked", String(on));
+      b.disabled = state.disabled;
+    });
+    speedWrap.hidden = !custom;
+    speed.disabled(state.disabled || !custom);
+    oscWrap.dataset.open = pend ? "1" : "0";
+    oscWrap.setAttribute("aria-hidden", String(!pend));
+    osc.disabled(state.disabled || !pend);
+  };
+  el.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-mmode]");
+    if (!b || state.disabled) return;
+    const next = b.dataset.mmode;
+    if (next === state.mode) return;
+    emit({ mode: next }, true);
+  });
+  return {
+    el,
+    sync({ mode, freq, oscS, disabled }) {
+      const m = MOTOR_MODES.some(([k]) => k === mode) ? mode : "stock";
+      state.mode = m;
+      if (freq != null && freq >= 15) state.freq = clamp(Math.round(freq), 15, 180);
+      if (oscS != null) state.oscS = clamp(Math.round(oscS), 3, 60);
+      state.disabled = Boolean(disabled);
+      speed.set(state.freq);
+      osc.set(state.oscS);
       paint();
     },
   };
@@ -1603,6 +2008,8 @@ ha-card {
 /* Sliders */
 .ll-slider { display: grid; gap: 0; min-width: 0; }
 .ll-slider-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13.5px; }
+.ll-slider-top-r { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; }
+.ll-slider-cue { font-size: 12px; color: var(--ll-fg2); white-space: nowrap; }
 .ll-slider-label { font-weight: 500; }
 .ll-slider-val { color: var(--ll-fg2); font-variant-numeric: tabular-nums; }
 .ll-slider input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 40px; margin: 0; background: transparent; touch-action: pan-y; }
@@ -1629,6 +2036,7 @@ ha-card {
 .ll-zone.is-target { border-color: var(--ll-accent); background: var(--ll-accent-soft); box-shadow: inset 0 0 0 1px var(--ll-accent); }
 .ll-zone-main { display: grid; gap: 4px; justify-items: start; align-content: start; padding: 12px 10px 8px; text-align: left; min-width: 0; min-height: 96px; }
 .ll-zone-dot { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: var(--zc, #888); color: #fff; border: 1.5px dashed color-mix(in srgb, #fff 55%, transparent); }
+.ll[data-live-zones="1"] .ll-zone-dot, .ll[data-live-zones="1"] .ll-layer-dot { border-style: solid; }
 .ll-zone-dot .ll-i { filter: drop-shadow(0 0 2px rgba(0,0,0,0.65)); }
 .ll-zone.is-off .ll-zone-dot { background: var(--ll-surface-2); color: var(--ll-fg2); border-color: var(--ll-border); }
 .ll-zone.is-off .ll-zone-dot .ll-i { filter: none; }
@@ -1988,6 +2396,36 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-pal-motions { padding: 2px 0 4px; }
 .ll-pal-motions .ll-chip { min-height: 38px; padding: 0 13px; font-size: 13px; }
 
+/* Patched H60B0 motor, 3-zone stream & power budget */
+.ll-motor { display: grid; gap: 8px; min-width: 0; max-width: 100%; }
+.ll-motor-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13.5px; }
+.ll-motor-modes button { min-height: 40px; padding: 0 4px; font-size: 12.5px; }
+.ll-motor-speed { display: grid; min-width: 0; }
+.ll-motor-osc { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 180ms var(--ll-ease), opacity 180ms ease; }
+.ll-motor-osc[data-open="1"] { grid-template-rows: 1fr; opacity: 1; }
+.ll-motor-osc-in { overflow: hidden; min-height: 0; }
+.ll-upl-stream { display: grid; gap: 16px; padding-top: 12px; border-top: 1px solid var(--ll-border); min-width: 0; max-width: 100%; }
+.ll-upl-wb-group { display: grid; gap: 6px; min-width: 0; max-width: 100%; }
+.ll-budget-val { font-size: 13px; font-weight: 600; color: var(--primary-text-color); }
+.ll-budget-range { width: 100%; accent-color: var(--ll-accent); min-height: 34px; margin: 0; touch-action: pan-y; }
+
+/* 1-tap unlocked features explorer (patched H6072 + patched H60B0) */
+.ll-unlock-wrap { display: grid; min-width: 0; max-width: 100%; }
+.ll-unlock-rail { gap: 10px; padding: 2px 0 4px; }
+.ll-unlock {
+  flex: none; width: 148px; display: grid; gap: 0; padding: 0 0 9px; text-align: left;
+  border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface);
+  color: inherit; overflow: hidden; transition: border-color 160ms, transform 160ms var(--ll-ease);
+}
+.ll-unlock:hover:not(:disabled) { border-color: color-mix(in srgb, var(--primary-text-color) 30%, transparent); }
+.ll-unlock:active:not(:disabled) { transform: scale(0.97); }
+.ll-unlock:disabled { opacity: 0.45; }
+.ll-unlock.is-active { border-color: var(--ll-accent); box-shadow: inset 0 0 0 1px var(--ll-accent); }
+.ll-unlock-bar { position: relative; display: flex; align-items: flex-end; justify-content: flex-start; height: 46px; padding: 6px 8px; background: var(--ug); }
+.ll-unlock-ic { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: rgba(8, 9, 14, 0.56); color: #fff; }
+.ll-unlock-name { padding: 7px 10px 0; font-size: 13px; font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-unlock-sub { padding: 2px 10px 0; font-size: 11.5px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* Themes */
 .ll-themes { display: grid; min-width: 0; }
 .ll-theme-rail { gap: 10px; }
@@ -2009,7 +2447,7 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
   * { transition-duration: 0.01ms !important; }
   .ll-tile-hit:active { transform: none; }
   .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active, .ll-hd-ibtn:active { transform: none; }
-  .ll-theme:active, .ll-surprise:active { transform: none; }
+  .ll-theme:active, .ll-surprise:active, .ll-unlock:active { transform: none; }
   .ll-stop:hover .ll-stop-dot, .ll-stop.is-sel .ll-stop-dot { transform: none; }
 }
 `;
@@ -2404,6 +2842,8 @@ class LibreveeLightCard extends HTMLElement {
     this._hdDragging = null;
     this._hdLocalUntil = 0;
     this._lyraHdMode = false;
+    this._motorOpt = null;
+    this._rtBudgetOpt = null;
     this._hdApplyThrottled = throttle(() => this._hdApplyNow(), 80);
   }
 
@@ -2456,6 +2896,8 @@ class LibreveeLightCard extends HTMLElement {
     this._hdDragging = null;
     this._hdLocalUntil = 0;
     this._lyraHdMode = false;
+    this._motorOpt = null;
+    this._rtBudgetOpt = null;
     if (this._hass) this._render(true);
   }
 
@@ -2833,9 +3275,10 @@ class LibreveeLightCard extends HTMLElement {
               ${
                 M.zones
                   ? `<section class="ll-section">
-                <div class="ll-section-head"><h3>Zones</h3><span class="ll-last" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
+                <div class="ll-section-head"><h3>Zones</h3><span class="ll-last" data-r="zonesLast" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
                 <div class="ll-zones" data-r="zones">${zoneTiles}</div>
                 <p class="ll-note" data-r="rule">The lamp lights at most two zones at once.</p>
+                <div data-r="motorLightSlot"></div>
                 <div data-r="speedSlot"></div>
               </section>`
                   : ""
@@ -2857,6 +3300,7 @@ class LibreveeLightCard extends HTMLElement {
               <div class="ll-src ll-psrc" data-r="palSrc" role="group" aria-label="Palette source" hidden></div>
               <div class="ll-section">
                 <div class="ll-search">${icon("search", 20)}<input type="search" data-r="q" placeholder="Search scenes" aria-label="Search" autocomplete="off" enterkeyhint="search"><button type="button" data-act="qclear" aria-label="Clear search" hidden>${icon("close", 18)}</button></div>
+                <div class="ll-unlock-wrap" data-r="unlocked" hidden></div>
                 <div class="ll-themes" data-r="themes" hidden></div>
                 <div class="ll-rail" data-r="chips" role="group" aria-label="Filters"></div>
                 <div data-r="grid"></div>
@@ -2887,7 +3331,7 @@ class LibreveeLightCard extends HTMLElement {
               ${
                 M.zones
                   ? `<section class="ll-section">
-                <div class="ll-section-head"><h3>Layers</h3><span class="ll-last" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
+                <div class="ll-section-head"><h3>Layers</h3><span class="ll-last" data-r="layersLast" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
                 <div class="ll-layers" role="tablist" aria-label="Lamp layer" data-r="layers">${layerTabs}</div>
                 <div class="ll-layer-bar" data-r="layerBar"></div>
               </section>`
@@ -2897,6 +3341,7 @@ class LibreveeLightCard extends HTMLElement {
                 <div class="ll-section-head"><h3 data-r="panelLightTitle">Colour</h3></div>
                 <div data-r="lBriSlot"></div>
                 <div data-r="lPickSlot"></div>
+                <div data-r="motorStudioSlot"></div>
                 <div data-r="lSpeedSlot"></div>
               </section>
               <div class="ll-pane" data-r="panelSeg" style="gap:18px">
@@ -2981,6 +3426,38 @@ class LibreveeLightCard extends HTMLElement {
                   <div class="ll-palettes">${GRADIENTS.map((g) => `<button type="button" class="ll-pal" data-act="hd-preset" data-name="${g.name}"><i style="--g:linear-gradient(to right,${g.stops.join(",")})"></i>${g.name}</button>`).join("")}</div>
                 </section>
               </div>
+              ${
+                M.zones
+                  ? `<div class="ll-upl-stream" data-r="panelUplStream" hidden>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>Motion</h3></div>
+                  <div class="ll-rail" data-r="uplMotionRail" role="group" aria-label="Motion">
+                    ${HD_MOTIONS.map(([k, l]) => `<button type="button" class="ll-chip" data-act="upl-motion" data-v="${k}" aria-pressed="${k === "still"}">${l}</button>`).join("")}
+                  </div>
+                  <div class="ll-hd-mic-note" data-r="uplMicNote" role="status" hidden>
+                    <span>Hardware mic is off</span>
+                    <button type="button" class="ll-btn sm" data-act="hd-mic-on">Turn mic on</button>
+                  </div>
+                  <div data-r="uplSpeedSlot" hidden></div>
+                </section>
+                <section class="ll-section">
+                  <div class="ll-section-head"><h3>White blend</h3></div>
+                  <div class="ll-hd-white-grid">
+                    <div class="ll-upl-wb-group">
+                      <p class="ll-subhead">Ripple projector white</p>
+                      <div data-r="uplRipWarmSlot"></div>
+                      <div data-r="uplRipColdSlot"></div>
+                    </div>
+                    <div class="ll-upl-wb-group">
+                      <p class="ll-subhead">Bottom downlight white</p>
+                      <div data-r="uplBotWarmSlot"></div>
+                      <div data-r="uplBotColdSlot"></div>
+                    </div>
+                  </div>
+                </section>
+              </div>`
+                  : ""
+              }
               <section class="ll-savebar">
                 <h3 data-r="saveTitle">Save as a look</h3>
                 <p class="ll-note" data-r="saveNote"></p>
@@ -3020,6 +3497,8 @@ class LibreveeLightCard extends HTMLElement {
       tabs: [...root.querySelectorAll(".ll-tab")],
       panes: [...root.querySelectorAll(".ll-pane[data-pane]")],
       zones: q('[data-r="zones"]'),
+      zonesLast: q('[data-r="zonesLast"]'),
+      layersLast: q('[data-r="layersLast"]'),
       rule: q('[data-r="rule"]'),
       target: q('[data-r="target"]'),
       lightTitle: q('[data-r="lightTitle"]'),
@@ -3040,6 +3519,10 @@ class LibreveeLightCard extends HTMLElement {
       panelLightTitle: q('[data-r="panelLightTitle"]'),
       panelSeg: q('[data-r="panelSeg"]'),
       panelHd: q('[data-r="panelHd"]'),
+      panelUplStream: q('[data-r="panelUplStream"]'),
+      uplMotionRail: q('[data-r="uplMotionRail"]'),
+      uplMicNote: q('[data-r="uplMicNote"]'),
+      uplSpeedSlot: q('[data-r="uplSpeedSlot"]'),
       hdBar: q('[data-r="hdBar"]'),
       hdStops: q('[data-r="hdStops"]'),
       hdCount: q('[data-r="hdCount"]'),
@@ -3076,6 +3559,7 @@ class LibreveeLightCard extends HTMLElement {
       draftSaveRow: q('[data-r="draftSaveRow"]'),
       draftUndo: q('[data-r="draftUndo"]'),
       musicBody: q('[data-r="musicBody"]'),
+      unlocked: q('[data-r="unlocked"]'),
       themes: q('[data-r="themes"]'),
       searchRow: q(".ll-search"),
       surprise: q('[data-r="surprise"]'),
@@ -3129,9 +3613,70 @@ class LibreveeLightCard extends HTMLElement {
       q('[data-r="speedSlot"]').appendChild(this._speed.el);
       this._speedStudio = speedSlider();
       q('[data-r="lSpeedSlot"]').appendChild(this._speedStudio.el);
+      this._motorLight = makeMotorControl({ change: (m, flush) => this._setMotor(m, flush) });
+      this._motorStudio = makeMotorControl({ change: (m, flush) => this._setMotor(m, flush) });
+      q('[data-r="motorLightSlot"]')?.appendChild(this._motorLight.el);
+      q('[data-r="motorStudioSlot"]')?.appendChild(this._motorStudio.el);
+      this._uplSpeed = makeSlider({
+        label: "Speed",
+        min: 1,
+        max: 100,
+        ms: 80,
+        format: (v) => `${Math.round(v)}%`,
+        onInput: (v) => this._uplSetField("speed", Math.round(clamp(v, 1, 100)), false),
+        onChange: (v) => this._uplSetField("speed", Math.round(clamp(v, 1, 100)), true),
+      });
+      this._uplRipWarm = makeSlider({
+        label: "Warm white",
+        min: 0,
+        max: 100,
+        ms: 80,
+        format: (v) => `${Math.round(v)}%`,
+        onInput: (v) => this._uplSetField("ripple_warm_white", Math.round(clamp(v, 0, 100)), false),
+        onChange: (v) => this._uplSetField("ripple_warm_white", Math.round(clamp(v, 0, 100)), true),
+      });
+      this._uplRipCold = makeSlider({
+        label: "Cool white",
+        min: 0,
+        max: 100,
+        ms: 80,
+        format: (v) => `${Math.round(v)}%`,
+        onInput: (v) => this._uplSetField("ripple_cold_white", Math.round(clamp(v, 0, 100)), false),
+        onChange: (v) => this._uplSetField("ripple_cold_white", Math.round(clamp(v, 0, 100)), true),
+      });
+      this._uplBotWarm = makeSlider({
+        label: "Warm white",
+        min: 0,
+        max: 100,
+        ms: 80,
+        format: (v) => `${Math.round(v)}%`,
+        onInput: (v) => this._uplSetField("warm_white", Math.round(clamp(v, 0, 100)), false),
+        onChange: (v) => this._uplSetField("warm_white", Math.round(clamp(v, 0, 100)), true),
+      });
+      this._uplBotCold = makeSlider({
+        label: "Cool white",
+        min: 0,
+        max: 100,
+        ms: 80,
+        format: (v) => `${Math.round(v)}%`,
+        onInput: (v) => this._uplSetField("cold_white", Math.round(clamp(v, 0, 100)), false),
+        onChange: (v) => this._uplSetField("cold_white", Math.round(clamp(v, 0, 100)), true),
+      });
+      q('[data-r="uplSpeedSlot"]')?.appendChild(this._uplSpeed.el);
+      q('[data-r="uplRipWarmSlot"]')?.appendChild(this._uplRipWarm.el);
+      q('[data-r="uplRipColdSlot"]')?.appendChild(this._uplRipCold.el);
+      q('[data-r="uplBotWarmSlot"]')?.appendChild(this._uplBotWarm.el);
+      q('[data-r="uplBotColdSlot"]')?.appendChild(this._uplBotCold.el);
     } else {
       this._speed = null;
       this._speedStudio = null;
+      this._motorLight = null;
+      this._motorStudio = null;
+      this._uplSpeed = null;
+      this._uplRipWarm = null;
+      this._uplRipCold = null;
+      this._uplBotWarm = null;
+      this._uplBotCold = null;
     }
 
     // Studio: ripple or bottom layer.
@@ -3324,10 +3869,63 @@ class LibreveeLightCard extends HTMLElement {
       cols.push({ rgb: c || fallback, known: Boolean(c) });
     }
     const name = this._config.name || lampTitle(this._hass, this._map.primary, a.friendly_name) || MODELS[this._model].title;
+    const isUpl = this._model === "h60b0";
     const isHd = Boolean(a.controller_patched && Number(a.controller_num_pixels) === 132);
-    const activeStream = isHd && a.active_stream && typeof a.active_stream === "object" ? a.active_stream : null;
+    const isHdUpl = Boolean(isUpl && a.controller_patched && Number(a.controller_num_pixels) === 8);
+    const activeStream = (isHd || isHdUpl) && a.active_stream && typeof a.active_stream === "object" ? a.active_stream : null;
     const micEnabled = Boolean(a.microphone_enabled);
-    return { main, offline, on, bri, kelvin, mode, rgb, zones, scene, cols, fallback, name, isHd, activeStream, micEnabled };
+    const liveZones = Boolean(isUpl && a.state_source === "esphome_push");
+    const supportsMotor = Boolean(isHdUpl && a.supports_motor_control);
+    const supportsPowerBudget = Boolean(isHdUpl && a.supports_power_budget);
+    const mOpt = this._motorOpt && Date.now() < this._motorOpt.until ? this._motorOpt : null;
+    const motorMode = supportsMotor
+      ? mOpt
+        ? mOpt.mode
+        : typeof a.motor_mode === "string"
+          ? a.motor_mode
+          : "stock"
+      : "stock";
+    const motorFreq = supportsMotor
+      ? mOpt
+        ? mOpt.freq
+        : (toNum(a.motor_freq_hz) ?? 0)
+      : 0;
+    const motorOscS = supportsMotor
+      ? mOpt
+        ? mOpt.oscS
+        : clamp(Math.round(toNum(a.motor_osc_period_s) ?? 6), 3, 60)
+      : 6;
+    const motorDir = supportsMotor ? (toNum(a.motor_dir) ?? 0) : 0;
+    const powerBudgetPct = supportsPowerBudget ? clamp(Math.round(toNum(a.power_budget_pct) ?? 100), 100, 150) : 100;
+    const lastButtonEvent = isHdUpl && a.last_button_event && typeof a.last_button_event === "object" ? a.last_button_event : null;
+    return {
+      main,
+      offline,
+      on,
+      bri,
+      kelvin,
+      mode,
+      rgb,
+      zones,
+      scene,
+      cols,
+      fallback,
+      name,
+      isUpl,
+      isHd,
+      isHdUpl,
+      activeStream,
+      micEnabled,
+      liveZones,
+      supportsMotor,
+      supportsPowerBudget,
+      motorMode,
+      motorFreq,
+      motorOscS,
+      motorDir,
+      powerBudgetPct,
+      lastButtonEvent,
+    };
   }
 
   // ----- update -----
@@ -3381,6 +3979,9 @@ class LibreveeLightCard extends HTMLElement {
       ? `<div class="ll-offline">${icon("offline", 20)}<span>The lamp is not answering. Controls are paused until it is back.</span></div>`
       : "";
     this.shadowRoot.querySelectorAll(".ll-pane").forEach((p) => p.classList.toggle("ll-locked", v.offline));
+    r.art.closest(".ll").dataset.liveZones = v.liveZones ? "1" : "0";
+    if (r.zonesLast) r.zonesLast.hidden = v.liveZones;
+    if (r.layersLast) r.layersLast.hidden = v.liveZones;
 
     this._pvSync();
     this._paintStage(v);
@@ -3416,10 +4017,11 @@ class LibreveeLightCard extends HTMLElement {
     if (v.offline) html = `<div class="ll-chip-stage is-bad">${icon("offline", 16)}<span>Offline</span></div>`;
     else if (v.on && v.scene) html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Scene: ${esc(v.scene)}</span>${clear("scene")}</div>`;
     else if (v.on && v.look) html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Look: ${esc(v.look.name)}</span>${clear(v.look.kind)}</div>`;
-    else if (v.on && v.isHd && v.activeStream) {
+    else if (v.on && (v.isHd || v.isHdUpl) && v.activeStream) {
       const m = normHdMotion(v.activeStream.motion);
       const label = HD_MOTION_LABELS[m] || "Still";
-      html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>132-LED: ${esc(label)}</span>${clear("stream")}</div>`;
+      const prefix = v.isHdUpl ? "3-zone stream" : "132-LED";
+      html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>${prefix}: ${esc(label)}</span>${clear("stream")}</div>`;
     } else if (v.on && this._tab === "studio") html = `<div class="ll-chip-stage"><i class="ll-live"></i><span>Live on the lamp</span></div>`;
     if (r.chipL.dataset.h !== html) {
       r.chipL.dataset.h = html;
@@ -3570,28 +4172,42 @@ class LibreveeLightCard extends HTMLElement {
       const zr = v.zones.ripple;
       const zs = v.zones.side;
       const zb = v.zones.bottom;
-      const ripOn = lit && zr.on;
-      const ripBase = zr.display;
+      const uplSrc = this._uplStreamSource(v);
+      const uplStreamLit = Boolean(lit && uplSrc);
+      const ringCols = this._uplRingCols(v);
+      const ripWash = uplStreamLit ? hdWhiteBlendWash(uplSrc.ripple_warm_white, uplSrc.ripple_cold_white) : null;
+      const ripColor = uplStreamLit && uplSrc.ripple_color ? uplSrc.ripple_color : zr.display;
+      const ripBase = ripWash ? mixRgb(ripColor, ripWash.rgb, clamp(ripWash.strength * 0.5, 0, 0.6)) : ripColor;
+      const ripOn = lit && (zr.on || uplStreamLit);
+      const ripBri = uplStreamLit ? clamp(uplSrc.brightness ?? v.bri, 1, 100) : zr.bri;
       const [b, c] = rippleTriad(ripBase);
       set("--rip-a", cssRgb(ripBase));
       set("--rip-b", cssRgb(b));
       set("--rip-c", cssRgb(c));
-      set("--rip-op", ripOn ? String(glowStrength(zr.bri)) : "0");
+      set("--rip-op", ripOn ? String(glowStrength(ripBri)) : "0");
       const speed = toNum(this._st("speed")?.state);
       const sp = speed === null ? 40 : speed;
-      set("--rip-dur", `${(26 - 23 * clamp(sp, 0, 100) / 100).toFixed(1)}s`);
-      set("--rip-play", sp <= 0 || !ripOn || this._reduced ? "paused" : "running");
-      v.cols.forEach((col, i) => set(`--c${i}`, cssRgb(col.rgb)));
-      const sideOn = lit && zs.on;
-      set("--side-op", sideOn ? String(glowStrength(zs.bri)) : "0");
-      const botOn = lit && zb.on;
+      const customMotor = v.supportsMotor && v.motorMode !== "stock";
+      const ripDur = customMotor
+        ? (28 - 24.5 * clamp((v.motorFreq - 15) / (180 - 15), 0, 1)).toFixed(1)
+        : (26 - (23 * clamp(sp, 0, 100)) / 100).toFixed(1);
+      const ripStopped = customMotor ? v.motorFreq <= 0 : sp <= 0;
+      set("--rip-dur", `${ripDur}s`);
+      set("--rip-play", ripStopped || !ripOn || this._reduced ? "paused" : "running");
+      ringCols.forEach((col, i) => set(`--c${i}`, cssRgb(col.rgb)));
+      const sideOn = lit && (zs.on || uplStreamLit);
+      const sideBri = uplStreamLit ? clamp(uplSrc.brightness ?? v.bri, 1, 100) : zs.bri;
+      set("--side-op", sideOn ? String(glowStrength(sideBri)) : "0");
+      const botWash = uplStreamLit ? hdWhiteBlendWash(uplSrc.warm_white, uplSrc.cold_white) : null;
+      const botOn = lit && (zb.on || Boolean(botWash));
       // The downlight is white only (2700-6500 K), so its glow always follows the zone's colour temperature.
-      const botRgb = cctTint(zb.kelvin);
+      const botRgb = botWash ? botWash.rgb : cctTint(zb.kelvin);
+      const botBri = botWash ? Math.round(botWash.strength * (uplSrc.brightness ?? v.bri)) : zb.bri;
       set("--bot", cssRgb(botRgb));
-      set("--bot-op", botOn ? String(downStrength(zb.bri)) : "0");
-      if (ripOn) glowA = cssRgb(ripBase, 0.3 * glowStrength(zr.bri));
-      if (botOn) glowB = cssRgb(botRgb, 0.34 * downStrength(zb.bri));
-      else if (sideOn) glowB = cssRgb([0, 1, 2].map((ch) => Math.round(v.cols.reduce((s, c) => s + c.rgb[ch], 0) / v.cols.length)), 0.26 * glowStrength(zs.bri));
+      set("--bot-op", botOn ? String(downStrength(botBri)) : "0");
+      if (ripOn) glowA = cssRgb(ripBase, 0.3 * glowStrength(ripBri));
+      if (botOn) glowB = cssRgb(botRgb, 0.34 * downStrength(botBri));
+      else if (sideOn) glowB = cssRgb([0, 1, 2].map((ch) => Math.round(ringCols.reduce((s, c) => s + c.rgb[ch], 0) / ringCols.length)), 0.26 * glowStrength(sideBri));
     }
     for (const el of [r.stage, r.mini]) {
       el.style.setProperty("--ll-glow-a", glowA);
@@ -3638,13 +4254,21 @@ class LibreveeLightCard extends HTMLElement {
         tile.querySelector("[data-zh]").textContent = loser ? `Turns off ${label(loser)}` : "";
       }
       const lit = ZONES.filter((z) => v.zones[z.key].on).length;
-      r.rule.textContent =
-        lit >= 2
+      r.rule.textContent = v.isHdUpl && v.activeStream
+        ? "3-zone stream is running across ripple, side ring and bottom."
+        : lit >= 2
           ? "Two zones are on. Switching on the third turns another one off."
           : "The lamp lights at most two zones at once.";
+      const customMotor = v.supportsMotor && v.motorMode !== "stock";
+      if (this._motorLight) {
+        this._motorLight.el.hidden = !v.supportsMotor;
+        if (v.supportsMotor) {
+          this._motorLight.sync({ mode: v.motorMode, freq: v.motorFreq, oscS: v.motorOscS, disabled: v.offline });
+        }
+      }
       this._speed.set(toNum(this._st("speed")?.state));
       this._speed.disabled(!this._map.speed);
-      this._speed.el.hidden = !this._map.speed;
+      this._speed.el.hidden = !this._map.speed || customMotor;
     }
     const t = this._target();
     const tv = t === "all" ? { on: v.on, bri: v.bri, mode: v.mode, rgb: v.rgb, kelvin: v.kelvin } : v.zones[t];
@@ -3724,14 +4348,41 @@ class LibreveeLightCard extends HTMLElement {
       r.panelLight.hidden = segVisible;
       r.panelSeg.hidden = !segVisible;
       if (!segVisible) {
-        r.panelLightTitle.textContent = layer === "ripple" ? "Ripple colour and speed" : "Bottom white";
-        this._briLayer.set(zv.bri || 1);
-        this._pickLayer.sync({ mode: zv.mode, rgb: zv.rgb, kelvin: zv.kelvin, range: M.kelvin, allowColor: lz.rgb });
-        this._speedStudio.el.hidden = layer !== "ripple" || !this._map.speed;
+        r.panelLightTitle.textContent = layer === "ripple" ? (v.supportsMotor ? "Ripple colour and motor" : "Ripple colour and speed") : "Bottom white";
+        const uplSrc = this._uplStreamSource(v);
+        if (uplSrc) {
+          this._briLayer.set(clamp(uplSrc.brightness ?? v.bri, 1, 100));
+          if (layer === "ripple") {
+            const ripRgb = readRgbList(uplSrc.ripple_color) || zv.rgb;
+            this._pickLayer.sync({ mode: "color", rgb: ripRgb, kelvin: zv.kelvin, range: M.kelvin, allowColor: lz.rgb });
+          } else {
+            const ww = Number(uplSrc.warm_white) || 0;
+            const cw = Number(uplSrc.cold_white) || 0;
+            const [lo, hi] = M.kelvin;
+            const k = ww + cw > 0 ? Math.round(lo + (hi - lo) * (cw / (ww + cw))) : zv.kelvin;
+            this._pickLayer.sync({ mode: "white", rgb: zv.rgb, kelvin: k, range: M.kelvin, allowColor: lz.rgb });
+          }
+        } else {
+          this._briLayer.set(zv.bri || 1);
+          this._pickLayer.sync({ mode: zv.mode, rgb: zv.rgb, kelvin: zv.kelvin, range: M.kelvin, allowColor: lz.rgb });
+        }
+        const showMotor = layer === "ripple" && v.supportsMotor;
+        const customMotor = showMotor && v.motorMode !== "stock";
+        if (this._motorStudio) {
+          this._motorStudio.el.hidden = !showMotor;
+          if (showMotor) {
+            this._motorStudio.sync({ mode: v.motorMode, freq: v.motorFreq, oscS: v.motorOscS, disabled: v.offline });
+          }
+        }
+        this._speedStudio.el.hidden = layer !== "ripple" || !this._map.speed || customMotor;
         if (layer === "ripple") {
           this._speedStudio.set(toNum(this._st("speed")?.state));
           this._speedStudio.disabled(!this._map.speed);
         }
+      }
+      if (r.panelUplStream) {
+        r.panelUplStream.hidden = !v.isHdUpl;
+        if (v.isHdUpl) this._uplUpdateStudio(v);
       }
     } else {
       r.panelSeg.hidden = hdStudio;
@@ -3741,6 +4392,8 @@ class LibreveeLightCard extends HTMLElement {
       this._hdUpdateStudio(v);
     } else if (segVisible) {
       const sel = this._sel;
+      const segCols = this._uplRingCols(v);
+      const uplSrc = this._uplStreamSource(v);
       r.segHelp.textContent = !hasSvc
         ? "Segment control needs the latest Librevee update."
         : sel.size
@@ -3750,7 +4403,7 @@ class LibreveeLightCard extends HTMLElement {
             : "Tap segments here or on the light bar in the picture, then choose a colour.";
       r.strip.querySelectorAll(".ll-cell").forEach((cell) => {
         const i = Number(cell.dataset.i);
-        const c = v.cols[i];
+        const c = segCols[i];
         const lum = (c.rgb[0] * 299 + c.rgb[1] * 587 + c.rgb[2] * 114) / 1000;
         cell.style.setProperty("--c", cssRgb(c.rgb));
         cell.style.setProperty("--ink", lum > 150 ? "#101114" : "#ffffff");
@@ -3759,12 +4412,12 @@ class LibreveeLightCard extends HTMLElement {
         cell.setAttribute("aria-pressed", sel.has(i) ? "true" : "false");
       });
       const first = [...sel].sort((a, b) => a - b)[0];
-      const sc = first !== undefined ? v.cols[first] : null;
+      const sc = first !== undefined ? segCols[first] : null;
       r.segTitle.textContent = sel.size ? `Colour for ${sel.size} selected` : "Colour";
       const active = sel.size > 0 && hasSvc;
       this._pickSeg.disabled(!active);
       this._briSeg.disabled(!active);
-      this._briSeg.set(this._segBri);
+      this._briSeg.set(uplSrc ? clamp(uplSrc.brightness ?? this._segBri, 1, 100) : this._segBri);
       this._pickSeg.sync({ mode: "color", rgb: sc ? sc.rgb : null, kelvin: null, range: M.kelvin, allowColor: true });
       this._pickSeg.el.closest("section").classList.toggle("ll-locked", !active);
       for (const b of this.shadowRoot.querySelectorAll(".ll-pal")) b.disabled = !hasSvc;
@@ -3778,7 +4431,7 @@ class LibreveeLightCard extends HTMLElement {
       }
       // Palette ideas follow the colour of the first selected (or first) segment.
       const baseIdx = first !== undefined ? first : this._stripOrder[0];
-      const base = v.cols[baseIdx]?.rgb || [255, 160, 60];
+      const base = segCols[baseIdx]?.rgb || [255, 160, 60];
       const key = base.join(",");
       if (this._ideasKey !== key) {
         this._ideasKey = key;
@@ -3841,6 +4494,31 @@ class LibreveeLightCard extends HTMLElement {
       ? Math.max(0, sortHdStops(this._hd.stops).findIndex((s) => s.id === this._hd.selectedId))
       : 0;
     const selectedId = stops[Math.min(prevSelIdx, stops.length - 1)].id;
+    const rawMotorFreq = raw?.motor_freq != null ? toNum(raw.motor_freq) : null;
+    const rawMotorOsc = raw?.motor_osc_s != null ? toNum(raw.motor_osc_s) : null;
+    const v = this._v;
+    const useLiveMotor = !markDirty && Boolean(v?.isHdUpl && v.supportsMotor && typeof v.motorMode === "string");
+    const motorMode = useLiveMotor
+      ? v.motorMode === "stock"
+        ? null
+        : v.motorMode
+      : typeof raw?.motor_mode === "string"
+        ? raw.motor_mode
+        : null;
+    const motorFreq = useLiveMotor
+      ? v.motorMode === "stock"
+        ? null
+        : clamp(Math.round(v.motorFreq || rawMotorFreq || 60), 15, 180)
+      : rawMotorFreq != null
+        ? clamp(Math.round(rawMotorFreq), 0, 180)
+        : null;
+    const motorOscS = useLiveMotor
+      ? v.motorMode === "pendulum"
+        ? clamp(Math.round(v.motorOscS || rawMotorOsc || 6), 3, 60)
+        : null
+      : rawMotorOsc != null
+        ? clamp(Math.round(rawMotorOsc), 3, 60)
+        : null;
     this._hd = {
       stops,
       selectedId,
@@ -3850,10 +4528,42 @@ class LibreveeLightCard extends HTMLElement {
       warm_white: clamp(Math.round(toNum(raw?.warm_white) ?? 0), 0, 100),
       cold_white: clamp(Math.round(toNum(raw?.cold_white) ?? 0), 0, 100),
       brightness: clamp(Math.round(toNum(raw?.brightness) ?? fallbackBri), 1, 100),
+      ripple_color: readRgbList(raw?.ripple_color) || null,
+      ripple_warm_white: clamp(Math.round(toNum(raw?.ripple_warm_white) ?? 0), 0, 100),
+      ripple_cold_white: clamp(Math.round(toNum(raw?.ripple_cold_white) ?? 0), 0, 100),
+      motor_mode: motorMode,
+      motor_freq: motorFreq,
+      motor_osc_s: motorOscS,
       nextId,
       hydratedFrom: hydratedFrom || (markDirty ? "" : JSON.stringify(raw || {})),
       dirty: Boolean(markDirty),
     };
+  }
+
+  _uplStreamSource(v) {
+    if (!v?.isHdUpl) return null;
+    if (this._hd && (this._hd.dirty || (this._tab === "studio" && v.activeStream))) return this._hd;
+    return v.activeStream || null;
+  }
+
+  _uplRingCols(v) {
+    const src = this._uplStreamSource(v);
+    if (!src || !Array.isArray(src.stops) || !src.stops.length) return v.cols;
+    const stops = src.stops
+      .map((s, idx) => ({
+        id: s.id ?? idx,
+        pos: clamp(Number(s?.pos ?? s?.p) || 0, 0, 1),
+        color: readRgbList(s?.color ?? s?.hex) || v.rgb,
+      }))
+      .filter(Boolean);
+    if (!stops.length) return v.cols;
+    const n = this._segN;
+    const denom = Math.max(1, n - 1);
+    const smooth = src.smooth !== false;
+    return Array.from({ length: n }, (_, i) => ({
+      rgb: sampleHdStops(stops, n > 1 ? i / denom : 0.5, smooth),
+      known: true,
+    }));
   }
 
   _hdEnsureInit(v) {
@@ -3868,6 +4578,32 @@ class LibreveeLightCard extends HTMLElement {
     }
     if (!this._hd) {
       const cols = v.cols.map((c) => c.rgb);
+      if (v.isHdUpl) {
+        const denom = Math.max(1, cols.length - 1);
+        const stops = cols.map((c, idx) => ({ pos: cols.length > 1 ? idx / denom : 0.5, color: c.slice() }));
+        const zr = v.zones?.ripple;
+        const seed = {
+          stops,
+          smooth: true,
+          motion: "still",
+          speed: 50,
+          warm_white: 0,
+          cold_white: 0,
+          brightness: v.bri || 100,
+          ripple_color: zr?.on && zr.mode === "color" ? zr.rgb.slice() : null,
+          ripple_warm_white: 0,
+          ripple_cold_white: 0,
+          ...(v.supportsMotor && v.motorMode !== "stock"
+            ? {
+                motor_mode: v.motorMode,
+                motor_freq: v.motorFreq,
+                ...(v.motorMode === "pendulum" ? { motor_osc_s: v.motorOscS } : {}),
+              }
+            : {}),
+        };
+        this._hdHydrate(seed, false, "");
+        return;
+      }
       const allSame = cols.every((c) => c[0] === cols[0][0] && c[1] === cols[0][1] && c[2] === cols[0][2]);
       const seed = allSame
         ? { stops: [{ pos: 0, color: v.rgb }, { pos: 1, color: v.rgb }], smooth: true, motion: "still", speed: 50, warm_white: 0, cold_white: 0, brightness: v.bri || 100 }
@@ -3891,7 +4627,7 @@ class LibreveeLightCard extends HTMLElement {
     const hd = this._hd;
     if (!hd) return null;
     const sorted = sortHdStops(hd.stops);
-    return {
+    const out = {
       stops: sorted.map((s) => ({ pos: Number(clamp(s.pos, 0, 1).toFixed(4)), color: s.color.slice() })),
       smooth: Boolean(hd.smooth),
       motion: normHdMotion(hd.motion),
@@ -3900,6 +4636,17 @@ class LibreveeLightCard extends HTMLElement {
       cold_white: clamp(Math.round(hd.cold_white), 0, 100),
       brightness: clamp(Math.round(hd.brightness), 1, 100),
     };
+    if (this._v?.isHdUpl) {
+      if (hd.ripple_color) out.ripple_color = hd.ripple_color.slice();
+      if (hd.ripple_warm_white > 0) out.ripple_warm_white = clamp(Math.round(hd.ripple_warm_white), 0, 100);
+      if (hd.ripple_cold_white > 0) out.ripple_cold_white = clamp(Math.round(hd.ripple_cold_white), 0, 100);
+      if (hd.motor_mode && hd.motor_mode !== "stock") {
+        out.motor_mode = hd.motor_mode;
+        if (hd.motor_freq != null) out.motor_freq = clamp(Math.round(hd.motor_freq), 0, 180);
+        if (hd.motor_mode === "pendulum" && hd.motor_osc_s != null) out.motor_osc_s = clamp(Math.round(hd.motor_osc_s), 3, 60);
+      }
+    }
+    return out;
   }
 
   _hdSelectedStop() {
@@ -3908,7 +4655,7 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   async _hdApplyNow(name) {
-    if (!this._v?.isHd || this._v.offline || typeof this._hass?.callWS !== "function") return false;
+    if ((!this._v?.isHd && !this._v?.isHdUpl) || this._v.offline || typeof this._hass?.callWS !== "function") return false;
     const spec = this._hdSpec();
     if (!spec) return false;
     this._hd.dirty = true;
@@ -4293,11 +5040,12 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   async _hdTurnMicOn() {
-    if (!this._v?.isHd) return;
+    if (!this._v?.isHd && !this._v?.isHdUpl) return;
     this._rtMicOpt = { val: true, until: Date.now() + 2500 };
     if (this._rtFw) this._rtFw.micEnabled = true;
     this._patchRoutinesDom();
     if (this._r.hdMicNote) this._r.hdMicNote.hidden = true;
+    if (this._r.uplMicNote) this._r.uplMicNote.hidden = true;
     this._r.sheet?.querySelector('[data-r="palMicNote"]')?.setAttribute("hidden", "");
     const ok = await this._call("librevee", "set_microphone", {
       entity_id: this._map.primary,
@@ -4311,22 +5059,106 @@ class LibreveeLightCard extends HTMLElement {
     }
   }
 
+  // ----- Patched H60B0 3-zone stream & motor helpers -----
+
+  _uplUpdateStudio(v) {
+    this._hdEnsureInit(v);
+    const r = this._r;
+    const hd = this._hd;
+    if (!hd || !r.panelUplStream) return;
+    if (v.supportsMotor && typeof v.motorMode === "string" && Date.now() > (this._hdLocalUntil || 0)) {
+      hd.motor_mode = v.motorMode === "stock" ? null : v.motorMode;
+      hd.motor_freq = v.motorMode === "stock" ? null : clamp(Math.round(v.motorFreq || hd.motor_freq || 60), 15, 180);
+      hd.motor_osc_s = v.motorMode === "pendulum" ? clamp(Math.round(v.motorOscS || hd.motor_osc_s || 6), 3, 60) : null;
+    }
+    for (const b of r.uplMotionRail.querySelectorAll('[data-act="upl-motion"]')) {
+      const on = b.dataset.v === hd.motion;
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", String(on));
+    }
+    if (r.uplMicNote) r.uplMicNote.hidden = !(hd.motion === "sound" && !v.micEnabled);
+    if (r.uplSpeedSlot) r.uplSpeedSlot.hidden = hd.motion === "still";
+    this._uplSpeed?.set(hd.speed);
+    this._uplRipWarm?.set(hd.ripple_warm_white);
+    this._uplRipCold?.set(hd.ripple_cold_white);
+    this._uplBotWarm?.set(hd.warm_white);
+    this._uplBotCold?.set(hd.cold_white);
+  }
+
+  _uplSyncRingStops(cols) {
+    if (!this._hd || !Array.isArray(cols) || !cols.length) return;
+    const denom = Math.max(1, cols.length - 1);
+    let nextId = this._hd.nextId || 1;
+    this._hd.stops = cols.map((c, idx) => ({
+      id: nextId++,
+      pos: cols.length > 1 ? idx / denom : 0.5,
+      color: c.slice(),
+    }));
+    this._hd.nextId = nextId;
+    this._hd.selectedId = this._hd.stops[0].id;
+  }
+
+  _uplSetField(key, val, flush) {
+    if (!this._v?.isHdUpl) return;
+    const wasFresh = !this._hd || (!this._hd.dirty && !this._v.activeStream);
+    this._hdEnsureInit(this._v);
+    if (wasFresh) {
+      this._uplSyncRingStops(this._v.cols.map((c) => c.rgb));
+      const zr = this._v.zones?.ripple;
+      if (zr?.on && zr.mode === "color") this._hd.ripple_color = zr.rgb.slice();
+    }
+    this._hd[key] = val;
+    this._hd.dirty = true;
+    this._hdLocalUntil = Date.now() + 2500;
+    this._uplUpdateStudio(this._v);
+    this._paintStage(this._v);
+    this._updateSave();
+    if (flush) {
+      this._hdApplyThrottled.cancel();
+      this._hdApplyNow();
+    } else {
+      this._hdApplyThrottled();
+    }
+  }
+
+  _setMotor({ mode, freq, oscS }, flush) {
+    if (!this._v?.supportsMotor || this._v.offline) return;
+    const m = MOTOR_MODES.some(([k]) => k === mode) ? mode : "stock";
+    const hz = clamp(Math.round(freq || 60), 15, 180);
+    const osc = clamp(Math.round(oscS || 6), 3, 60);
+    this._motorOpt = { mode: m, freq: m === "stock" ? 0 : hz, oscS: osc, until: Date.now() + 2500 };
+    if (this._hd && this._v.isHdUpl) {
+      this._hd.motor_mode = m === "stock" ? null : m;
+      this._hd.motor_freq = m === "stock" ? null : hz;
+      this._hd.motor_osc_s = m === "pendulum" ? osc : null;
+    }
+    const payload = { entity_id: this._map.primary, mode: m };
+    if (m !== "stock") payload.speed_hz = hz;
+    if (m === "pendulum") payload.osc_period_s = osc;
+    this._update();
+    this._call("librevee", "set_motor", payload);
+  }
+
   _updateSave() {
     const r = this._r;
     if (!r.saveBtn) return;
     const name = this._ui.name.trim();
     const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
-    const existingNames = isHd ? this._lookNames("diy") : this._lookNames("snap");
+    const isUplStream = Boolean(this._v?.isHdUpl && (this._v.activeStream || this._hd?.dirty));
+    const useStreamSave = isHd || isUplStream;
+    const existingNames = useStreamSave ? this._lookNames("diy") : this._lookNames("snap");
     const exists = Boolean(name) && existingNames.some((n) => n.toLowerCase() === name.toLowerCase());
     const ed = this._editing;
-    const hasSvc = isHd ? typeof this._hass?.callWS === "function" : Boolean(this._hass.services?.librevee?.save_look);
+    const hasSvc = useStreamSave ? typeof this._hass?.callWS === "function" : Boolean(this._hass.services?.librevee?.save_look);
     r.saveTitle.textContent = ed ? "Keep your changes" : "Save as a look";
     r.saveNote.textContent = hasSvc
       ? isHd
         ? "Saves your 132-LED gradient, motion and white blend to My looks."
-        : this._model === "h60b0"
-          ? "Saves what the lamp shows now: layers, colours and ripple speed."
-          : "Saves what the lamp shows now: every segment colour."
+        : isUplStream
+          ? "Saves your 3-zone colours, motion, white blend and motor to My looks."
+          : this._model === "h60b0"
+            ? "Saves what the lamp shows now: layers, colours and ripple speed."
+            : "Saves what the lamp shows now: every segment colour."
       : "Saving looks needs the latest Librevee update.";
     r.saveChanges.hidden = !ed;
     if (ed) r.saveChanges.textContent = `Save changes to “${ed.name}”`;
@@ -4351,7 +5183,10 @@ class LibreveeLightCard extends HTMLElement {
       this._r.lookName.focus();
       return;
     }
-    if (this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+    const useStreamSave =
+      typeof this._hass?.callWS === "function" &&
+      ((this._v?.isHd && !MODELS[this._model].zones) || (this._v?.isHdUpl && (this._v.activeStream || this._hd?.dirty)));
+    if (useStreamSave) {
       this._hdEnsureInit(this._v);
       const spec = this._hdSpec();
       try {
@@ -4396,7 +5231,7 @@ class LibreveeLightCard extends HTMLElement {
   _captureDraft() {
     const v = this._v;
     const d = { segments: v.cols.map((c) => c.rgb) };
-    if (v.isHd) {
+    if (v.isHd || v.isHdUpl) {
       d.stream_spec = v.activeStream ? JSON.parse(JSON.stringify(v.activeStream)) : null;
       d.had_stream = Boolean(v.activeStream);
     }
@@ -4523,7 +5358,7 @@ class LibreveeLightCard extends HTMLElement {
   _applyDraft(d) {
     const v = this._v;
     const M = MODELS[this._model];
-    if (v?.isHd && !M.zones) {
+    if (v?.isHd || v?.isHdUpl) {
       if (d.stream_spec) {
         this._hdHydrate(d.stream_spec, true);
         this._hdApplyNow(d.name || undefined);
@@ -4582,8 +5417,8 @@ class LibreveeLightCard extends HTMLElement {
       const d = await run(attempt);
       if (!d) return;
       const willPreview = opts.apply !== true && this._pvOk();
-      if (this._v?.isHd && !MODELS[this._model].zones) {
-        if (!d.stream_spec && Array.isArray(d.stops) && d.stops.length) {
+      if (this._v?.isHd || this._v?.isHdUpl) {
+        if (!d.stream_spec && this._v.isHd && !MODELS[this._model].zones && Array.isArray(d.stops) && d.stops.length) {
           const denom = Math.max(1, d.stops.length - 1);
           d.stream_spec = {
             stops: d.stops.slice(0, HD_MAX_STOPS).map((c, idx) => ({ pos: d.stops.length === 1 ? 0.5 : Number((idx / denom).toFixed(4)), color: c.slice() })),
@@ -4829,11 +5664,37 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _layerBrightness(pct) {
+    if (this._v?.isHdUpl && (this._v.activeStream || this._hd?.dirty)) {
+      this._uplSetField("brightness", clamp(Math.round(pct), 1, 100), true);
+      return;
+    }
     const eid = this._layerEid();
     if (eid) this._call("light", "turn_on", { entity_id: eid, brightness_pct: Math.round(clamp(pct, 1, 100)) });
   }
 
   _layerColour(rgb, kelvin) {
+    if (this._v?.isHdUpl && (this._v.activeStream || this._hd?.dirty)) {
+      if (this._layer === "ripple") {
+        const col = rgb ? rgb.slice() : kelvinToRgb(kelvin);
+        this._uplSetField("ripple_color", col, true);
+        return;
+      }
+      if (this._layer === "bottom" && kelvin != null) {
+        const [lo, hi] = MODELS[this._model].kelvin;
+        const frac = hi > lo ? clamp((kelvin - lo) / (hi - lo), 0, 1) : 0;
+        this._hdEnsureInit(this._v);
+        const level = clamp(Math.max(this._hd.warm_white || 0, this._hd.cold_white || 0, 60), 10, 100);
+        this._hd.warm_white = Math.round(level * (1 - frac));
+        this._hd.cold_white = Math.round(level * frac);
+        this._hd.dirty = true;
+        this._hdLocalUntil = Date.now() + 2500;
+        this._uplUpdateStudio(this._v);
+        this._paintStage(this._v);
+        this._updateSave();
+        this._hdApplyThrottled();
+        return;
+      }
+    }
     const eid = this._layerEid();
     if (!eid) return;
     const data = { entity_id: eid };
@@ -4850,9 +5711,21 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _segColour(rgb, kelvin) {
+    const col = rgb || kelvinToRgb(kelvin);
     if (rgb) {
       const ref = this._st(this._model === "h60b0" ? "lSide" : "primary");
       for (const i of this._sel) this._setOpt(`seg:${i}`, rgb, ref, 4000);
+    }
+    if (this._v?.isHdUpl && (this._v.activeStream || this._hd?.dirty)) {
+      this._hdEnsureInit(this._v);
+      const baseCols = this._uplRingCols(this._v);
+      const nextCols = baseCols.map((c, idx) => (this._sel.has(idx) ? col.slice() : c.rgb.slice()));
+      this._uplSyncRingStops(nextCols);
+      this._hd.dirty = true;
+      this._hdLocalUntil = Date.now() + 2500;
+      this._hdApplyThrottled();
+      this._update();
+      return;
     }
     this._segEidCall(rgb ? { rgb_color: rgb } : { color_temp_kelvin: Math.round(clamp(kelvin, ...MODELS[this._model].kelvin)) });
     this._update();
@@ -4860,6 +5733,10 @@ class LibreveeLightCard extends HTMLElement {
 
   _segBrightness(pct) {
     this._segBri = pct;
+    if (this._v?.isHdUpl && (this._v.activeStream || this._hd?.dirty)) {
+      this._uplSetField("brightness", clamp(Math.round(pct), 1, 100), true);
+      return;
+    }
     this._segEidCall({ brightness_pct: Math.round(clamp(pct, 1, 100)) });
   }
 
@@ -4874,6 +5751,18 @@ class LibreveeLightCard extends HTMLElement {
       const k = rgb.join(",");
       if (!groups.has(k)) groups.set(k, { rgb, idx: [] });
       groups.get(k).idx.push(idx);
+    }
+    if (this._v?.isHdUpl && (this._v.activeStream || this._hd?.dirty)) {
+      this._hdEnsureInit(this._v);
+      const map = new Map(pairs);
+      const baseCols = this._uplRingCols(this._v);
+      const nextCols = baseCols.map((c, idx) => (map.has(idx) ? map.get(idx).slice() : c.rgb.slice()));
+      this._uplSyncRingStops(nextCols);
+      this._hd.dirty = true;
+      this._hdLocalUntil = Date.now() + 2500;
+      this._hdApplyNow();
+      this._update();
+      return;
     }
     for (const g of groups.values()) {
       this._segQueue = this._segQueue.then(() =>
@@ -4919,7 +5808,8 @@ class LibreveeLightCard extends HTMLElement {
       this._toast("Select two or more segments to rearrange them.");
       return;
     }
-    const cols = list.map((i) => this._v.cols[i].rgb);
+    const segCols = this._uplRingCols(this._v);
+    const cols = list.map((i) => segCols[i].rgb);
     const out = kind === "reverse" ? cols.slice().reverse() : [cols[cols.length - 1], ...cols.slice(0, -1)];
     this._paintSegments(list.map((idx, k) => [idx, out[k]]));
   }
@@ -5000,9 +5890,14 @@ class LibreveeLightCard extends HTMLElement {
     const a = v.main?.attributes || {};
     if (r.assumedNote) {
       const push = a.state_source === "esphome_push";
-      r.assumedNote.querySelector("span").textContent = push
-        ? "Power, brightness and colour push live from the lamp."
-        : "Scenes and zones show what was last set.";
+      if (v.isUpl && push) {
+        r.assumedNote.hidden = true;
+      } else {
+        r.assumedNote.hidden = false;
+        r.assumedNote.querySelector("span").textContent = push
+          ? "Power, brightness and colour push live from the lamp."
+          : "Scenes and zones show what was last set.";
+      }
     }
     const srv = this._normRoutines(a);
     this._rtServer = srv;
@@ -5012,23 +5907,36 @@ class LibreveeLightCard extends HTMLElement {
     const patchCaps = Number(a.controller_patch_caps) || 0;
     const numPixels = toNum(a.controller_num_pixels);
     const hasMic = isPatched && (patchCaps === 0 || Boolean(patchCaps & 0x02));
-    const hasRf = isPatched && (patchCaps === 0 || Boolean(patchCaps & 0x10));
+    const hasRf = isPatched && !v.isUpl && (patchCaps === 0 || Boolean(patchCaps & 0x10));
+    const hasBtn = isPatched && v.isUpl;
+    const hasBudget = isPatched && v.isUpl && Boolean(a.supports_power_budget);
+    const showFw = (isPatched && (hasMic || hasRf)) || hasBtn || hasBudget;
 
     const srvMic = Boolean(a.microphone_enabled);
     if (this._rtMicOpt && a.microphone_enabled === this._rtMicOpt.val) {
       this._rtMicOpt = null;
     }
     const micOpt = this._rtMicOpt && Date.now() < this._rtMicOpt.until ? this._rtMicOpt.val : undefined;
+    const srvBudget = clamp(Math.round(toNum(a.power_budget_pct) ?? 100), 100, 150);
+    if (this._rtBudgetOpt && srvBudget === this._rtBudgetOpt.val) {
+      this._rtBudgetOpt = null;
+    }
+    const budgetOpt = this._rtBudgetOpt && Date.now() < this._rtBudgetOpt.until ? this._rtBudgetOpt.val : undefined;
     this._rtFw = {
       patched: isPatched,
+      isHdUpl: Boolean(v.isHdUpl),
       numPixels,
       hasMic,
       hasRf,
+      hasBtn,
+      hasBudget,
       micEnabled: micOpt !== undefined ? micOpt : srvMic,
       micLevel: clamp(toNum(a.microphone_level) ?? 0, 0, 255),
       micPeak: clamp(toNum(a.microphone_peak) ?? 0, 0, 255),
       micBeat: Boolean(a.microphone_beat),
       lastRfKey: a.last_rf_key ? String(a.last_rf_key) : "",
+      lastButtonEvent: v.lastButtonEvent,
+      powerBudgetPct: budgetOpt !== undefined ? budgetOpt : srvBudget,
     };
 
     const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
@@ -5059,7 +5967,7 @@ class LibreveeLightCard extends HTMLElement {
       }
     }
 
-    const shapeSig = `${hasEye ? 1 : 0}|${canSync ? 1 : 0}|${isPatched ? 1 : 0}|${hasMic ? 1 : 0}|${hasRf ? 1 : 0}`;
+    const shapeSig = `${hasEye ? 1 : 0}|${canSync ? 1 : 0}|${isPatched ? 1 : 0}|${hasMic ? 1 : 0}|${hasRf ? 1 : 0}|${hasBtn ? 1 : 0}|${hasBudget ? 1 : 0}`;
     if (this._rtShapeSig !== shapeSig) {
       this._rtShapeSig = shapeSig;
       const dayDefs = [
@@ -5138,7 +6046,7 @@ class LibreveeLightCard extends HTMLElement {
         }
 
         ${
-          isPatched && (hasMic || hasRf)
+          showFw
             ? `<div class="ll-rt-card" data-rt-el="fw-card">
                 <div class="ll-fw-head">
                   <b>Custom firmware</b>
@@ -5170,6 +6078,29 @@ class LibreveeLightCard extends HTMLElement {
                       </div>`
                     : ""
                 }
+                ${
+                  hasBtn
+                    ? `<div class="ll-rf-block">
+                        <div class="ll-rf-row">
+                          <span class="ll-rf-label">Last button press</span>
+                          <span class="ll-rf-pill" data-rt-el="btn-pill" data-rt-txt="btn-event">None yet</span>
+                        </div>
+                        <small class="ll-rf-hint">Automations can trigger on <code>librevee_button</code>.</small>
+                      </div>`
+                    : ""
+                }
+                ${
+                  hasBudget
+                    ? `<div class="ll-rf-block">
+                        <div class="ll-rf-row">
+                          <label for="ll-fw-budget" class="ll-rf-label">3-zone power budget</label>
+                          <output class="ll-slider-val ll-budget-val" data-rt-txt="budget-val">100%</output>
+                        </div>
+                        <input id="ll-fw-budget" type="range" class="ll-budget-range" min="100" max="150" step="1" data-rt="power-budget" aria-label="3-zone power budget">
+                        <small class="ll-rf-hint">Default 100% (stock 24 W). Raise only with an upgraded 24 V supply; each zone stays capped at 100%.</small>
+                      </div>`
+                    : ""
+                }
               </div>`
             : ""
         }`;
@@ -5178,11 +6109,11 @@ class LibreveeLightCard extends HTMLElement {
         this._rtBound = true;
         r.rtBody.addEventListener("input", (e) => {
           const inp = e.target?.closest?.("[data-rt]");
-          if (inp) this._onRoutineInput(inp);
+          if (inp) this._onRoutineInput(inp, false);
         });
         r.rtBody.addEventListener("change", (e) => {
           const inp = e.target?.closest?.("[data-rt]");
-          if (inp) this._onRoutineInput(inp);
+          if (inp) this._onRoutineInput(inp, true);
         });
       }
     }
@@ -5245,7 +6176,12 @@ class LibreveeLightCard extends HTMLElement {
     // Custom firmware (patched controller only; patched in-place so mic/RF updates never steal focus)
     const fw = this._rtFw;
     if (fw && fw.patched) {
-      setTxt("fw-pill", fw.numPixels ? `Custom ${fw.numPixels}-LED · 1% floor` : "Custom firmware");
+      const fwPill = fw.isHdUpl
+        ? "Custom Uplighter · 2% floor · 5-ch ripple"
+        : fw.numPixels
+          ? `Custom ${fw.numPixels}-LED · 1% floor`
+          : "Custom firmware";
+      setTxt("fw-pill", fwPill);
       if (fw.hasMic) {
         const micOn = Boolean(fw.micEnabled);
         setTxt(
@@ -5281,12 +6217,31 @@ class LibreveeLightCard extends HTMLElement {
         const pill = body.querySelector('[data-rt-el="rf-pill"]');
         if (pill) pill.classList.toggle("is-set", Boolean(fw.lastRfKey));
       }
+      if (fw.hasBtn) {
+        const label = formatButtonEvent(fw.lastButtonEvent) || "None yet";
+        setTxt("btn-event", label);
+        const pill = body.querySelector('[data-rt-el="btn-pill"]');
+        if (pill) pill.classList.toggle("is-set", Boolean(formatButtonEvent(fw.lastButtonEvent)));
+      }
+      if (fw.hasBudget) {
+        const pct = clamp(Math.round(fw.powerBudgetPct ?? 100), 100, 150);
+        setVal("power-budget", pct);
+        setTxt("budget-val", `${pct}%`);
+      }
     }
   }
 
-  _onRoutineInput(inp) {
-    if (!this._rtDraft) return;
+  _onRoutineInput(inp, committed = false) {
     const k = inp.dataset.rt;
+    if (k === "power-budget") {
+      const pct = clamp(Math.round(Number(inp.value) || 100), 100, 150);
+      this._rtBudgetOpt = { val: pct, until: Date.now() + 1500 };
+      if (this._rtFw) this._rtFw.powerBudgetPct = pct;
+      this._patchRoutinesDom();
+      if (committed) this._sendPowerBudget(pct);
+      return;
+    }
+    if (!this._rtDraft) return;
     if (k === "wake-time") {
       const [h, m] = String(inp.value || "").split(":").map(Number);
       if (Number.isFinite(h) && Number.isFinite(m)) {
@@ -5301,6 +6256,23 @@ class LibreveeLightCard extends HTMLElement {
       this._rtDraft.eye[k.slice(-1)] = clamp(Number(inp.value), 0, 100);
     }
     this._patchRoutinesDom();
+  }
+
+  async _sendPowerBudget(percent) {
+    const pct = clamp(Math.round(percent), 100, 150);
+    this._rtBudgetOpt = { val: pct, until: Date.now() + 2500 };
+    if (this._rtFw) this._rtFw.powerBudgetPct = pct;
+    this._patchRoutinesDom();
+    const ok = await this._call("librevee", "set_power_budget", {
+      entity_id: this._map.primary,
+      percent: pct,
+    });
+    if (ok) {
+      this._toast(`Power budget set to ${pct}%`);
+    } else {
+      this._rtBudgetOpt = null;
+      if (this._v) this._updateRoutines(this._v);
+    }
   }
 
   async _sendWake() {
@@ -5422,6 +6394,8 @@ class LibreveeLightCard extends HTMLElement {
       (err) => {
         this._opt = {};
         this._rtMicOpt = null;
+        this._motorOpt = null;
+        this._rtBudgetOpt = null;
         this.dispatchEvent(
           new CustomEvent("hass-notification", {
             detail: { message: `The lamp did not accept that: ${err?.message || err}` },
@@ -5565,9 +6539,14 @@ class LibreveeLightCard extends HTMLElement {
       ui.refreshUntil > Date.now() ? 1 : 0,
       ui.theme,
       ui.busy,
+      v.isHd ? 1 : 0,
+      v.isHdUpl ? 1 : 0,
+      v.offline ? 1 : 0,
+      this._pvActive() ? this._pv.key : "",
     ].join("|");
     if (!force && ui.sig === sig) return;
     ui.sig = sig;
+    if (r.unlocked) r.unlocked.hidden = true;
     r.themes.hidden = true;
     r.searchRow.hidden = false;
     if (ui.src === "govee") this._exploreGovee(v, st, sceneCat);
@@ -5589,6 +6568,7 @@ class LibreveeLightCard extends HTMLElement {
       this._exploreTheme(v, st, cat);
       return;
     }
+    this._renderUnlockedRail(v);
     this._renderThemeRail();
     const icons = st.attributes?.icons && typeof st.attributes.icons === "object" ? st.attributes.icons : {};
     const fav = this._store.fav.filter((n) => cat.catOf.has(n));
@@ -5647,6 +6627,69 @@ class LibreveeLightCard extends HTMLElement {
     r.gridFoot.innerHTML = `
       ${total > shown ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show ${Math.min(SCENE_CHUNK, total - shown)} more <small>(${total - shown} left)</small></button>` : ""}
       ${this._map.refresh ? `<button type="button" class="ll-btn ghost wide" data-act="refresh" ${refreshing ? "disabled" : ""}>${icon("refresh", 16)}${refreshing ? "Asking Govee for scenes" : "Refresh scene list"}</button>` : ""}`;
+  }
+
+  // 1-tap showcase strip for patched H6072 (132-LED) and patched H60B0 (Uplighter); hidden on stock lamps.
+  _renderUnlockedRail(v) {
+    const el = this._r.unlocked;
+    if (!el) return;
+    const presets = v.isHd ? UNLOCKED_PRESETS.h6072 : v.isHdUpl ? UNLOCKED_PRESETS.h60b0 : null;
+    const hide = !presets || Boolean(this._ui.q.trim());
+    el.hidden = hide;
+    if (hide) return;
+    const pvKey = this._pvActive() ? this._pv.key : "";
+    const sig = `${this._model}|${v.isHd ? 1 : 0}|${v.isHdUpl ? 1 : 0}|${v.offline ? 1 : 0}|${pvKey}`;
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig;
+    const cards = presets
+      .map((p) => {
+        const active = pvKey === `unlock:${p.id}`;
+        const grad = `linear-gradient(125deg, ${p.colors.join(", ")})`;
+        return `<button type="button" class="ll-unlock${active ? " is-active" : ""}" data-act="unlock-preset" data-id="${esc(p.id)}" aria-pressed="${active}" ${v.offline ? "disabled" : ""}>
+          <span class="ll-unlock-bar" style="--ug:${grad}"><span class="ll-unlock-ic">${icon(p.icon, 15)}</span></span>
+          <span class="ll-unlock-name">${esc(p.name)}</span>
+          <span class="ll-unlock-sub">${esc(p.sub)}</span>
+        </button>`;
+      })
+      .join("");
+    el.innerHTML = `<div class="ll-group-h">Try unlocked features<small>${PREVIEW_SECONDS} s live preview</small></div><div class="ll-rail ll-unlock-rail" role="group" aria-label="Try unlocked features">${cards}</div>`;
+  }
+
+  async _playUnlockedPreset(id) {
+    const v = this._v;
+    if (!v || v.offline) return;
+    const list = v.isHd ? UNLOCKED_PRESETS.h6072 : v.isHdUpl ? UNLOCKED_PRESETS.h60b0 : null;
+    const preset = list?.find((p) => p.id === id);
+    if (!preset) return;
+    if (preset.needsMic && !v.micEnabled) {
+      this._rtMicOpt = { val: true, until: Date.now() + 2500 };
+      if (this._rtFw) this._rtFw.micEnabled = true;
+      this._patchRoutinesDom();
+      const micOk = await this._call("librevee", "set_microphone", {
+        entity_id: this._map.primary,
+        enabled: true,
+      });
+      if (micOk) {
+        this._toast("Turned hardware mic on for preview");
+      } else {
+        this._rtMicOpt = null;
+        if (this._v) this._update();
+        this._toast("Hardware mic is off; turn it on in Routines & lamp settings");
+      }
+      if (!this._v || this._v.offline) return;
+    }
+    const spec = JSON.parse(JSON.stringify(preset.spec));
+    if (this._hdBeforePreview === undefined) {
+      this._hdBeforePreview = this._hd ? JSON.parse(JSON.stringify(this._hd)) : null;
+    }
+    this._hdHydrate(spec, true);
+    if (this._pvOk()) {
+      const res = await this._pvStart({ type: "stream", name: preset.name, spec }, preset.name, { key: `unlock:${preset.id}`, keepHd: true });
+      if (res === true || res === false) return;
+    }
+    this._hdBeforePreview = undefined;
+    const ok = await this._hdApplyNow(preset.name);
+    if (ok) this._toast(`Playing “${preset.name}”`);
   }
 
   // A tile per theme: moods, then seasons, then holidays, with a holiday that is close moved to the front.
@@ -5881,26 +6924,26 @@ class LibreveeLightCard extends HTMLElement {
           <div class="ll-row2"><button type="button" class="ll-btn" data-act="sheet-back">Keep it</button><button type="button" class="ll-btn danger solid" data-act="look-delete-do">${icon("trash", 16)}Delete</button></div>`;
       } else {
         const svc = this._hass.services?.librevee || {};
-        const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
-        const canSaveHd = isHd && typeof this._hass?.callWS === "function";
+        const isStream = Boolean(this._v?.isHd || this._v?.isHdUpl);
+        const canSaveHd = isStream && typeof this._hass?.callWS === "function";
         const act = (a, ic, label, extra = "", dis = false) =>
           `<button type="button" class="ll-act ${extra}" data-act="${a}" ${dis ? "disabled" : ""}>${icon(ic, 20)}<span>${label}</span></button>`;
         body = `<div class="ll-acts">
           ${act("look-play", "play", "Play on the lamp", "primary")}
           ${this._pvOk() ? act("look-preview", "play", `Preview for ${PREVIEW_SECONDS} seconds`) : ""}
-          ${s.kind === "snap" || (isHd && s.kind === "diy") ? act("look-edit", "brush", "Edit in Studio", "", isHd ? !canSaveHd : !svc.save_look) : ""}
-          ${s.kind === "snap" || (isHd && s.kind === "diy") ? act("look-replace", "download", "Replace with what the lamp shows now", "", isHd && s.kind === "diy" ? !canSaveHd : !svc.save_look) : ""}
+          ${s.kind === "snap" || (isStream && s.kind === "diy") ? act("look-edit", "brush", "Edit in Studio", "", isStream && s.kind === "diy" ? !canSaveHd : !svc.save_look) : ""}
+          ${s.kind === "snap" || (isStream && s.kind === "diy") ? act("look-replace", "download", "Replace with what the lamp shows now", "", isStream && s.kind === "diy" ? !canSaveHd : !svc.save_look) : ""}
           ${act("look-rename", "pencil", "Rename", "", !svc.rename_look)}
           ${act("look-delete", "trash", "Delete", "danger", !svc.delete_look)}
         </div>`;
       }
     } else {
       const it = s.item;
-      const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
+      const isStream = Boolean(this._v?.isHd || this._v?.isHdUpl);
       title = it.title;
       sub = PAL_SOURCES[it.source]?.label || PAL_SOURCES[this._pal.source].label;
       const opt = (act, v, label, on) => `<button type="button" class="ll-opt" data-act="${act}" data-v="${v}" aria-pressed="${on}">${label}</button>`;
-      const motionHtml = isHd
+      const motionHtml = isStream
         ? `<div class="ll-rail ll-pal-motions" role="group" aria-label="Motion">${HD_MOTIONS.map(([k, l]) => `<button type="button" class="ll-chip${s.motion === k ? " is-on" : ""}" data-act="pal-motion" data-v="${k}" aria-pressed="${s.motion === k}">${l}</button>`).join("")}</div>
           <div class="ll-hd-mic-note" data-r="palMicNote" role="status" ${s.motion === "sound" && !this._v?.micEnabled ? "" : "hidden"}>
             <span>Hardware mic is off</span>
@@ -6147,14 +7190,14 @@ class LibreveeLightCard extends HTMLElement {
       return;
     }
     say("");
-    if (this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+    if ((this._v?.isHd || this._v?.isHdUpl) && typeof this._hass?.callWS === "function") {
       const { type: _t, ...payload } = this._palHdItem(s);
       try {
         const res = await this._hass.callWS({ type: "librevee/palettes/apply", entity_id: this._map.primary, ...payload });
         if (res?.stream_spec && typeof res.stream_spec === "object") this._hdHydrate(res.stream_spec, false);
         else this._hdHydrate(this._palHdStreamSpec(s), true);
       } catch (_err) {
-        say("Could not start the 132-LED palette. Try again.");
+        say(this._v?.isHdUpl ? "Could not start the palette stream. Try again." : "Could not start the 132-LED palette. Try again.");
       }
       return;
     }
@@ -6175,7 +7218,7 @@ class LibreveeLightCard extends HTMLElement {
     const name = (this._r.sheet.querySelector("[data-r='sheetName']")?.value || s.item.title).trim().slice(0, 40);
     if (!name) return;
     if (this._pvOk()) await this._pvStop();
-    if (this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+    if ((this._v?.isHd || this._v?.isHdUpl) && typeof this._hass?.callWS === "function") {
       const spec = this._palHdStreamSpec(s);
       try {
         await this._hass.callWS({ type: "librevee/stream/save", entity_id: this._map.primary, name, spec });
@@ -6241,7 +7284,7 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _pvItemFromDraft(d) {
-    if (this._v?.isHd && !MODELS[this._model].zones && d.stream_spec && typeof d.stream_spec === "object") {
+    if ((this._v?.isHd || this._v?.isHdUpl) && d.stream_spec && typeof d.stream_spec === "object") {
       return { type: "stream", name: d.name || "AI look", spec: d.stream_spec };
     }
     if (d.spec && typeof d.spec === "object" && d.spec.palette) return { type: "spec", spec: d.spec };
@@ -6257,11 +7300,11 @@ class LibreveeLightCard extends HTMLElement {
     if (this._draft?.pending && !o.draft) {
       this._draft = null;
       this._r.draft.dataset.sig = "reset";
-      if (this._hdBeforePreview !== undefined) {
-        this._hd = this._hdBeforePreview;
-        this._hdBeforePreview = undefined;
-        this._hdLocalUntil = 0;
-      }
+    }
+    if (!o.draft && !o.keepHd && this._hdBeforePreview !== undefined) {
+      this._hd = this._hdBeforePreview;
+      this._hdBeforePreview = undefined;
+      this._hdLocalUntil = 0;
     }
     this._pv = { name, item, key: o.key || "", until: now + PREVIEW_SECONDS * 1000, total: PREVIEW_SECONDS * 1000, start: now, id: null, local: true };
     this._pvSeen = false;
@@ -6300,11 +7343,11 @@ class LibreveeLightCard extends HTMLElement {
     if (this._draft?.pending) {
       this._draft = null;
       this._r.draft.dataset.sig = "reset";
-      if (this._hdBeforePreview !== undefined) {
-        this._hd = this._hdBeforePreview;
-        this._hdBeforePreview = undefined;
-        this._hdLocalUntil = 0;
-      }
+    }
+    if (this._hdBeforePreview !== undefined) {
+      this._hd = this._hdBeforePreview;
+      this._hdBeforePreview = undefined;
+      this._hdLocalUntil = 0;
     }
     window.clearInterval(this._pvIv);
     this._pvIv = 0;
@@ -6430,8 +7473,8 @@ class LibreveeLightCard extends HTMLElement {
   async _palPreview() {
     const s = this._ui.sheet;
     if (!s || s.type !== "palette") return;
-    const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
-    const item = isHd ? this._palHdItem(s) : { type: "spec", spec: this._palSpec(s) };
+    const isStream = Boolean(this._v?.isHd || this._v?.isHdUpl);
+    const item = isStream ? this._palHdItem(s) : { type: "spec", spec: this._palSpec(s) };
     const res = await this._pvStart(item, s.item.title, { key: "pal" });
     if (res === "unsupported" && this._ui.sheet === s) {
       this._toast("Preview needs a newer Librevee. Showing it live instead.");
@@ -6448,7 +7491,7 @@ class LibreveeLightCard extends HTMLElement {
     if (pv) item = pv.item;
     else if (v.on && v.scene) item = { type: "scene", name: v.scene };
     else if (v.on && v.look) item = { type: "look", name: v.look.name, kind: v.look.kind };
-    else if (v.on && v.isHd && v.activeStream) {
+    else if (v.on && (v.isHd || v.isHdUpl) && v.activeStream) {
       const m = normHdMotion(v.activeStream.motion);
       if (m !== "still") item = { type: "stream", spec: v.activeStream };
     }
@@ -6614,9 +7657,18 @@ class LibreveeLightCard extends HTMLElement {
         set("--rip-op", String(st));
         glowA = cssRgb(rf[0], 0.3 * st);
       }
-      // A lit downlight owns the floor end of the room; otherwise the side colours spill down there.
+      // A lit downlight or active 3-zone stream white blend owns the floor end of the room; otherwise the side colours spill down there.
+      const wb = d.whiteBlend || (v.isHdUpl && v.activeStream ? { warm: v.activeStream.warm_white, cold: v.activeStream.cold_white } : null);
+      const botWash = wb ? hdWhiteBlendWash(wb.warm, wb.cold) : null;
       const zb = v.zones.bottom;
-      glowB = (v.on || this._pvActive()) && zb.on ? cssRgb(cctTint(zb.kelvin), 0.34 * downStrength(zb.bri)) : cssRgb(avg, 0.26 * st);
+      if (botWash) {
+        const botBri = Math.round(botWash.strength * v.bri);
+        set("--bot", cssRgb(botWash.rgb));
+        set("--bot-op", String(downStrength(botBri)));
+        glowB = cssRgb(botWash.rgb, 0.34 * downStrength(botBri));
+      } else {
+        glowB = (v.on || this._pvActive()) && zb.on ? cssRgb(cctTint(zb.kelvin), 0.34 * downStrength(zb.bri)) : cssRgb(avg, 0.26 * st);
+      }
     }
     for (const el of [this._r.stage, mini]) {
       el.style.setProperty("--ll-glow-a", glowA);
@@ -7012,6 +8064,12 @@ class LibreveeLightCard extends HTMLElement {
       case "hd-motion":
         this._hdSetField("motion", normHdMotion(t.dataset.v), true);
         break;
+      case "upl-motion":
+        this._uplSetField("motion", normHdMotion(t.dataset.v), true);
+        break;
+      case "unlock-preset":
+        this._playUnlockedPreset(t.dataset.id);
+        break;
       case "hd-mic-on":
         this._hdTurnMicOn();
         break;
@@ -7082,8 +8140,8 @@ class LibreveeLightCard extends HTMLElement {
         break;
       case "pal": {
         const item = this._pal.items.find((x) => x.id === t.dataset.id);
-        const isHd = Boolean(this._v?.isHd && !MODELS[this._model].zones);
-        if (item) this._openSheet({ type: "palette", item, motion: isHd ? "still" : "none", speed: isHd ? 50 : 40, spread: item.kind === "swatches" && item.colors.length <= 4 ? "bands" : "smooth", saved: false });
+        const isStream = Boolean(this._v?.isHd || this._v?.isHdUpl);
+        if (item) this._openSheet({ type: "palette", item, motion: isStream ? "still" : "none", speed: isStream ? 50 : 40, spread: item.kind === "swatches" && item.colors.length <= 4 ? "bands" : "smooth", saved: false });
         break;
       }
       case "pal-motion":
@@ -7149,7 +8207,7 @@ class LibreveeLightCard extends HTMLElement {
       case "look-replace": {
         const { kind, name } = sheet;
         this._closeSheet();
-        if (kind === "diy" && this._v?.isHd && !MODELS[this._model].zones && typeof this._hass?.callWS === "function") {
+        if (kind === "diy" && (this._v?.isHd || this._v?.isHdUpl) && typeof this._hass?.callWS === "function") {
           this._hdEnsureInit(this._v);
           const spec = this._hdSpec();
           this._hass

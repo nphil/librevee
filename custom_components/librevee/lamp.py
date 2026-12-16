@@ -39,6 +39,12 @@ from .const import (
 )
 from .esphome_transport import (
     H6072_WHITE_CH_CAP,
+    H60B0_MOTOR_FREQ_MAX,
+    H60B0_MOTOR_FREQ_MIN,
+    H60B0_MOTOR_OSC_MAX_S,
+    H60B0_MOTOR_OSC_MIN_S,
+    H60B0_POWER_BUDGET_MAX,
+    H60B0_POWER_BUDGET_MIN,
     EsphomeLampTransport,
 )
 from .lan import (
@@ -54,6 +60,11 @@ from .models import MODELS, ZONE_IDS, ZONE_ON_TURNS_OFF, ZONES, LampModel
 from .scenes import SceneCatalogue
 from .preview import LampPreview
 from .stream_engine import (
+    H60B0_NUM_PIXELS,
+    H60B0_WHITE_CH_CAP,
+    MOTOR_ID_TO_NAME,
+    MOTOR_NAME_TO_ID,
+    MOTOR_OSC_DEFAULT_S,
     StreamRunner,
     StreamSpec,
     normalize_stream_spec,
@@ -73,7 +84,16 @@ PATCH_CAP_MIC = 0x02
 PATCH_CAP_EFFECT_GATE = 0x04
 PATCH_CAP_BAUD_SWITCH = 0x08
 PATCH_CAP_RF_PUSH = 0x10
+PATCH_CAP_MOTOR_CTRL = 0x20
+PATCH_CAP_POWER_BUDGET = 0x40
 EVENT_RF_REMOTE = "librevee_rf_remote"
+EVENT_BUTTON = "librevee_button"
+_MOTOR_MODE_ALIASES: dict[str, str] = {
+    "fwd": "forward",
+    "rev": "reverse",
+    "oscillate": "pendulum",
+    "osc": "pendulum",
+}
 Rgb = tuple[int, int, int]
 
 
@@ -318,10 +338,18 @@ class LibreveeLamp:
         )
         self.reported: dict[str, Any] = {}
         self.controller_patched: bool = False
+        self.controller_patch_id: int | None = None
         self.controller_patch_caps: int = 0
         self.controller_num_pixels: int | None = None
+        self.live_zones_reported: bool = False
+        self.motor_mode: str = "stock"
+        self.motor_freq_hz: int = 0
+        self.motor_osc_period_s: int = MOTOR_OSC_DEFAULT_S
+        self.motor_dir: int = 0
+        self.power_budget_pct: int = 100
         self.last_rf_key: str | None = None
         self.last_rf_code: int | None = None
+        self.last_button_event: dict[str, str] | None = None
         self.microphone_enabled: bool | None = None
         self.microphone_level: int | None = None
         self.microphone_peak: int | None = None
@@ -348,6 +376,7 @@ class LibreveeLamp:
                 on_seen=self._handle_seen,
                 on_pt_reply=self._handle_pt_reply,
                 on_rf_event=self._handle_rf_event,
+                on_button_event=self._handle_button_event,
                 on_microphone=self._handle_microphone,
                 **(esphome_kwargs or {}),
             )
@@ -444,8 +473,50 @@ class LibreveeLamp:
 
     @property
     def supports_hd_stream(self) -> bool:
-        """True when this lamp is running patched 132-LED controller firmware."""
-        return bool(self.controller_patched and (self.controller_num_pixels or 0) == H6072_NUM_PIXELS)
+        """True when this lamp runs patched controller firmware with direct E0 streaming
+        (H6072 132-LED or H60B0 Patch 2 8-LED 3-zone)."""
+        if not self.controller_patched:
+            return False
+        num_px = self.controller_num_pixels or 0
+        if self.model.zones:
+            if num_px != H60B0_NUM_PIXELS or not (self.controller_patch_caps & PATCH_CAP_STREAM):
+                return False
+            if self.controller_patch_id is not None and self.controller_patch_id < 4:
+                return False
+            return True
+        return num_px == H6072_NUM_PIXELS
+
+    @property
+    def is_h60b0_stream(self) -> bool:
+        """True when this lamp streams 35-byte H60B0 3-zone E0 frames."""
+        return bool(self.model.zones and self.supports_hd_stream)
+
+    @property
+    def supports_motor_control(self) -> bool:
+        """True when a patched H60B0 controller supports `E6` custom ripple motor control."""
+        return bool(
+            self.model.zones
+            and self.controller_patched
+            and (self.controller_patch_caps & PATCH_CAP_MOTOR_CTRL)
+        )
+
+    @property
+    def supports_power_budget(self) -> bool:
+        """True when a patched H60B0 controller supports `E7` opt-in power budget (100..150%)."""
+        return bool(
+            self.model.zones
+            and self.controller_patched
+            and (self.controller_patch_caps & PATCH_CAP_POWER_BUDGET)
+        )
+
+    @property
+    def has_live_zones(self) -> bool:
+        """True when H60B0 live `AA 42` zone state is actively pushed by ESPHome."""
+        return bool(
+            self.model.zones
+            and self.transport_mode == TRANSPORT_ESPHOME
+            and self.live_zones_reported
+        )
 
     @property
     def transport_mode(self) -> str:
@@ -507,19 +578,63 @@ class LibreveeLamp:
                 except (TypeError, ValueError):
                     num_px = 0
                 self.controller_num_pixels = num_px if num_px > 0 else None
+                if "patch_id" in data and data.get("patch_id") is not None:
+                    try:
+                        self.controller_patch_id = int(data["patch_id"])
+                    except (TypeError, ValueError):
+                        self.controller_patch_id = None
+                else:
+                    self.controller_patch_id = None
+                raw_motor = data.get("motor")
+                if isinstance(raw_motor, dict):
+                    try:
+                        mode_id = int(raw_motor.get("mode", 0))
+                        self.motor_mode = MOTOR_ID_TO_NAME.get(mode_id, "stock")
+                        self.motor_freq_hz = max(
+                            0, min(H60B0_MOTOR_FREQ_MAX, int(raw_motor.get("freq_hz", 0)))
+                        )
+                        osc = int(raw_motor.get("osc_period_s", MOTOR_OSC_DEFAULT_S))
+                        self.motor_osc_period_s = (
+                            max(H60B0_MOTOR_OSC_MIN_S, min(H60B0_MOTOR_OSC_MAX_S, osc))
+                            if osc > 0
+                            else MOTOR_OSC_DEFAULT_S
+                        )
+                        self.motor_dir = max(0, min(2, int(raw_motor.get("dir", 0))))
+                    except (TypeError, ValueError):
+                        pass
+                if "power_budget" in data and data.get("power_budget") is not None:
+                    try:
+                        pb = int(data["power_budget"])
+                    except (TypeError, ValueError):
+                        pb = 0
+                    if H60B0_POWER_BUDGET_MIN <= pb <= H60B0_POWER_BUDGET_MAX:
+                        self.power_budget_pct = pb
+                elif isinstance(self._lan, EsphomeLampTransport) and "onOff" in data:
+                    # ESPHome omits `power_budget` when firmware resets `power_budget_ = 0` (boot/reconnect).
+                    self.power_budget_pct = 100
             else:
+                self.controller_patch_id = None
                 self.controller_patch_caps = 0
                 self.controller_num_pixels = None
+                self.motor_mode = "stock"
+                self.motor_freq_hz = 0
+                self.motor_osc_period_s = MOTOR_OSC_DEFAULT_S
+                self.motor_dir = 0
+                self.power_budget_pct = 100
                 self.microphone_enabled = None
                 self.microphone_level = None
                 self.microphone_peak = None
                 self.microphone_beat = None
                 self.last_rf_key = None
                 self.last_rf_code = None
+                self.last_button_event = None
+        raw_zones = data.get("zones") if self.model.zones and isinstance(data.get("zones"), dict) else None
+        if raw_zones is not None:
+            self.live_zones_reported = True
         s = self.state
         loop = asyncio.get_running_loop()
         if (
-            not self.model.zones
+            (not self.model.zones or isinstance(self._lan, EsphomeLampTransport))
             and self.stream_runner.active
             and "onOff" in data
             and not bool(data["onOff"])
@@ -535,6 +650,8 @@ class LibreveeLamp:
             s.power = False
             s.active_stream = None
             s.active = None
+            if raw_zones is not None:
+                self._apply_live_zones(raw_zones)
             self.commit()
             return
         recent = self._lan.last_command_at
@@ -542,9 +659,18 @@ class LibreveeLamp:
             self.commit()
             return
         if self.model.zones:
-            # devStatus disagrees with writes on the H60B0: use it only to learn the first power state.
-            if s.power is None and "onOff" in data:
-                s.power = bool(data["onOff"])
+            if raw_zones is not None:
+                # ESPHome H60B0 pushes real live `C1` + `AA 42` zone state (both stock & patched).
+                if "onOff" in data:
+                    self.preview.lamp_reported_power(bool(data["onOff"]))
+                    s.power = bool(data["onOff"])
+                if data.get("brightness"):
+                    s.brightness = max(1, min(100, int(data["brightness"])))
+                self._apply_live_zones(raw_zones)
+            else:
+                # devStatus disagrees with writes on stock LAN H60B0: use it only to learn first power.
+                if s.power is None and "onOff" in data:
+                    s.power = bool(data["onOff"])
         else:
             if "onOff" in data:
                 self.preview.lamp_reported_power(bool(data["onOff"]))
@@ -560,9 +686,36 @@ class LibreveeLamp:
                 s.kelvin = None
         self.commit()
 
+    def _apply_live_zones(self, raw_zones: dict[str, Any]) -> None:
+        """Update H60B0 zone state directly from live `AA 42` report in ESPHome `state_json`."""
+        s = self.state
+        if "ripple" in raw_zones:
+            s.zones["ripple"].on = bool(raw_zones["ripple"])
+        if "side" in raw_zones:
+            s.zones["side"].on = bool(raw_zones["side"])
+        if "bottom" in raw_zones:
+            s.zones["bottom"].on = bool(raw_zones["bottom"])
+        if "ripple_kelvin" in raw_zones:
+            rk = int(raw_zones["ripple_kelvin"] or 0)
+            if rk > 0:
+                s.zones["ripple"].kelvin = self._clamp_kelvin(rk)
+            else:
+                s.zones["ripple"].kelvin = None
+        if "ripple_speed" in raw_zones:
+            s.ripple_speed = max(0, min(100, int(raw_zones["ripple_speed"] or 0)))
+        if "bottom_kelvin" in raw_zones:
+            bk = int(raw_zones["bottom_kelvin"] or 0)
+            if bk > 0:
+                s.zones["bottom"].kelvin = self._clamp_kelvin(bk)
+        if "bottom_brightness" in raw_zones:
+            bb = int(raw_zones["bottom_brightness"] or 0)
+            if bb > 0:
+                s.zones["bottom"].brightness = max(1, min(100, bb))
+
     @callback
     def _handle_connected(self, connected: bool) -> None:
         if not connected:
+            self.live_zones_reported = False
             self.microphone_level = None
             self.microphone_peak = None
             self.microphone_beat = None
@@ -658,8 +811,39 @@ class LibreveeLamp:
             raise HomeAssistantError(
                 f"{self.name} ESPHome firmware does not expose lamp_stream_h6072"
             )
-        wire_pixels = _reverse_rgb_pixels(pixels_rgb)
+        wire_pixels = _reverse_rgb_pixels(pixels_rgb) if self.sku == "H6072" else pixels_rgb
         await self._lan.async_stream_h6072(wire_pixels, ww=ww, cw=cw, lease_ms=lease_ms)
+
+    async def _async_send_h60b0_stream_frame(
+        self,
+        ring_rgb: bytes,
+        ripple_rgb: Rgb,
+        ripple_ww: int,
+        ripple_cw: int,
+        bottom_ww: int,
+        bottom_cw: int,
+        lease_ms: int,
+    ) -> None:
+        if not isinstance(self._lan, EsphomeLampTransport):
+            raise HomeAssistantError(
+                f"{self.name} requires the Librevee ESPHome connection for direct pixel streaming"
+            )
+        if not self.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        if not self._lan.has_stream_h60b0:
+            raise HomeAssistantError(
+                f"{self.name} ESPHome firmware does not expose lamp_stream_h60b0"
+            )
+        # H60B0 side ring LEDs are NOT reversed (only H6072 bottom-to-top strip reverses).
+        await self._lan.async_stream_h60b0(
+            ring_rgb,
+            ripple_rgb=ripple_rgb,
+            ripple_ww=ripple_ww,
+            ripple_cw=ripple_cw,
+            bottom_ww=bottom_ww,
+            bottom_cw=bottom_cw,
+            lease_ms=lease_ms,
+        )
 
     async def _async_send_stream_stop(self) -> None:
         if (
@@ -676,10 +860,10 @@ class LibreveeLamp:
         *,
         active_kind: str = "stream",
     ) -> StreamSpec:
-        """Start or seamlessly live-swap a 132-LED + dual-white stream effect."""
+        """Start or seamlessly live-swap a live stream effect (132-LED H6072 or 3-zone H60B0)."""
         if not self.supports_hd_stream:
             raise HomeAssistantError(
-                f"{self.name} is not running patched 132-LED controller firmware"
+                f"{self.name} is not running patched controller firmware with live streaming"
             )
         if not self.connected:
             raise HomeAssistantError(f"{self.name} is not connected")
@@ -696,10 +880,22 @@ class LibreveeLamp:
             if self._stream_gen != gen:
                 return norm
         self._leave_music()
-        label = (name or "").strip() or "132-LED Stream"
+        default_label = "3-Zone Stream" if self.is_h60b0_stream else "132-LED Stream"
+        label = (name or "").strip() or default_label
         self.state.active = {"kind": active_kind, "name": label}
         self.state.active_stream = norm.as_dict()
         self.state.brightness = norm.brightness
+        if (
+            self.supports_motor_control
+            and norm.motor_mode is not None
+            and isinstance(self._lan, EsphomeLampTransport)
+            and self._lan.has_motor
+        ):
+            await self._async_send_motor_internal(
+                norm.motor_mode, norm.motor_freq, norm.motor_osc_s
+            )
+            if self._stream_gen != gen:
+                return norm
         await self.stream_runner.async_start(norm, name=label)
         if self._stream_gen != gen:
             return norm
@@ -883,13 +1079,24 @@ class LibreveeLamp:
         finally:
             self.state = saved
 
-    async def async_restore(self, snap: LampState) -> None:
+    async def async_restore(
+        self,
+        snap: LampState,
+        *,
+        motor: tuple[str, int, int] | None = None,
+    ) -> None:
         """Put the lamp and the model back to `snap` (power, brightness, colour, segments, zones,
-        scene or look, stream, music). A lamp that was off is switched off again at the end."""
+        scene or look, stream, music, and H60B0 ripple motor). A lamp that was off is switched off
+        again at the end."""
         self._stream_gen += 1
         gen = self._stream_gen
         was_on = self.state.power is True
         snap.migrated, snap.pending_ids = self.state.migrated, self.state.pending_ids
+        can_motor = (
+            self.supports_motor_control
+            and isinstance(self._lan, EsphomeLampTransport)
+            and self._lan.has_motor
+        )
         if snap.active_stream is not None and self.supports_hd_stream and snap.power is not False:
             self.state = snap
             if not was_on:
@@ -897,8 +1104,24 @@ class LibreveeLamp:
                 await self._lan.async_drain(1.0)
                 if self._stream_gen != gen:
                     return
-            name = (snap.active or {}).get("name") or "132-LED Stream"
-            await self.stream_runner.async_start(normalize_stream_spec(snap.active_stream), name=name)
+            default_name = "3-Zone Stream" if self.is_h60b0_stream else "132-LED Stream"
+            name = (snap.active or {}).get("name") or default_name
+            restored_spec = normalize_stream_spec(snap.active_stream)
+            if can_motor:
+                if motor is not None:
+                    if (self.motor_mode, self.motor_freq_hz, self.motor_osc_period_s) != motor:
+                        await self._async_send_motor_internal(motor[0], motor[1], motor[2])
+                        if self._stream_gen != gen:
+                            return
+                elif restored_spec.motor_mode is not None:
+                    await self._async_send_motor_internal(
+                        restored_spec.motor_mode,
+                        restored_spec.motor_freq,
+                        restored_spec.motor_osc_s,
+                    )
+                    if self._stream_gen != gen:
+                        return
+            await self.stream_runner.async_start(restored_spec, name=name)
             if self._stream_gen != gen:
                 return
             self.commit()
@@ -922,6 +1145,14 @@ class LibreveeLamp:
             self._lan.send_frames([self._music_frame(mode, snap.music_sensitivity)], key="music")
         if snap.power is False:
             self._lan.send_message(msg_turn(False), key="turn")
+            if self.supports_motor_control:
+                self.motor_mode = "stock"
+                self.motor_freq_hz = 0
+                self.motor_osc_period_s = MOTOR_OSC_DEFAULT_S
+                self.motor_dir = 0
+        elif can_motor and motor is not None:
+            if (self.motor_mode, self.motor_freq_hz, self.motor_osc_period_s) != motor:
+                await self._async_send_motor_internal(motor[0], motor[1], motor[2])
         self.commit()
 
     async def drain(self, timeout: float = 5.0) -> None:
@@ -1323,6 +1554,7 @@ class LibreveeLamp:
         if not self.model.zones:
             raise ServiceValidationError(f"{self.sku} has no zones")
         self._user_action()
+        await self._stop_stream_for_handback(send_stop=True)
         s = self.state
         z = s.zones[zone]
         if zone == "bottom" and rgb is not None:
@@ -1611,6 +1843,7 @@ class LibreveeLamp:
         seq = int(payload.get("seq") or 0)
         self.last_rf_key = key
         self.last_rf_code = code
+        self._user_action()
         stopped_stream = False
         if self.stream_runner.active or self.state.active_stream is not None:
             # Physical RF remote takes control: stop streaming immediately so follow-up frames
@@ -1638,6 +1871,167 @@ class LibreveeLamp:
             self.commit()
         else:
             async_dispatcher_send(self.hass, self.signal)
+
+    @callback
+    def _handle_button_event(self, payload: dict[str, Any]) -> None:
+        """Record an H60B0 E5 physical button gesture, stop active streams, and fire `librevee_button`."""
+        button = str(payload.get("button") or "").strip()
+        event = str(payload.get("event") or "").strip()
+        if not button or not event:
+            return
+        btn_id = int(payload.get("btn_id") or 0)
+        event_id = int(payload.get("event_id") or 0)
+        seq = int(payload.get("seq") or 0)
+        self.last_button_event = {"button": button, "event": event}
+        self._user_action()
+        stopped_stream = False
+        if self.stream_runner.active or self.state.active_stream is not None:
+            # Physical lamp button takes control: stop streaming immediately so follow-up frames
+            # never overwrite the button action, and clear grace timers for instant C1/AA 42 sync.
+            self._stream_gen += 1
+            self.stream_runner.cancel_now()
+            self.state.active_stream = None
+            self.state.active = None
+            stopped_stream = True
+        self._lan.last_command_at = 0.0
+        self._last_power_on_at = 0.0
+        self.hass.bus.async_fire(
+            EVENT_BUTTON,
+            {
+                "entity_id": self.primary_entity_id,
+                "device_id": self.device_id,
+                "name": self.name,
+                "button": button,
+                "event": event,
+                "btn_id": btn_id,
+                "event_id": event_id,
+                "seq": seq,
+            },
+        )
+        if stopped_stream:
+            self.commit()
+        else:
+            async_dispatcher_send(self.hass, self.signal)
+
+    async def _async_send_motor_internal(
+        self,
+        mode: str | int,
+        speed_hz: int | None = None,
+        osc_period_s: int | None = None,
+    ) -> None:
+        """Validate and send an H60B0 Patch 2 `E6` ripple motor command (without stopping streams)."""
+        if isinstance(mode, int) and not isinstance(mode, bool):
+            mode_name = MOTOR_ID_TO_NAME.get(mode)
+            if mode_name is None:
+                raise ServiceValidationError(f"Unknown motor mode {mode!r}")
+        elif isinstance(mode, str):
+            raw_m = mode.strip().lower()
+            mode_name = _MOTOR_MODE_ALIASES.get(raw_m, raw_m)
+            if mode_name not in MOTOR_NAME_TO_ID:
+                raise ServiceValidationError(
+                    f"Motor mode must be one of {', '.join(MOTOR_NAME_TO_ID)}"
+                )
+        else:
+            raise ServiceValidationError(f"Invalid motor mode {mode!r}")
+        mode_id = MOTOR_NAME_TO_ID[mode_name]
+        if speed_hz is None:
+            freq_i = (
+                0
+                if mode_id == 0
+                else (
+                    self.motor_freq_hz
+                    if H60B0_MOTOR_FREQ_MIN <= self.motor_freq_hz <= H60B0_MOTOR_FREQ_MAX
+                    else 60
+                )
+            )
+        else:
+            freq_i = int(speed_hz)
+            if freq_i != 0 and not (H60B0_MOTOR_FREQ_MIN <= freq_i <= H60B0_MOTOR_FREQ_MAX):
+                raise ServiceValidationError(
+                    f"speed_hz must be 0 or between {H60B0_MOTOR_FREQ_MIN} and {H60B0_MOTOR_FREQ_MAX}"
+                )
+        if osc_period_s is None:
+            osc_i = (
+                self.motor_osc_period_s
+                if H60B0_MOTOR_OSC_MIN_S <= self.motor_osc_period_s <= H60B0_MOTOR_OSC_MAX_S
+                else MOTOR_OSC_DEFAULT_S
+            )
+        else:
+            osc_i = int(osc_period_s)
+            if not (H60B0_MOTOR_OSC_MIN_S <= osc_i <= H60B0_MOTOR_OSC_MAX_S):
+                raise ServiceValidationError(
+                    f"osc_period_s must be between {H60B0_MOTOR_OSC_MIN_S} and {H60B0_MOTOR_OSC_MAX_S}"
+                )
+        assert isinstance(self._lan, EsphomeLampTransport)
+        try:
+            await self._lan.async_set_motor(mode_id, freq_i, osc_i)
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(f"Could not set ripple motor on {self.name}: {err}") from err
+        self.motor_mode = mode_name
+        self.motor_freq_hz = freq_i
+        self.motor_osc_period_s = osc_i
+        if mode_id == 0:
+            self.motor_dir = 0
+        elif mode_id in (1, 2):
+            self.motor_dir = mode_id
+
+    async def async_set_motor(
+        self,
+        mode: str | int,
+        speed_hz: int | None = None,
+        osc_period_s: int | None = None,
+    ) -> None:
+        """Control the H60B0 Patch 2 ripple motor (`E6`: stock/forward/reverse/pendulum, 15–180 Hz)."""
+        if not isinstance(self._lan, EsphomeLampTransport):
+            raise HomeAssistantError(
+                f"{self.name} requires the Librevee ESPHome connection for ripple motor control"
+            )
+        if not self.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        if not self.supports_motor_control:
+            raise HomeAssistantError(
+                f"{self.name} is not running patched H60B0 firmware with ripple motor control"
+            )
+        if not self._lan.has_motor:
+            raise HomeAssistantError(
+                f"{self.name} ESPHome firmware does not expose lamp_motor"
+            )
+        await self._async_send_motor_internal(mode, speed_hz, osc_period_s)
+        self._user_action()
+        async_dispatcher_send(self.hass, self.signal)
+
+    async def async_set_power_budget(self, percent: int) -> None:
+        """Configure the H60B0 Patch 2 opt-in combined 3-zone power budget (`E7`: 100..150%)."""
+        if not isinstance(self._lan, EsphomeLampTransport):
+            raise HomeAssistantError(
+                f"{self.name} requires the Librevee ESPHome connection for power budget control"
+            )
+        if not self.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        if not self.supports_power_budget:
+            raise HomeAssistantError(
+                f"{self.name} is not running patched H60B0 firmware with power budget control"
+            )
+        if not self._lan.has_power_budget:
+            raise HomeAssistantError(
+                f"{self.name} ESPHome firmware does not expose lamp_power_budget"
+            )
+        try:
+            pct = int(percent)
+        except (TypeError, ValueError) as err:
+            raise ServiceValidationError("percent must be an integer between 100 and 150") from err
+        if not (H60B0_POWER_BUDGET_MIN <= pct <= H60B0_POWER_BUDGET_MAX):
+            raise ServiceValidationError(
+                f"percent must be between {H60B0_POWER_BUDGET_MIN} and {H60B0_POWER_BUDGET_MAX}"
+            )
+        try:
+            await self._lan.async_set_power_budget(pct)
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(
+                f"Could not set power budget on {self.name}: {err}"
+            ) from err
+        self.power_budget_pct = pct
+        async_dispatcher_send(self.hass, self.signal)
 
     @callback
     def _handle_microphone(self, update: dict[str, Any]) -> None:
@@ -1711,10 +2105,6 @@ class LibreveeLamp:
             raise HomeAssistantError(
                 f"{self.name} is not running patched controller firmware with pixel streaming"
             )
-        if not self._lan.has_stream_h6072:
-            raise HomeAssistantError(
-                f"{self.name} ESPHome firmware does not expose lamp_stream_h6072"
-            )
         ww_pct = int(warm_white)
         cw_pct = int(cold_white)
         lease = int(lease_ms)
@@ -1722,6 +2112,34 @@ class LibreveeLamp:
             raise ServiceValidationError("warm_white and cold_white must be between 0 and 100")
         if not (50 <= lease <= 1000):
             raise ServiceValidationError("lease_ms must be between 50 and 1000")
+        if self.is_h60b0_stream:
+            if not self._lan.has_stream_h60b0:
+                raise HomeAssistantError(
+                    f"{self.name} ESPHome firmware does not expose lamp_stream_h60b0"
+                )
+            try:
+                ring_rgb = upsample_pixels(colors, count=H60B0_NUM_PIXELS, gradient=bool(gradient))
+            except ValueError as err:
+                raise ServiceValidationError(str(err)) from err
+            self._user_action()
+            await self._stop_stream_for_handback(send_stop=False)
+            bww = round(ww_pct * H60B0_WHITE_CH_CAP / 100)
+            bcw = round(cw_pct * H60B0_WHITE_CH_CAP / 100)
+            try:
+                await self._lan.async_stream_h60b0(
+                    ring_rgb,
+                    ripple_rgb=(0, 0, 0),
+                    bottom_ww=bww,
+                    bottom_cw=bcw,
+                    lease_ms=lease,
+                )
+            except Exception as err:  # noqa: BLE001
+                raise HomeAssistantError(f"Could not stream pixels to {self.name}: {err}") from err
+            return
+        if not self._lan.has_stream_h6072:
+            raise HomeAssistantError(
+                f"{self.name} ESPHome firmware does not expose lamp_stream_h6072"
+            )
         try:
             pixels_rgb = upsample_pixels(colors, count=H6072_NUM_PIXELS, gradient=bool(gradient))
         except ValueError as err:
@@ -1730,7 +2148,7 @@ class LibreveeLamp:
         await self._stop_stream_for_handback(send_stop=False)
         ww_pwm = round(ww_pct * H6072_WHITE_CH_CAP / 100)
         cw_pwm = round(cw_pct * H6072_WHITE_CH_CAP / 100)
-        wire_pixels = _reverse_rgb_pixels(pixels_rgb)
+        wire_pixels = _reverse_rgb_pixels(pixels_rgb) if self.sku == "H6072" else pixels_rgb
         try:
             await self._lan.async_stream_h6072(
                 wire_pixels, ww=ww_pwm, cw=cw_pwm, lease_ms=lease

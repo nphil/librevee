@@ -21,6 +21,7 @@ CONF_FLASH_BACKUP_STATUS = "flash_backup_status"
 CONF_BOOT_GUARD_STATUS = "boot_guard_status"
 CONF_CONTROLLER_PATCH = "controller_patch"
 CONF_RF_EVENT = "rf_event"
+CONF_BUTTON_EVENT = "button_event"
 CONF_RF_REMOTE_KEY = "rf_remote_key"
 
 
@@ -41,13 +42,14 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_BOOT_GUARD_STATUS): _schema("mdi:shield-refresh-outline"),
         cv.Optional(CONF_CONTROLLER_PATCH): _schema("mdi:chip"),
         cv.Optional(CONF_RF_EVENT): _schema("mdi:remote", ENTITY_CATEGORY_NONE),
+        cv.Optional(CONF_BUTTON_EVENT): _schema("mdi:gesture-tap-button", ENTITY_CATEGORY_NONE),
         cv.Optional(CONF_RF_REMOTE_KEY): _schema("mdi:remote", ENTITY_CATEGORY_NONE),
     }
 )
 
 
 def _final_validate(config):
-    require_options(config, patched=(CONF_RF_EVENT, CONF_RF_REMOTE_KEY))
+    require_options(config, patched=(CONF_RF_EVENT, CONF_BUTTON_EVENT, CONF_RF_REMOTE_KEY))
     return config
 
 
@@ -67,6 +69,7 @@ async def to_code(config):
         (CONF_BOOT_GUARD_STATUS, "set_boot_guard_text_sensor"),
         (CONF_CONTROLLER_PATCH, "set_controller_patch_text_sensor"),
         (CONF_RF_EVENT, "set_rf_event_text_sensor"),
+        (CONF_BUTTON_EVENT, "set_button_event_text_sensor"),
         (CONF_RF_REMOTE_KEY, "set_rf_remote_key_text_sensor"),
     )
     for key, setter in mapping:

@@ -41,6 +41,13 @@ _CTRL_VER_RE = re.compile(
 
 H6072_RGB_BYTES = 132 * 3  # 396 bytes (132 x RGB)
 H6072_WHITE_CH_CAP = 2399
+H60B0_RING_BYTES = 8 * 3  # 24 bytes (8 x RGB side ring)
+H60B0_MOTOR_FREQ_MIN = 15
+H60B0_MOTOR_FREQ_MAX = 180
+H60B0_MOTOR_OSC_MIN_S = 3
+H60B0_MOTOR_OSC_MAX_S = 60
+H60B0_POWER_BUDGET_MIN = 100
+H60B0_POWER_BUDGET_MAX = 150
 
 
 def _import_aioesphomeapi() -> Any:
@@ -80,6 +87,7 @@ class EsphomeLampTransport:
         on_seen: Callable[[LanDevice], None] | None = None,
         on_pt_reply: Callable[[str], None] | None = None,
         on_rf_event: Callable[[dict[str, Any]], None] | None = None,
+        on_button_event: Callable[[dict[str, Any]], None] | None = None,
         on_microphone: Callable[[dict[str, Any]], None] | None = None,
         client_factory: Callable[..., Any] | None = None,
         reconnect_factory: Callable[..., Any] | None = None,
@@ -101,6 +109,7 @@ class EsphomeLampTransport:
         self._on_seen = on_seen
         self._on_pt_reply = on_pt_reply
         self._on_rf_event = on_rf_event
+        self._on_button_event = on_button_event
         self._on_microphone = on_microphone
         self._client_factory = client_factory
         self._reconnect_factory = reconnect_factory
@@ -112,8 +121,12 @@ class EsphomeLampTransport:
         self.last_command_at: float | None = None
         self.last_pt_reply: str | None = None
         self.controller_patched: bool = False
+        self.controller_patch_id: int | None = None
         self.controller_patch_caps: int = 0
         self.controller_num_pixels: int | None = None
+        self.live_zones_reported: bool = False
+        self.motor_state: dict[str, int] | None = None
+        self.power_budget_pct: int | None = None
         self.microphone_enabled: bool | None = None
         self.microphone_level: int | None = None
         self.microphone_peak: int | None = None
@@ -128,7 +141,7 @@ class EsphomeLampTransport:
         self._entity_keys: dict[int, str] = {}
         self._mic_switch_key: int | None = None
         self._mic_switch_device_id: int = 0
-        self._rf_event_primed: bool = False
+        self._rf_primed_keys: set[int] = set()
         self._last_rf_seq: int | None = None
         self._wifi_hw: str = ""
         self._wifi_sw: str = ""
@@ -165,8 +178,20 @@ class EsphomeLampTransport:
         return "lamp_stream_h6072" in self._services
 
     @property
+    def has_stream_h60b0(self) -> bool:
+        return "lamp_stream_h60b0" in self._services
+
+    @property
     def has_stream_stop(self) -> bool:
         return "lamp_stream_stop" in self._services
+
+    @property
+    def has_motor(self) -> bool:
+        return "lamp_motor" in self._services
+
+    @property
+    def has_power_budget(self) -> bool:
+        return "lamp_power_budget" in self._services
 
     def set_ip(self, ip: str) -> None:
         if ip == self._ip:
@@ -256,8 +281,9 @@ class EsphomeLampTransport:
         self._entity_keys.clear()
         self._mic_switch_key = None
         self._mic_switch_device_id = 0
-        self._rf_event_primed = False
+        self._rf_primed_keys.clear()
         self._last_rf_seq = None
+        self.live_zones_reported = False
         self.microphone_level = None
         self.microphone_peak = None
         self.microphone_beat = None
@@ -342,7 +368,7 @@ class EsphomeLampTransport:
         self._entity_keys = {}
         self._mic_switch_key = None
         self._mic_switch_device_id = 0
-        self._rf_event_primed = False
+        self._rf_primed_keys.clear()
         self._last_rf_seq = None
         for ent in entities:
             oid = str(getattr(ent, "object_id", "") or "").lower()
@@ -359,7 +385,12 @@ class EsphomeLampTransport:
                 self._entity_keys[key] = "device_id"
             elif oid.endswith("controller_link_ok"):
                 self._entity_keys[key] = "controller_link_ok"
-            elif oid.endswith("rf_event") or oid.endswith("rf_remote_event"):
+            elif (
+                oid.endswith("rf_event")
+                or oid.endswith("rf_remote_event")
+                or oid.endswith("button_rf_event")
+                or oid.endswith("button_event")
+            ):
                 self._entity_keys[key] = "rf_event"
             elif oid.endswith("microphone_level"):
                 self._entity_keys[key] = "microphone_level"
@@ -388,8 +419,9 @@ class EsphomeLampTransport:
         self._services.clear()
         self._mic_switch_key = None
         self._mic_switch_device_id = 0
-        self._rf_event_primed = False
+        self._rf_primed_keys.clear()
         self._last_rf_seq = None
+        self.live_zones_reported = False
         self.microphone_level = None
         self.microphone_peak = None
         self.microphone_beat = None
@@ -443,31 +475,61 @@ class EsphomeLampTransport:
             # ESPHome replays the last published text_sensor state on subscribe_states.
             # A missing/empty initial state simply primes the stream so the first real press fires;
             # a cached non-empty JSON state records its seq without firing a stale button press.
+            key_id = getattr(state, "key", -1)
             if missing or not isinstance(val, str) or not val:
-                self._rf_event_primed = True
+                self._rf_primed_keys.add(key_id)
                 return
             try:
                 ev = json.loads(val)
             except ValueError:
                 _LOGGER.debug("Ignoring malformed rf_event from %s: %r", self._ip, val)
-                self._rf_event_primed = True
+                self._rf_primed_keys.add(key_id)
                 return
             if not isinstance(ev, dict):
-                self._rf_event_primed = True
+                self._rf_primed_keys.add(key_id)
                 return
+            try:
+                seq = int(ev.get("seq") or 0)
+            except (TypeError, ValueError):
+                self._rf_primed_keys.add(key_id)
+                return
+            if key_id not in self._rf_primed_keys:
+                self._rf_primed_keys.add(key_id)
+                if seq > 0 and (self._last_rf_seq is None or seq > self._last_rf_seq):
+                    self._last_rf_seq = seq
+                return
+            if seq <= 0 or seq == self._last_rf_seq:
+                return
+            # H60B0 2-byte physical button event: {"button": "power", "event": "short", "btn_id": 1, "event_id": 1, "seq": N}
+            if "button" in ev and "event" in ev:
+                button = str(ev.get("button") or "").strip()
+                event = str(ev.get("event") or "").strip()
+                if not button or not event:
+                    return
+                try:
+                    btn_id = int(ev.get("btn_id") or 0)
+                    event_id = int(ev.get("event_id") or 0)
+                except (TypeError, ValueError):
+                    return
+                self._last_rf_seq = seq
+                if self._on_button_event is not None:
+                    self._on_button_event(
+                        {
+                            "button": button,
+                            "event": event,
+                            "btn_id": btn_id,
+                            "event_id": event_id,
+                            "seq": seq,
+                        }
+                    )
+                return
+            # H6072 1-byte RF remote key event: {"key": "power", "code": 7, "seq": N}
             key_name = str(ev.get("key") or "").strip()
             try:
                 code = int(ev.get("code") or 0)
-                seq = int(ev.get("seq") or 0)
             except (TypeError, ValueError):
-                self._rf_event_primed = True
                 return
-            if not self._rf_event_primed:
-                self._rf_event_primed = True
-                if seq > 0:
-                    self._last_rf_seq = seq
-                return
-            if not key_name or seq <= 0 or seq == self._last_rf_seq:
+            if not key_name:
                 return
             self._last_rf_seq = seq
             if self._on_rf_event is not None:
@@ -497,13 +559,66 @@ class EsphomeLampTransport:
                 except (TypeError, ValueError):
                     num_px = 0
                 self.controller_num_pixels = num_px if num_px > 0 else None
+                if "patch_id" in data and data.get("patch_id") is not None:
+                    try:
+                        self.controller_patch_id = int(data["patch_id"])
+                    except (TypeError, ValueError):
+                        self.controller_patch_id = None
+                else:
+                    self.controller_patch_id = None
+                raw_motor = data.get("motor")
+                if isinstance(raw_motor, dict):
+                    try:
+                        motor_clean = {
+                            "mode": int(raw_motor.get("mode", 0)),
+                            "freq_hz": int(raw_motor.get("freq_hz", 0)),
+                            "osc_period_s": int(raw_motor.get("osc_period_s", 6)),
+                            "dir": int(raw_motor.get("dir", 0)),
+                        }
+                    except (TypeError, ValueError):
+                        motor_clean = None
+                    if motor_clean is not None:
+                        self.motor_state = motor_clean
+                        data = {**data, "motor": motor_clean}
+                if "power_budget" in data and data.get("power_budget") is not None:
+                    try:
+                        pb = int(data["power_budget"])
+                    except (TypeError, ValueError):
+                        pb = 0
+                    if H60B0_POWER_BUDGET_MIN <= pb <= H60B0_POWER_BUDGET_MAX:
+                        self.power_budget_pct = pb
+                        data = {**data, "power_budget": pb}
+                elif "onOff" in data:
+                    self.power_budget_pct = None
             else:
+                self.controller_patch_id = None
                 self.controller_patch_caps = 0
                 self.controller_num_pixels = None
+                self.motor_state = None
+                self.power_budget_pct = None
                 self.microphone_enabled = None
                 self.microphone_level = None
                 self.microphone_peak = None
                 self.microphone_beat = None
+            raw_zones = data.get("zones")
+            if isinstance(raw_zones, dict):
+                try:
+                    zones_clean = {
+                        "ripple": bool(raw_zones.get("ripple", False)),
+                        "side": bool(raw_zones.get("side", False)),
+                        "bottom": bool(raw_zones.get("bottom", False)),
+                        "ripple_kelvin": int(raw_zones.get("ripple_kelvin") or 0),
+                        "ripple_speed": max(0, min(100, int(raw_zones.get("ripple_speed") or 0))),
+                        "bottom_kelvin": int(raw_zones.get("bottom_kelvin") or 0),
+                        "bottom_brightness": max(
+                            0, min(100, int(raw_zones.get("bottom_brightness") or 0))
+                        ),
+                    }
+                except (TypeError, ValueError):
+                    zones_clean = None
+                if zones_clean is not None:
+                    self.live_zones_reported = True
+                    data = {**data, "zones": zones_clean}
             # Firmware `state_json` emits flat `r`/`g`/`b`/`kelvin` fields; normalize into
             # the `devStatus` shape (`color: {r, g, b}`, `colorTemInKelvin`) expected by `LibreveeLamp`.
             if "color" not in data and any(k in data for k in ("r", "g", "b")):
@@ -770,6 +885,99 @@ class EsphomeLampTransport:
         if svc is None:
             raise RuntimeError("ESPHome firmware does not expose lamp_stream_stop")
         await client.execute_service(svc, {})
+        self.last_command_at = asyncio.get_running_loop().time()
+
+    async def async_stream_h60b0(
+        self,
+        ring_rgb: bytes,
+        ripple_rgb: tuple[int, int, int] = (0, 0, 0),
+        ripple_ww: int = 0,
+        ripple_cw: int = 0,
+        bottom_ww: int = 0,
+        bottom_cw: int = 0,
+        lease_ms: int = 300,
+    ) -> None:
+        """Send one H60B0 Patch 2 3-zone frame (8-LED ring + 5-ch ripple + bottom white) via `lamp_stream_h60b0`."""
+        if len(ring_rgb) != H60B0_RING_BYTES:
+            raise ValueError(
+                f"ring_rgb must be exactly {H60B0_RING_BYTES} bytes (got {len(ring_rgb)})"
+            )
+        if not isinstance(ripple_rgb, (list, tuple)) or len(ripple_rgb) != 3:
+            raise ValueError("ripple_rgb must be a 3-item (r, g, b) sequence")
+        rr, rg, rb = int(ripple_rgb[0]), int(ripple_rgb[1]), int(ripple_rgb[2])
+        r_ww, r_cw = int(ripple_ww), int(ripple_cw)
+        b_ww, b_cw = int(bottom_ww), int(bottom_cw)
+        lease_i = int(lease_ms)
+        if any(not (0 <= v <= 255) for v in (rr, rg, rb, r_ww, r_cw, b_ww, b_cw)):
+            raise ValueError("H60B0 ripple and white channels must be in 0..255")
+        if not (-1 <= lease_i <= 1000):
+            raise ValueError("lease_ms must be in -1..1000")
+        client = self._client
+        svc = self._services.get("lamp_stream_h60b0")
+        if not self.connected or client is None:
+            raise RuntimeError("ESPHome lamp is not connected")
+        if svc is None:
+            raise RuntimeError("ESPHome firmware does not expose lamp_stream_h60b0")
+        pixels_b64 = base64.b64encode(ring_rgb).decode("ascii")
+        await client.execute_service(
+            svc,
+            {
+                "pixels_b64": pixels_b64,
+                "ripple_r": rr,
+                "ripple_g": rg,
+                "ripple_b": rb,
+                "ripple_ww": r_ww,
+                "ripple_cw": r_cw,
+                "bottom_ww": b_ww,
+                "bottom_cw": b_cw,
+                "lease_ms": lease_i,
+            },
+        )
+        self.last_command_at = asyncio.get_running_loop().time()
+
+    async def async_set_motor(
+        self, mode: int, freq_hz: int, osc_period_s: int = 6
+    ) -> None:
+        """Send an H60B0 Patch 2 `E6` ripple motor command via ESPHome `lamp_motor`."""
+        mode_i = int(mode)
+        freq_i = int(freq_hz)
+        osc_i = int(osc_period_s)
+        if mode_i not in (0, 1, 2, 3):
+            raise ValueError("motor mode must be 0..3")
+        if freq_i != 0 and not (H60B0_MOTOR_FREQ_MIN <= freq_i <= H60B0_MOTOR_FREQ_MAX):
+            raise ValueError(
+                f"freq_hz must be 0 or in {H60B0_MOTOR_FREQ_MIN}..{H60B0_MOTOR_FREQ_MAX}"
+            )
+        if osc_i != 0 and not (H60B0_MOTOR_OSC_MIN_S <= osc_i <= H60B0_MOTOR_OSC_MAX_S):
+            raise ValueError(
+                f"osc_period_s must be 0 or in {H60B0_MOTOR_OSC_MIN_S}..{H60B0_MOTOR_OSC_MAX_S}"
+            )
+        client = self._client
+        svc = self._services.get("lamp_motor")
+        if not self.connected or client is None:
+            raise RuntimeError("ESPHome lamp is not connected")
+        if svc is None:
+            raise RuntimeError("ESPHome firmware does not expose lamp_motor")
+        await client.execute_service(
+            svc,
+            {"mode": mode_i, "freq_hz": freq_i, "osc_period_s": osc_i},
+        )
+        self.last_command_at = asyncio.get_running_loop().time()
+
+    async def async_set_power_budget(self, percent: int) -> None:
+        """Send an H60B0 Patch 2 `E7` opt-in combined power budget via ESPHome `lamp_power_budget`."""
+        pct_i = int(percent)
+        if not (H60B0_POWER_BUDGET_MIN <= pct_i <= H60B0_POWER_BUDGET_MAX):
+            raise ValueError(
+                f"percent must be in {H60B0_POWER_BUDGET_MIN}..{H60B0_POWER_BUDGET_MAX}"
+            )
+        client = self._client
+        svc = self._services.get("lamp_power_budget")
+        if not self.connected or client is None:
+            raise RuntimeError("ESPHome lamp is not connected")
+        if svc is None:
+            raise RuntimeError("ESPHome firmware does not expose lamp_power_budget")
+        await client.execute_service(svc, {"percent": pct_i})
         self.last_command_at = asyncio.get_running_loop().time()
 
 

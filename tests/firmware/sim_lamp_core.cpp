@@ -445,8 +445,29 @@ int main(int argc, char **argv) {
     bool patched = argc >= 3 && atoi(argv[2]) != 0;
     uint8_t caps = argc >= 4 ? static_cast<uint8_t>(atoi(argv[3])) : 0;
     uint8_t px = argc >= 5 ? static_cast<uint8_t>(atoi(argv[4])) : 0;
-    char jbuf[512];
-    format_state_json(jbuf, sizeof(jbuf), st, "uwEAsgAI", patched, caps, px);
+    Zones z;
+    if (argc >= 6 && atoi(argv[5]) != 0) {
+      z.valid = true;
+      z.master = true;
+      z.ripple = true;
+      z.side = false;
+      z.bottom = true;
+      z.ripple_kelvin = 2700;
+      z.ripple_speed = 50;
+      z.bottom_kelvin = 4000;
+      z.bottom_brightness = 70;
+    }
+    MotorState m;
+    if (argc >= 7 && atoi(argv[6]) != 0) {
+      m.valid = true;
+      m.mode = 3;
+      m.freq_hz = 90;
+      m.osc_period_s = 12;
+      m.dir = 1;
+    }
+    uint8_t budget = argc >= 8 ? static_cast<uint8_t>(atoi(argv[7])) : 0;
+    char jbuf[640];
+    format_state_json(jbuf, sizeof(jbuf), st, "uwEAsgAI", patched, caps, px, &z, &m, budget);
     printf("%s\n", jbuf);
   } else if (mode == "ptreply" && argc >= 3) {
     std::vector<uint8_t> raw = from_hex(argv[2]);
@@ -596,6 +617,190 @@ int main(int argc, char **argv) {
       } else if (cmd == "bforce") {
         bool need = baud.force_base(now);
         printf("bforce apply=%d cur=%u\n", need ? 1 : 0, baud.current_baud());
+      }
+    }
+  } else if (mode == "h60b0patch") {
+    // Scripted harness for H60B0 Patch 2: 35-byte E0 V2 builder/planner (with 24 W cap + opt-in
+    // E7 100..150% budget), 1..9-point Razer mapping, E6 ripple motor control, and 2-byte E5 buttons.
+    PatchGate gate;
+    StreamPlanner planner;
+    uint32_t now = 0;
+    uint32_t btn_seq = 0;
+    bool ready = true;
+    static const char *const SUBMIT[] = {"ACCEPTED", "NOT_PATCHED", "NOT_READY"};
+    std::istringstream lines(input);
+    std::string line;
+    while (std::getline(lines, line)) {
+      std::istringstream words(line);
+      std::string cmd;
+      words >> cmd;
+      if (cmd.empty())
+        continue;
+      if (cmd == "t") {
+        words >> now;
+      } else if (cmd == "restart") {
+        gate.restart(now);
+      } else if (cmd == "reset") {
+        gate.reset();
+        planner.reset();
+      } else if (cmd == "probe") {
+        gate.probe_due(now);
+      } else if (cmd == "e3") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        printf("e3 %s\n", gate.on_probe_reply(b.data(), b.size()) ? "accepted" : "refused");
+      } else if (cmd == "ready") {
+        int r = 1;
+        words >> r;
+        ready = r != 0;
+      } else if (cmd == "lease") {
+        unsigned l = 300;
+        words >> l;
+        planner.set_lease(static_cast<uint16_t>(l));
+      } else if (cmd == "budget_set") {
+        unsigned pct = 100;
+        words >> pct;
+        planner.set_power_budget_pct(static_cast<uint8_t>(pct));
+      } else if (cmd == "build_v2") {
+        unsigned rr = 0, rg = 0, rb = 0, rip_r = 0, rip_g = 0, rip_b = 0, rip_ww = 0, rip_cw = 0;
+        unsigned bot_ww = 0, bot_cw = 0, seq = 0, lease = 300, budget = 100;
+        words >> rr >> rg >> rb >> rip_r >> rip_g >> rip_b >> rip_ww >> rip_cw >> bot_ww >> bot_cw >> seq >> lease >>
+            budget;
+        H60B0StreamFrameV2 f;
+        for (size_t i = 0; i < H60B0_NUM_PIXELS; i++) {
+          f.ring[i * 3] = static_cast<uint8_t>(rr);
+          f.ring[i * 3 + 1] = static_cast<uint8_t>(rg);
+          f.ring[i * 3 + 2] = static_cast<uint8_t>(rb);
+        }
+        f.ripple_r = static_cast<uint8_t>(rip_r);
+        f.ripple_g = static_cast<uint8_t>(rip_g);
+        f.ripple_b = static_cast<uint8_t>(rip_b);
+        f.ripple_ww = static_cast<uint8_t>(rip_ww);
+        f.ripple_cw = static_cast<uint8_t>(rip_cw);
+        f.bottom_ww = static_cast<uint8_t>(bot_ww);
+        f.bottom_cw = static_cast<uint8_t>(bot_cw);
+        std::vector<uint8_t> out;
+        if (build_h60b0_stream_v2_payload(gate, f, static_cast<uint16_t>(seq), static_cast<uint16_t>(lease), out,
+                                          static_cast<uint8_t>(budget))) {
+          printf("e0 ");
+          print_hex(out.data(), out.size());
+          printf("\n");
+        } else {
+          printf("e0 refused\n");
+        }
+      } else if (cmd == "submit_v2") {
+        unsigned rr = 0, rg = 0, rb = 0, rip_r = 0, rip_g = 0, rip_b = 0, rip_ww = 0, rip_cw = 0;
+        unsigned bot_ww = 0, bot_cw = 0, lease_ov = 0;
+        words >> rr >> rg >> rb >> rip_r >> rip_g >> rip_b >> rip_ww >> rip_cw >> bot_ww >> bot_cw >> lease_ov;
+        H60B0StreamFrameV2 f;
+        for (size_t i = 0; i < H60B0_NUM_PIXELS; i++) {
+          f.ring[i * 3] = static_cast<uint8_t>(rr);
+          f.ring[i * 3 + 1] = static_cast<uint8_t>(rg);
+          f.ring[i * 3 + 2] = static_cast<uint8_t>(rb);
+        }
+        f.ripple_r = static_cast<uint8_t>(rip_r);
+        f.ripple_g = static_cast<uint8_t>(rip_g);
+        f.ripple_b = static_cast<uint8_t>(rip_b);
+        f.ripple_ww = static_cast<uint8_t>(rip_ww);
+        f.ripple_cw = static_cast<uint8_t>(rip_cw);
+        f.bottom_ww = static_cast<uint8_t>(bot_ww);
+        f.bottom_cw = static_cast<uint8_t>(bot_cw);
+        printf("submit %s\n",
+               SUBMIT[static_cast<int>(planner.submit_v2(gate, ready, f, static_cast<uint16_t>(lease_ov)))]);
+      } else if (cmd == "submit_legacy") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        StreamFrame f;
+        if (b.size() == 28) {
+          memcpy(f.ring, b.data(), 24);
+          f.ripple_a = b[24];
+          f.ripple_b = b[25];
+          f.warm = b[26];
+          f.cold = b[27];
+          printf("submit %s\n", SUBMIT[static_cast<int>(planner.submit(gate, ready, f))]);
+        } else {
+          printf("submit invalid\n");
+        }
+      } else if (cmd == "razer_v2") {
+        std::string hex;
+        words >> hex;
+        auto pkt = from_hex(hex);
+        H60B0StreamFrameV2 f;
+        if (!razer_to_h60b0_stream_v2(pkt.data(), pkt.size(), PROFILE_H60B0, f)) {
+          printf("razer invalid\n");
+        } else {
+          printf("v2 ");
+          print_hex(f.ring, sizeof(f.ring));
+          printf(" %02X%02X%02X\n", f.ripple_r, f.ripple_g, f.ripple_b);
+          printf("submit %s\n", SUBMIT[static_cast<int>(planner.submit_v2(gate, ready, f))]);
+        }
+      } else if (cmd == "stop") {
+        planner.stop();
+      } else if (cmd == "poll") {
+        std::vector<uint8_t> out;
+        if (planner.poll(gate, now, out)) {
+          printf("e0 ");
+          print_hex(out.data(), out.size());
+          printf("\n");
+        } else {
+          printf("e0 none\n");
+        }
+      } else if (cmd == "motor_build") {
+        int32_t m = 0, hz = 0, osc = 0;
+        words >> m >> hz >> osc;
+        std::vector<uint8_t> out;
+        if (build_motor_payload(gate, m, hz, osc, out)) {
+          printf("e6 ");
+          print_hex(out.data(), out.size());
+          printf("\n");
+        } else {
+          printf("e6 refused\n");
+        }
+      } else if (cmd == "motor_rx") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        MotorState m;
+        if (decode_motor_reply(gate, b.data(), b.size(), m))
+          printf("motor %u %u %u %u\n", m.mode, m.freq_hz, m.osc_period_s, m.dir);
+        else
+          printf("motor refused\n");
+      } else if (cmd == "budget_build") {
+        int32_t pct = 0;
+        words >> pct;
+        std::vector<uint8_t> out;
+        if (build_power_budget_payload(gate, pct, out)) {
+          printf("e7 ");
+          print_hex(out.data(), out.size());
+          printf("\n");
+        } else {
+          printf("e7 refused\n");
+        }
+      } else if (cmd == "budget_rx") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        uint8_t pct = 0;
+        if (decode_power_budget_reply(gate, b.data(), b.size(), pct)) {
+          planner.set_power_budget_pct(pct);
+          printf("budget %u\n", pct);
+        } else {
+          printf("budget refused\n");
+        }
+      } else if (cmd == "btn_e5") {
+        std::string hex;
+        words >> hex;
+        auto b = from_hex(hex);
+        ButtonEvent ev;
+        if (decode_button_event(gate, b.data(), b.size(), btn_seq, ev)) {
+          char jbuf[128];
+          format_button_event_json(jbuf, sizeof(jbuf), ev);
+          printf("btn %s\n", jbuf);
+        } else {
+          printf("btn refused\n");
+        }
       }
     }
   } else {

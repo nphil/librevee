@@ -13,12 +13,24 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
 from . import AiSettings
-from ..spec import ENERGIES, HD_MODEL_MOTIONS, LAYOUTS, MIN_BRIGHTNESS
+from ..spec import (
+    ENERGIES,
+    H60B0_HD_MIN_BRIGHTNESS,
+    HD_MODEL_MOTIONS,
+    LAYOUTS,
+    MIN_BRIGHTNESS,
+    MOTOR_FREQ_MAX,
+    MOTOR_MODES,
+    MOTOR_OSC_DEFAULT_S,
+    MOTOR_OSC_MAX_S,
+    MOTOR_OSC_MIN_S,
+)
 from .base import Completion, Provider, ProviderError
 
 
-def _structure(*, hd: bool = False) -> vol.Schema:
+def _structure(*, hd: bool = False, h60b0: bool = False) -> vol.Schema:
     text = selector.TextSelector()
+    min_bri = H60B0_HD_MIN_BRIGHTNESS if (hd and h60b0) else MIN_BRIGHTNESS
     fields: dict[Any, Any] = {
         vol.Required("name", description="A short name, 2 to 4 words"): text,
         vol.Required("reason", description="One short sentence, at most 90 characters"): text,
@@ -42,7 +54,7 @@ def _structure(*, hd: bool = False) -> vol.Schema:
             else text
         ),
         vol.Required("brightness_pct"): selector.NumberSelector(
-            selector.NumberSelectorConfig(min=MIN_BRIGHTNESS, max=100)
+            selector.NumberSelectorConfig(min=min_bri, max=100)
         ),
     }
     if hd:
@@ -56,6 +68,32 @@ def _structure(*, hd: bool = False) -> vol.Schema:
                 ),
             }
         )
+        if h60b0:
+            fields[vol.Optional("ripple_white_blend")] = vol.Schema(
+                {
+                    vol.Optional("warm_white", default=0): selector.NumberSelector(
+                        selector.NumberSelectorConfig(min=0, max=100)
+                    ),
+                    vol.Optional("cold_white", default=0): selector.NumberSelector(
+                        selector.NumberSelectorConfig(min=0, max=100)
+                    ),
+                }
+            )
+            fields[vol.Optional("motor")] = vol.Schema(
+                {
+                    vol.Optional("mode", default="stock"): selector.SelectSelector(
+                        selector.SelectSelectorConfig(options=list(MOTOR_MODES))
+                    ),
+                    vol.Optional("freq_hz", default=0): selector.NumberSelector(
+                        selector.NumberSelectorConfig(min=0, max=MOTOR_FREQ_MAX)
+                    ),
+                    vol.Optional(
+                        "osc_period_s", default=MOTOR_OSC_DEFAULT_S
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(min=MOTOR_OSC_MIN_S, max=MOTOR_OSC_MAX_S)
+                    ),
+                }
+            )
         fields[vol.Optional("stops")] = selector.ObjectSelector()
         fields[vol.Optional("smooth")] = selector.BooleanSelector()
     return vol.Schema(fields)
@@ -87,7 +125,9 @@ class HaAiTaskProvider(Provider):
         instructions = "\n\n".join(m["content"] for m in messages if m["role"] in ("system",)) + (
             "\n\n" + messages[-1]["content"]
         )
-        hd = isinstance(schema, dict) and "white_blend" in (schema.get("properties") or {})
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        hd = isinstance(props, dict) and "white_blend" in props
+        h60b0 = isinstance(props, dict) and ("motor" in props or "ripple_white_blend" in props)
         started = time.monotonic()
         try:
             async with asyncio.timeout(self._s.timeout):
@@ -96,7 +136,7 @@ class HaAiTaskProvider(Provider):
                     task_name="Librevee look",
                     entity_id=self._s.entity_id or None,
                     instructions=instructions,
-                    structure=_structure(hd=hd),
+                    structure=_structure(hd=hd, h60b0=h60b0),
                 )
         except TimeoutError as err:
             raise ProviderError("ai_timeout", "the AI task took too long") from err

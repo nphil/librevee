@@ -58,27 +58,95 @@ logger:
 api:
   encryption:
     key: !secret api_encryption_key
-  # Direct frames to a patched controller, for effects that run in Home Assistant. A frame needs
-  # the Uplighter on and the controller to have answered E3; otherwise it is refused (and logged).
-  # At most 50 frames a second are sent; the lamp returns to its own effect 300 ms after the last.
+  # Encrypted native ESPHome control actions used by the Librevee HA integration (and automations).
   actions:
-    - action: lamp_stream
+    - action: lamp_turn
       variables:
-        ring: int[]  # 24 values: ring pixel 1..8 as R, G, B
-        ripple_a: int
-        ripple_b: int
-        warm: int
-        cold: int
+        power: bool
       then:
-        - librevee_lamp.stream:
-            ring: !lambda 'return ring;'
-            ripple_a: !lambda 'return ripple_a;'
+        - librevee_lamp.turn:
+            power: !lambda 'return power;'
+    - action: lamp_brightness
+      variables:
+        value: int
+      then:
+        - librevee_lamp.brightness:
+            value: !lambda 'return value;'
+    - action: lamp_colorwc
+      variables:
+        r: int
+        g: int
+        b: int
+        kelvin: int
+      then:
+        - librevee_lamp.colorwc:
+            r: !lambda 'return r;'
+            g: !lambda 'return g;'
+            b: !lambda 'return b;'
+            kelvin: !lambda 'return kelvin;'
+    - action: lamp_pt_real
+      variables:
+        commands: string[]
+      then:
+        - librevee_lamp.pt_real:
+            commands: !lambda 'return commands;'
+    - action: lamp_razer
+      variables:
+        pt: string
+      then:
+        - librevee_lamp.razer:
+            pt: !lambda 'return pt;'
+    - action: lamp_request_state
+      then:
+        - librevee_lamp.request_state:
+    # Patched H60B0 controller (Patch 2, patch_id >= 4): direct 35-byte E0 frames (8-LED side ring +
+    # PC6 ripple RGB + PB7/PB6 ripple warm/cold white + PD1/PD0 bottom warm/cold white, 24 W safety
+    # capped). Refused on stock controllers.
+    - action: lamp_stream_h60b0
+      variables:
+        pixels_b64: string  # base64 of 24 bytes (8 x RGB side ring)
+        ripple_r: int       # PC6 ripple red 0..255
+        ripple_g: int       # PC6 ripple green 0..255
+        ripple_b: int       # PC6 ripple blue 0..255
+        ripple_ww: int      # PB7/PWM3 ripple warm white 0..255
+        ripple_cw: int      # PB6/PWM2 ripple cold white 0..255
+        bottom_ww: int      # PD1/PWM1 bottom warm white 0..255
+        bottom_cw: int      # PD0/PWM0 bottom cold white 0..255
+        lease_ms: int       # 1..1000 ms (0 stops stream, -1 uses default stream_lease)
+      then:
+        - librevee_lamp.stream_h60b0:
+            pixels_b64: !lambda 'return pixels_b64;'
+            ripple_r: !lambda 'return ripple_r;'
+            ripple_g: !lambda 'return ripple_g;'
             ripple_b: !lambda 'return ripple_b;'
-            warm: !lambda 'return warm;'
-            cold: !lambda 'return cold;'
+            ripple_ww: !lambda 'return ripple_ww;'
+            ripple_cw: !lambda 'return ripple_cw;'
+            bottom_ww: !lambda 'return bottom_ww;'
+            bottom_cw: !lambda 'return bottom_cw;'
+            lease_ms: !lambda 'return lease_ms;'
     - action: lamp_stream_stop
       then:
         - librevee_lamp.stream_stop:
+    # Patched H60B0 controller (Patch 2, E6): live ripple motor direction, speed and oscillation.
+    # Refused automatically on stock controllers.
+    - action: lamp_motor
+      variables:
+        mode: int          # 0=stock, 1=fwd, 2=rev, 3=oscillate
+        freq_hz: int       # 0=stop, or 15..180 Hz
+        osc_period_s: int  # 3..60 s (oscillate mode)
+      then:
+        - librevee_lamp.set_motor:
+            mode: !lambda 'return mode;'
+            freq_hz: !lambda 'return freq_hz;'
+            osc_period_s: !lambda 'return osc_period_s;'
+    # Patched H60B0 controller (Patch 2, E7): opt-in combined 3-zone power budget (100..150% for a
+    # higher-rated 24 V PSU; boot default is always 100%, per-zone limits stay strictly <= 100%).
+    - action: lamp_power_budget
+      variables:
+        percent: int       # 100..150
+      then:
+        - librevee_lamp.set_power_budget:
+            percent: !lambda 'return percent;'
 
 ota:
   - platform: esphome
@@ -126,17 +194,24 @@ librevee_lamp:
   answer_requests: true
   log_payloads: false
   state_poll_interval: 0s
-  # Stage 2: the Govee LAN API (UDP 4001/4002) so the Librevee integration works as with the
-  # stock firmware. Off until the stage 1 behaviour has been checked on the lamp.
-  lan_api: false
-  # Patched controller (docs/devices/custom-controller-firmware.md): send E3 once when the
-  # controller link comes up. Only a controller that answers protocol 2 or newer ever gets direct
-  # frames (E0) or the microphone request (E2). A stock controller is sent the E3 and nothing else
-  # from the E range; set false to send nothing at all.
+  # Stage 2: low-latency Govee LAN UDP API (uses LwIP fast-select socket wake, ~2–5 ms).
+  #   off / false  : disabled (recommended for initial Stage 1 flash + 4 MB backup)
+  #   stream_only  : keeps UDP discovery, status and fast Razer streaming open while blocking
+  #                  unauthenticated UDP power/colour/ptReal writes (pair with ESPHome HA backend)
+  #   full / true  : full Govee LAN UDP compatibility
+  lan_api: off
+  # Patched controller (docs/devices/custom-controller-firmware.md): send E3 at link-up. Only a
+  # controller that answers protocol >= 2 ever gets E0/E1/E2/E4/E6/E7 commands. Safe on stock
+  # controllers (drops unknown E3 silently; declares stock after 5 s).
   probe_patched_controller: true
-  # With a patched controller, LAN razer packets drive the ring through direct frames.
+  # On a patched H60B0 controller, LAN Razer packets (1..9 points) drive the 8-LED ring + PC6
+  # ripple RGB directly through E0 frames.
   razer_direct: true
   stream_lease: 300ms
+  # Optional on-demand UART0 fast baud during active E0 streaming (E4). Stays at 115200 while idle
+  # and auto-reverts to 115200 after 500 ms idle, 1500 ms Wi-Fi RX silence, or 2000 ms controller
+  # revert. Strictly gated on E3 cap.
+  fast_baud: 460800
   # First-boot flash backup (the whole 4 MB chip, read-only). Press "Start flash backup" in
   # Home Assistant, then download twice and compare:
   #   curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
@@ -144,13 +219,37 @@ librevee_lamp:
     token: !secret h60b0_backup_token
     port: 8099
     window: 10min
-  # Boot guard, OFF by default: after 12 boots in a row that never ran healthy for 2 minutes it
-  # clears one bit in THIS slot's image header so the lamp restarts into the stock firmware.
-  # Only works while the stock image is still in the other slot (the first ESPHome install).
+  # Boot guard, OFF by default until the real 4 MB flash backup confirms the ROM partition table.
   # Read docs/devices/esphome-lamps.md "Boot guard" before turning it on.
   # boot_guard:
   #   max_failed_boots: 12
   #   confirm_after: 2min
+  #   require_wifi: true
+  #   preserve_fallback_on_ota: true
+
+# Optional standalone ESPHome light (uncomment ONLY if you are NOT using the Librevee custom
+# Home Assistant integration, to avoid duplicate light/zone entities in Home Assistant; also
+# uncomment the zone/gradient switches under `switch:` below for standalone mode):
+# light:
+#   - platform: librevee_lamp
+#     librevee_lamp_id: lamp_hub
+#     name: "Uplighter"
+
+switch:
+  - platform: librevee_lamp
+    librevee_lamp_id: lamp_hub
+    # Opt-in microphone reports from a patched H60B0 controller (off at every boot; inert on stock).
+    microphone:
+      name: "Microphone"
+    # Uncomment for standalone mode (no custom HA integration; avoids duplicating HA zone lights):
+    # zone_ripple:
+    #   name: "Ripple"
+    # zone_side:
+    #   name: "Side Light"
+    # zone_bottom:
+    #   name: "Bottom Light"
+    # gradient:
+    #   name: "Blend Segments"
 
 binary_sensor:
   - platform: librevee_lamp
@@ -164,27 +263,19 @@ binary_sensor:
 sensor:
   - platform: librevee_lamp
     librevee_lamp_id: lamp_hub
-    # Raw controller units 0-255, reported by the controller while the Microphone switch is on
-    # and a music scene is running.
+    # Raw controller units 0-255, reported by the controller while the Microphone switch is on.
     microphone_level:
       name: "Microphone Level"
     microphone_peak:
       name: "Microphone Peak"
-
-switch:
-  - platform: librevee_lamp
-    librevee_lamp_id: lamp_hub
-    # Zones as the lamp reports them. The lamp lights at most two of the three; switching one on
-    # can switch another off, and the switches follow the lamp's report.
-    zone_ripple:
-      name: "Ripple"
-    zone_side:
-      name: "Side Light"
-    zone_bottom:
-      name: "Bottom Light"
-    # Asks a patched controller for microphone reports. Does nothing on a stock controller.
-    microphone:
-      name: "Microphone"
+  - platform: wifi_signal
+    name: "Wi-Fi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+    entity_category: diagnostic
 
 text_sensor:
   - platform: librevee_lamp
@@ -196,16 +287,34 @@ text_sensor:
       disabled_by_default: true
     reported_light_state:
       name: "Reported Light State"
+    state_json:
+      name: "Lamp State JSON"
+    pt_reply:
+      name: "Controller PT Reply"
     link_stats:
       name: "Controller Link Stats"
     flash_backup_status:
       name: "Flash Backup Status"
-    # not probed / probing / stock controller / patched controller (protocol, capabilities, lease cap)
+    # Uncomment once boot_guard: is verified and enabled:
+    # boot_guard_status:
+    #   name: "Boot Guard Status"
     controller_patch:
       name: "Controller Patch"
+    rf_event:
+      name: "Button RF Event"
 
 button:
   - platform: librevee_lamp
     librevee_lamp_id: lamp_hub
     start_flash_backup:
       name: "Start Flash Backup"
+    # Uncomment once boot_guard: is verified and enabled:
+    # rollback_to_stock:
+    #   name: "Roll Back to Previous Firmware"
+    #   disabled_by_default: true
+  - platform: restart
+    name: "Restart"
+    entity_category: diagnostic
+  - platform: safe_mode
+    name: "Restart (Safe Mode)"
+    entity_category: diagnostic

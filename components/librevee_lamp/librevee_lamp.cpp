@@ -265,6 +265,8 @@ void LibreveeLamp::on_identity_(const uint8_t *p, size_t len) {
       this->planner_.reset();
       this->h6072_planner_.reset();
       this->mic_.reset();
+      this->motor_ = core::MotorState{};
+      this->power_budget_ = 0;
       if (this->baud_.force_base(millis()))
         this->apply_uart_baud_(core::BaudManager::BASE_BAUD);
       ESP_LOGE(TAG, "Controller identity changed; LAN writes stay blocked until reboot");
@@ -295,6 +297,10 @@ void LibreveeLamp::on_state_(uint8_t cmd, const uint8_t *p, size_t len, uint32_t
     if (!this->light_.on) {
       this->planner_.stop();
       this->h6072_planner_.stop();
+      if (this->motor_.valid && this->motor_.mode != 0) {
+        this->motor_.mode = 0;
+        this->motor_.freq_hz = 0;
+      }
     }
     if (cmd == core::RX_STATE && this->profile_->zones)
       this->on_zones_(p, len);
@@ -678,6 +684,12 @@ void LibreveeLamp::lan_handle_(const uint8_t *data, size_t len, const struct soc
         return;
       }
       bool razer = req.cmd == LanCmd::RAZER;
+      if (req.cmd == LanCmd::TURN && req.value == 0 && this->motor_.valid && this->motor_.mode != 0) {
+        this->motor_.mode = 0;
+        this->motor_.freq_hz = 0;
+        if (this->light_.valid)
+          this->publish_light_();
+      }
       for (auto &f : frames) {
         if (razer) {
           // B1 data[0] is the stream enable flag; any razer packet refreshes the lease.
@@ -730,9 +742,9 @@ void LibreveeLamp::publish_light_() {
     static const uint8_t FALLBACK[] = {0xBB, 0x01, 0x00, 0xB2, 0x00, 0x08};
     std::string pt = core::base64_encode(this->pt_blob_.empty() ? FALLBACK : this->pt_blob_.data(),
                                          this->pt_blob_.empty() ? sizeof(FALLBACK) : this->pt_blob_.size());
-    char jbuf[512];
+    char jbuf[640];
     size_t n = core::format_state_json(jbuf, sizeof(jbuf), this->light_, pt, this->gate_.patched(), this->gate_.caps(),
-                                       this->gate_.num_pixels());
+                                       this->gate_.num_pixels(), &this->zones_, &this->motor_, this->power_budget_);
     if (n != 0 && this->last_state_json_ != jbuf) {
       this->last_state_json_.assign(jbuf, n);
       this->state_json_ts_->publish_state(this->last_state_json_);
@@ -782,6 +794,12 @@ bool LibreveeLamp::send_turn(bool on) {
     return false;
   }
   this->queue_(core::TX_TURN, {static_cast<uint8_t>(on ? 1 : 0)});
+  if (!on && this->motor_.valid && this->motor_.mode != 0) {
+    this->motor_.mode = 0;
+    this->motor_.freq_hz = 0;
+    if (this->light_.valid)
+      this->publish_light_();
+  }
   return true;
 }
 
@@ -924,6 +942,8 @@ void LibreveeLamp::on_link_change_(bool ok, uint32_t now) {
   this->planner_.reset();
   this->h6072_planner_.reset();
   this->mic_.reset();
+  this->motor_ = core::MotorState{};
+  this->power_budget_ = 0;
   if (!ok && this->baud_.force_base(now))
     this->apply_uart_baud_(core::BaudManager::BASE_BAUD);
   if (ok)
@@ -940,7 +960,8 @@ void LibreveeLamp::run_patch_(uint32_t now) {
     this->queue_(core::TXRX_E_PROBE, {});
   }
   std::vector<uint8_t> payload;
-  bool want_fast = this->is_h6072_stream_() && this->h6072_planner_.active_or_pending();
+  bool want_fast = (this->is_h6072_stream_() && this->h6072_planner_.active_or_pending()) ||
+                   (this->is_h60b0_v2_stream_() && this->planner_.active_or_pending());
   switch (this->baud_.poll(this->gate_, now, want_fast, payload)) {
     case core::BaudManager::Action::SEND_E4:
       if (!this->queue_(core::TXRX_E_BAUD, std::move(payload), false, true)) {
@@ -1033,11 +1054,49 @@ bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len, ui
       return true;
     }
     case core::RX_E_RF_KEY: {
-      core::RfKeyEvent ev;
-      if (core::decode_rf_key(this->gate_, p, len, this->rf_seq_, ev)) {
-        // Controller already released any active E0 lease when an RF remote key was pressed.
-        this->h6072_planner_.on_controller_released();
-        this->publish_rf_event_(ev);
+      if (len == 1) {
+        core::RfKeyEvent ev;
+        if (core::decode_rf_key(this->gate_, p, len, this->rf_seq_, ev)) {
+          // Controller already released any active E0 lease when an RF remote key was pressed.
+          this->h6072_planner_.on_controller_released();
+          this->publish_rf_event_(ev);
+        } else {
+          this->stats_.rx_ignored++;
+        }
+      } else if (len == 2) {
+        core::ButtonEvent ev;
+        if (core::decode_button_event(this->gate_, p, len, this->rf_seq_, ev)) {
+          // Controller already released any active E0 lease when a physical button was pressed.
+          this->planner_.on_controller_released();
+          this->publish_button_event_(ev);
+        } else {
+          this->stats_.rx_ignored++;
+        }
+      } else {
+        this->stats_.rx_ignored++;
+      }
+      return true;
+    }
+    case core::TXRX_E_MOTOR: {
+      core::MotorState m;
+      if (core::decode_motor_reply(this->gate_, p, len, m)) {
+        this->motor_ = m;
+        ESP_LOGI(TAG, "Ripple motor: mode %u freq %u Hz osc %u s dir %u", m.mode, m.freq_hz, m.osc_period_s, m.dir);
+        if (this->light_.valid)
+          this->publish_light_();
+      } else {
+        this->stats_.rx_ignored++;
+      }
+      return true;
+    }
+    case core::TXRX_E_POWER_BUDGET: {
+      uint8_t pct = 0;
+      if (core::decode_power_budget_reply(this->gate_, p, len, pct)) {
+        this->power_budget_ = pct;
+        this->planner_.set_power_budget_pct(pct);
+        ESP_LOGI(TAG, "Combined 3-zone power budget confirmed: %u%%", pct);
+        if (this->light_.valid)
+          this->publish_light_();
       } else {
         this->stats_.rx_ignored++;
       }
@@ -1056,6 +1115,25 @@ void LibreveeLamp::publish_rf_event_(const core::RfKeyEvent &ev) {
     char jbuf[96];
     if (core::format_rf_event_json(jbuf, sizeof(jbuf), ev) != 0)
       this->rf_event_ts_->publish_state(jbuf);
+  }
+}
+
+void LibreveeLamp::publish_button_event_(const core::ButtonEvent &ev) {
+  ESP_LOGI(TAG, "Physical button: %s %s (btn=%u evt=%u seq %" PRIu32 ")", ev.button, ev.event, ev.btn_id, ev.event_id,
+           ev.seq);
+  if (this->rf_key_ts_ != nullptr) {
+    char label[40];
+    snprintf(label, sizeof(label), "%s_%s", ev.button, ev.event);
+    this->rf_key_ts_->publish_state(label);
+  }
+  if (this->rf_event_ts_ != nullptr || this->button_event_ts_ != nullptr) {
+    char jbuf[128];
+    if (core::format_button_event_json(jbuf, sizeof(jbuf), ev) != 0) {
+      if (this->rf_event_ts_ != nullptr)
+        this->rf_event_ts_->publish_state(jbuf);
+      if (this->button_event_ts_ != nullptr)
+        this->button_event_ts_->publish_state(jbuf);
+    }
   }
 }
 
@@ -1206,6 +1284,75 @@ bool LibreveeLamp::stream_frame_h6072(const std::string &pixels_b64, int32_t ww,
   return this->submit_h6072_stream_(f, lease_override);
 }
 
+bool LibreveeLamp::submit_h60b0_stream_v2_(const core::H60B0StreamFrameV2 &f, uint16_t lease_override) {
+  if (this->planner_.submit_v2(this->gate_, this->stream_ready_(), f, lease_override) ==
+      core::StreamPlanner::Submit::ACCEPTED)
+    return true;
+  uint32_t now = millis();
+  if (now - this->last_stream_warn_ms_ >= 10000) {
+    this->last_stream_warn_ms_ = now;
+    ESP_LOGW(TAG, "H60B0 stream frame refused: %s",
+             this->is_h60b0_v2_stream_() ? "lamp not ready or off" : "controller is not H60B0 Patch 2");
+  }
+  return false;
+}
+
+bool LibreveeLamp::stream_frame_h60b0(const std::string &pixels_b64, int32_t ripple_r, int32_t ripple_g,
+                                      int32_t ripple_b, int32_t ripple_ww, int32_t ripple_cw, int32_t bottom_ww,
+                                      int32_t bottom_cw, int32_t lease_ms) {
+  if (lease_ms == 0) {
+    if (!this->is_h60b0_v2_stream_()) {
+      this->stats_.api_rejected++;
+      return false;
+    }
+    this->stream_stop();
+    return true;
+  }
+  auto bad = [](int32_t v) { return v < 0 || v > 255; };
+  if (bad(ripple_r) || bad(ripple_g) || bad(ripple_b) || bad(ripple_ww) || bad(ripple_cw) || bad(bottom_ww) ||
+      bad(bottom_cw) || lease_ms < -1 || lease_ms > 1000) {
+    this->stats_.api_rejected++;
+    ESP_LOGW(TAG, "stream_h60b0: channels must be 0..255 and lease_ms -1..1000; frame ignored");
+    return false;
+  }
+  core::H60B0StreamFrameV2 f;
+  int decoded = core::base64_decode(pixels_b64, f.ring, core::H60B0_RING_BYTES);
+  if (decoded != static_cast<int>(core::H60B0_RING_BYTES)) {
+    this->stats_.api_rejected++;
+    ESP_LOGW(TAG, "stream_h60b0: pixels_b64 must decode to exactly 24 bytes (got %d); frame ignored", decoded);
+    return false;
+  }
+  f.ripple_r = static_cast<uint8_t>(ripple_r);
+  f.ripple_g = static_cast<uint8_t>(ripple_g);
+  f.ripple_b = static_cast<uint8_t>(ripple_b);
+  f.ripple_ww = static_cast<uint8_t>(ripple_ww);
+  f.ripple_cw = static_cast<uint8_t>(ripple_cw);
+  f.bottom_ww = static_cast<uint8_t>(bottom_ww);
+  f.bottom_cw = static_cast<uint8_t>(bottom_cw);
+  uint16_t lease_override = lease_ms > 0 ? static_cast<uint16_t>(lease_ms) : 0;
+  return this->submit_h60b0_stream_v2_(f, lease_override);
+}
+
+bool LibreveeLamp::send_motor(int32_t mode, int32_t freq_hz, int32_t osc_period_s) {
+  std::vector<uint8_t> payload;
+  if (!this->writes_ready_() || !core::build_motor_payload(this->gate_, mode, freq_hz, osc_period_s, payload)) {
+    this->stats_.api_rejected++;
+    ESP_LOGW(TAG, "set_motor refused (not ready, controller lacks motor cap, or invalid args)");
+    return false;
+  }
+  return this->queue_(core::TXRX_E_MOTOR, std::move(payload));
+}
+
+bool LibreveeLamp::send_power_budget(int32_t percent) {
+  std::vector<uint8_t> payload;
+  if (!this->writes_ready_() || !core::build_power_budget_payload(this->gate_, percent, payload)) {
+    this->stats_.api_rejected++;
+    ESP_LOGW(TAG, "set_power_budget refused (not ready, controller lacks power_budget cap, or invalid args)");
+    return false;
+  }
+  return this->queue_(core::TXRX_E_POWER_BUDGET, std::move(payload));
+}
+
 void LibreveeLamp::stream_stop() {
   this->planner_.stop();
   this->h6072_planner_.stop();
@@ -1213,14 +1360,19 @@ void LibreveeLamp::stream_stop() {
 
 void LibreveeLamp::lan_razer_direct_(const std::vector<uint8_t> &packet) {
   // On a patched controller, LAN razer packets drive the LEDs through E0 instead of the stock
-  // stream mode: B0 colours become an E0 frame (132-pixel on H6072, 8-ring on H60B0), B1 exit
-  // ends the lease with lease_ms = 0, and B3 has nothing to ask.
+  // stream mode: B0 colours become an E0 frame (132-pixel on H6072, 8-ring + PC6 ripple RGB on
+  // H60B0 Patch 2, 8-ring on legacy H60B0), B1 exit ends the lease with lease_ms = 0, and B3 has
+  // nothing to ask.
   switch (packet[3]) {
     case core::RAZER_B0: {
       if (this->is_h6072_stream_()) {
         core::H6072StreamFrame f;
         if (core::razer_to_h6072_stream(packet.data(), packet.size(), f))
           this->submit_h6072_stream_(f);
+      } else if (this->is_h60b0_v2_stream_()) {
+        core::H60B0StreamFrameV2 f;
+        if (core::razer_to_h60b0_stream_v2(packet.data(), packet.size(), *this->profile_, f))
+          this->submit_h60b0_stream_v2_(f);
       } else {
         core::StreamFrame f;
         if (core::razer_to_stream(packet.data(), packet.size(), *this->profile_, f))

@@ -169,6 +169,17 @@ def _async_setup_lamp(lamp: LibreveeLamp, async_add_entities: AddEntitiesCallbac
             vol.Optional("lease_ms", default=300): vol.All(vol.Coerce(int), vol.Range(min=50, max=1000)),
         },
         "stop_stream": {},
+        "set_motor": {
+            vol.Required("mode"): vol.In(("stock", "forward", "reverse", "pendulum")),
+            vol.Optional("speed_hz"): vol.All(
+                vol.Coerce(int),
+                vol.Any(0, vol.Range(min=15, max=180)),
+            ),
+            vol.Optional("osc_period_s"): vol.All(vol.Coerce(int), vol.Range(min=3, max=60)),
+        },
+        "set_power_budget": {
+            vol.Required("percent"): vol.All(vol.Coerce(int), vol.Range(min=100, max=150)),
+        },
     }
     for name, schema in services.items():
         platform.async_register_entity_service(name, schema, _lamp_service(f"async_{name}"))
@@ -330,6 +341,17 @@ class _LampServices:
     async def async_stop_stream(self) -> None:
         await self.lamp.async_stop_stream()
 
+    async def async_set_motor(
+        self,
+        mode: str,
+        speed_hz: int | None = None,
+        osc_period_s: int | None = None,
+    ) -> None:
+        await self.lamp.async_set_motor(mode, speed_hz=speed_hz, osc_period_s=osc_period_s)
+
+    async def async_set_power_budget(self, percent: int) -> None:
+        await self.lamp.async_set_power_budget(percent)
+
 
 class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
     """The whole lamp: power, brightness, colour, colour temperature and scene effects."""
@@ -345,6 +367,12 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             "wake",
             "sleep",
             "last_rf_key",
+            "last_button_event",
+            "motor_mode",
+            "motor_freq_hz",
+            "motor_osc_period_s",
+            "motor_dir",
+            "power_budget_pct",
             "microphone_enabled",
             "microphone_level",
             "microphone_peak",
@@ -362,8 +390,13 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             self._attr_supported_color_modes = {ColorMode.RGB}
         self._attr_min_color_temp_kelvin = lamp.model.min_kelvin
         self._attr_max_color_temp_kelvin = lamp.model.max_kelvin
-        # The H6072 reports power/brightness/colour; the H60B0 does not, so it is "last set".
-        self._attr_assumed_state = lamp.model.zones
+
+    @property
+    def assumed_state(self) -> bool:
+        # H6072 reports power/brightness/colour; H60B0 is "last set" unless ESPHome pushes live `AA 42` zones.
+        if self.lamp.model.zones:
+            return not self.lamp.has_live_zones
+        return False
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -410,8 +443,13 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
         )
         if self.lamp.model.basic:
             return {"state_source": source, "experimental": not self.lamp.model.verified}
+        state_source = (
+            "esphome_push"
+            if self.lamp.has_live_zones
+            else ("last_set" if self.lamp.model.zones else source)
+        )
         attrs: dict[str, Any] = {
-            "state_source": "last_set" if self.lamp.model.zones else source,
+            "state_source": state_source,
             "active_look": s.active and {"kind": s.active["kind"], "name": s.active["name"]},
             "looks": self.lamp.looks_by_kind(),
             "music_on": s.music_on,
@@ -433,6 +471,17 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             attrs["microphone_peak"] = self.lamp.microphone_peak
             attrs["microphone_beat"] = self.lamp.microphone_beat
             attrs["active_stream"] = s.active_stream
+            if self.lamp.model.zones:
+                attrs["supports_motor_control"] = self.lamp.supports_motor_control
+                attrs["supports_power_budget"] = self.lamp.supports_power_budget
+                if self.lamp.supports_motor_control:
+                    attrs["motor_mode"] = self.lamp.motor_mode
+                    attrs["motor_freq_hz"] = self.lamp.motor_freq_hz
+                    attrs["motor_osc_period_s"] = self.lamp.motor_osc_period_s
+                    attrs["motor_dir"] = self.lamp.motor_dir
+                if self.lamp.supports_power_budget:
+                    attrs["power_budget_pct"] = self.lamp.power_budget_pct
+                attrs["last_button_event"] = self.lamp.last_button_event
         if self.lamp.model.zones:
             attrs["zones"] = self.lamp.zone_attributes()
         else:
@@ -462,9 +511,8 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
 
 
 class LibreveeZoneLight(_LampServices, LampEntity, LightEntity):
-    """One H60B0 zone (ripple, side ring, bottom). State is what was last set."""
+    """One H60B0 zone (ripple, side ring, bottom). Live via ESPHome `AA 42` push, else last set."""
 
-    _attr_assumed_state = True
     _unrecorded_attributes = frozenset({"segment_colors"})
 
     def __init__(self, lamp: LibreveeLamp, zone: str) -> None:
@@ -475,6 +523,10 @@ class LibreveeZoneLight(_LampServices, LampEntity, LightEntity):
         self._attr_supported_color_modes = (
             {ColorMode.COLOR_TEMP} if zone == "bottom" else {ColorMode.RGB, ColorMode.COLOR_TEMP}
         )
+
+    @property
+    def assumed_state(self) -> bool:
+        return not self.lamp.has_live_zones
 
     @property
     def _zone(self):
@@ -504,7 +556,10 @@ class LibreveeZoneLight(_LampServices, LampEntity, LightEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        attrs: dict[str, Any] = {"state_source": "last_set", "zone": self.lamp.zone_attributes()[self.zone]}
+        attrs: dict[str, Any] = {
+            "state_source": "esphome_push" if self.lamp.has_live_zones else "last_set",
+            "zone": self.lamp.zone_attributes()[self.zone],
+        }
         if self.zone == self.lamp.segmented_zone:
             attrs["segment_count"] = self.lamp.segment_count
             attrs["segment_colors"] = self.lamp.segment_colors()
