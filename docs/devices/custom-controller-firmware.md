@@ -315,3 +315,23 @@ The patch applies to bank A's image as found in flash (the checksum covers `0x10
 - **Lease end on a running scene.** The "state changed" post re-applies the stored static state; a scene effect keeps running on its own task and takes over again as soon as the gate opens.
 - **Lamp off / LED engine asleep:** behaviour of `E0` while the lamp is off.
 - **Timing and load:** real UART frame timing, 50 fps `E0` load next to the BLE stack and the watchdog, heap headroom, flashing and rolling back the patched file (above, §4, §9), power and temperature (§12, §13 steps 3–5).
+
+---
+
+## 16. Controller `BootGuard`, PMU Watchdog & Fault Rollback (Unicorn-Verified 2026-12-15)
+
+Exhaustive Capstone + Unicorn analysis of the real 128 KiB FR801xH mask ROM (`firmware/H6072_controller_rom_2026-12-15.bin`) and H6072 `2.04.10` (`firmware/H6072_controller_HW3.02.00_SW2.04.10.bin` + `phys512k`) established an automatic Bank B → Bank A rollback mechanism:
+
+1. **ROM Watchdog & `SCB->VTOR`:**
+   - The mask ROM itself has **no watchdog** (`+0x2C` bit 10 is XIP cache enable, not a watchdog) and its fault vectors (`0x00858..0x00864`) are `b .` loops.
+   - However, stock `2.04.10` **already relocates `SCB->VTOR = 0x20000000`** in `user_entry(0)` (`0x01019F92`) and copies all QSPI flash write/erase helpers into SRAM (`0x20000BB0..0x200037C7`).
+   - Arming the chip's PMU hardware watchdog in direct-reset mode (`wdt_init(0, 15); wdt_start()` @ `0x01001012`/`0x01001092`, writing `PMU[0xB0]` and `PMU[0xB3]` bit 0 with `irq_en == 0`) forces a real hardware reset out of **both** ROM `b .` loops **and** `cpsid i` (interrupts-disabled) hangs. Patching RAM fault vectors `vec[2..6]` (`0x20000008..0x20000018`) catches `HardFault`/`BusFault`/`UsageFault` immediately to trigger controlled reset/rollback.
+2. **Verified Bank B Invalidation & Two Critical Traps (Unicorn-Proven):**
+   - `RomBoot.locate_image()` on the real 128 KiB ROM confirms: bit-clearing Bank B's `+0x58` check word (`0x3A058`, `0x51525251` → `0x00000000`, NOR 1→0 write with no sector erase) — **or clearing any single one of its 12 set bits (12/12 tested)** — deterministically boots **untouched Bank A** (`bank=A`).
+   - **Trap 1 (write guard `[0x2000405c]`):** `ram_flash_write` (`0x2000147c`) and `ram_flash_erase` (`0x20001564`) block all writes/erases `< 0x74000` unless `*(uint8_t*)0x2000405c == 1`. `BootGuard` must set `[0x2000405c] = 1` ONLY around its verified Bank B write and restore `0` immediately.
+   - **Trap 2 (reversed args):** `flash_write_remap_safe` (`0x20000C50`) takes **`(offset, buf, len)`** (reversed `r1`/`r2` vs `ram_flash_write(offset, len, buf)`).
+   - **Runtime bank check (never touch Bank A):** Check `*(uint32_t*)0x50000018 == 0x3A000 && *(uint32_t*)0x50000014 == 0x01000000` (do **not** trust `0x5000001C` alone, which `app_boot_load` leaves dirty on fallback).
+3. **Hook Point & Deployment Order:**
+   - Place `BootGuard` at the end of **`user_entry(0)`** (right after `0x01000C2C`, before BLE/UART/app init), using Bank B's last 4 KiB sector (`0x73000..0x73FFF`, currently 100% `0xFF`) for the boot counter. After `N` consecutive unconfirmed boots, bit-clear `0x3A058` via `0x20000C50` and call `platform_reset` (`0x195D0`).
+   - **Mandatory Bank A → Bank B ordering:** Because the dining room H6072 currently runs from Bank B (`v3`), flash stock `2.04.10` (`v4`) into **Bank A** first so Bank A holds a verified golden anchor, reboot onto Bank A, and only then flash the `BootGuard + Patch 2` image (`v5`) into **Bank B**.
+   - **Residual uncovered window (still requires wired `PA2`/`PA3` if hit):** power loss during the single stock→stock Bank A anchor write, or a corrupt Bank B header/crash *before* `user_entry(0)` finishes scatter-loading. Everything after `user_entry(0)` (BLE, UART, RF, LED, `HardFault`, hangs) is automatically recovered back to stock Bank A.

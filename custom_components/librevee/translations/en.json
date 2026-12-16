@@ -217,6 +217,41 @@
           "description": "Which list the look is in."
         }
       }
+    },
+    "set_eye_protection": {
+      "name": "Set eye protection",
+      "description": "Configure hardware RGB channel balance on the H6072 Lyra (each 0–100 value scales output by 50–100%).",
+      "fields": {
+        "enabled": { "name": "Enabled", "description": "Turn eye protection colour scaling on or off." },
+        "r": { "name": "Red balance", "description": "Red channel level (0–100)." },
+        "g": { "name": "Green balance", "description": "Green channel level (0–100)." },
+        "b": { "name": "Blue balance", "description": "Blue channel level (0–100)." }
+      }
+    },
+    "set_wake": {
+      "name": "Set sunrise wake",
+      "description": "Configure the lamp's built-in sunrise wake routine.",
+      "fields": {
+        "enabled": { "name": "Enabled", "description": "Enable or disable the wake routine." },
+        "hour": { "name": "Hour", "description": "Wake hour (0–23)." },
+        "minute": { "name": "Minute", "description": "Wake minute (0–59)." },
+        "final_brightness": { "name": "Final brightness", "description": "Target brightness at the end of the sunrise ramp (%)." },
+        "ramp_minutes": { "name": "Ramp duration", "description": "Duration of the sunrise fade in minutes (10–60)." },
+        "repeat_mask": { "name": "Repeat days mask", "description": "7-bit day mask (bit 0 = Sunday .. bit 6 = Saturday; 127 = every day)." }
+      }
+    },
+    "set_sleep": {
+      "name": "Set sleep fade",
+      "description": "Configure the lamp's built-in sleep countdown fade.",
+      "fields": {
+        "enabled": { "name": "Enabled", "description": "Start or stop the sleep fade." },
+        "start_brightness": { "name": "Start brightness", "description": "Starting brightness for the fade (%)." },
+        "duration_minutes": { "name": "Duration", "description": "Fade duration in minutes (1–240)." }
+      }
+    },
+    "sync_hardware": {
+      "name": "Sync settings from lamp",
+      "description": "Read the lamp's current segments, gradient, eye protection, wake and sleep settings directly from the controller (Librevee ESPHome lamps)."
     }
   },
   "issues": {

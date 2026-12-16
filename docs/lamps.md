@@ -92,6 +92,10 @@ Each service runs **once per lamp**, however many of its lights are targeted (fo
 | `rename_look` | `name`, `new_name`, `kind` | Renames |
 | `delete_look` | `name`, `kind` | Deletes |
 | `set_segments` | `segments` (0-based list), one of `rgb_color` / `color_temp_kelvin`, optional `brightness_pct` | Goes to the lamp's segmented light (H6072: the lamp light; H60B0: the side ring) whichever of the lamp's lights you target |
+| `set_eye_protection` | `enabled`, `r`, `g`, `b` (`0–100`) | H6072 only: hardware RGB channel balance (`33 BA 01`, scales each channel by `50 + raw/2` %). Also inside the Light Card under **Routines & lamp settings** |
+| `set_wake` | `enabled`, `hour`, `minute`, `final_brightness`, `ramp_minutes`, `repeat_mask` | On-lamp Sunrise Wake routine (`33 12`, model-specific layout for H6072 and H60B0). Also inside **Routines & lamp settings** |
+| `set_sleep` | `enabled`, `start_brightness`, `duration_minutes` | On-lamp Sleep Fade routine (`33 11`, model-specific layout for H6072 and H60B0). Also inside **Routines & lamp settings** |
+| `sync_hardware` | *(none)* | ESPHome lamps only: queries read-only `AA` frames (`AA A3`, `AA 11`, `AA 12`, plus `AA BA 01` and `AA A5 1..3` on H6072) and updates state from `pt_reply` |
 | `send_frames` | `frames` (hex list) | Advanced: send raw frames, paced and batched. A frame is 20 bytes; up to 19 bytes are padded and get the XOR checksum added |
 
 ## Verified and unverified

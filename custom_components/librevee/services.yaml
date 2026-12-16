@@ -124,3 +124,109 @@ rename_look:
           options:
             - snapshot
             - diy
+
+set_eye_protection:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    enabled:
+      required: true
+      selector:
+        boolean:
+    r:
+      default: 100
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    g:
+      default: 100
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    b:
+      default: 100
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+
+set_wake:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    enabled:
+      required: true
+      selector:
+        boolean:
+    hour:
+      default: 7
+      selector:
+        number:
+          min: 0
+          max: 23
+    minute:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 59
+    final_brightness:
+      default: 100
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+    ramp_minutes:
+      default: 30
+      selector:
+        number:
+          min: 10
+          max: 60
+          unit_of_measurement: min
+    repeat_mask:
+      default: 127
+      selector:
+        number:
+          min: 0
+          max: 127
+
+set_sleep:
+  target:
+    entity:
+      integration: librevee
+      domain: light
+  fields:
+    enabled:
+      required: true
+      selector:
+        boolean:
+    start_brightness:
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+    duration_minutes:
+      default: 30
+      selector:
+        number:
+          min: 1
+          max: 240
+          unit_of_measurement: min
+
+sync_hardware:
+  target:
+    entity:
+      integration: librevee
+      domain: light

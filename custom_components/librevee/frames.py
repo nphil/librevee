@@ -293,6 +293,140 @@ def frames_to_b64(frames: list[bytes]) -> list[str]:
     return [base64.b64encode(f).decode("ascii") for f in frames]
 
 
+def decode_pt_reply_frames(raw_b64: str) -> list[bytes]:
+    """Decode one or more 20-byte controller reply frames from base64 (comma-separated or concatenated)."""
+    if not raw_b64 or not isinstance(raw_b64, str):
+        return []
+    out: list[bytes] = []
+    for part in raw_b64.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            raw = base64.b64decode(token, validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        if not raw or len(raw) % FRAME_LEN != 0:
+            continue
+        for off in range(0, len(raw), FRAME_LEN):
+            chunk = raw[off : off + FRAME_LEN]
+            if xor_frame(chunk[:-1]) == chunk:
+                out.append(chunk)
+    return out
+
+
+# --- Hardware read-back (`AA`), Eye Protection (`33 BA 01`), Wake (`33 12`), Sleep (`33 11`) ---
+
+
+def query_gradient() -> bytes:
+    """Read gradient toggle state (`AA A3`)."""
+    return xor_frame(bytes([0xAA, 0xA3]))
+
+
+def query_segments(group: int) -> bytes:
+    """Read H6072 segment group (`AA A5 <group>`, 1-based: 1..3; verified @ 0x010034C4)."""
+    if group not in (1, 2, 3):
+        raise ValueError("H6072 segment group must be 1, 2 or 3")
+    return xor_frame(bytes([0xAA, 0xA5, group]))
+
+
+def query_eye_protection() -> bytes:
+    """Read H6072 Eye Protection state (`AA BA 01`; verified @ 0x0100335C)."""
+    return xor_frame(bytes([0xAA, 0xBA, 0x01]))
+
+
+def query_sleep() -> bytes:
+    """Read on-lamp Sleep Fade state (`AA 11`)."""
+    return xor_frame(bytes([0xAA, 0x11]))
+
+
+def query_wake() -> bytes:
+    """Read on-lamp Sunrise Wake state (`AA 12`)."""
+    return xor_frame(bytes([0xAA, 0x12]))
+
+
+def eye_protection(enabled: bool, r: int = 100, g: int = 100, b: int = 100) -> bytes:
+    """H6072 hardware Eye Protection / RGB gain (`33 BA 01 <en> <r> <g> <b>`; verified @ 0x0100335C).
+
+    Each channel raw value `0..100` scales hardware RGB gain by `50 + raw/2` percent.
+    """
+    return xor_frame(
+        bytes([0x33, 0xBA, 0x01, 1 if enabled else 0, _pct(r), _pct(g), _pct(b)])
+    )
+
+
+def sleep_fade_h6072(
+    enabled: bool,
+    start_brightness: int,
+    duration_min: int,
+    remaining_min: int | None = None,
+) -> bytes:
+    """H6072 Sleep Fade (`33 11 <en> <start_bri>=10> <dur<=240> <rem<=240>`; verified @ 0x0100394C)."""
+    bri = max(10, min(100, int(start_brightness)))
+    dur = max(1, min(240, int(duration_min)))
+    rem = dur if remaining_min is None else max(1, min(240, int(remaining_min)))
+    return xor_frame(bytes([0x33, 0x11, 1 if enabled else 0, bri, dur, rem]))
+
+
+def wake_alarm_h6072(
+    enabled: bool,
+    final_brightness: int,
+    hour: int,
+    minute: int,
+    repeat_mask: int,
+    ramp_min: int,
+) -> bytes:
+    """H6072 Sunrise Wake (`33 12 <en> <bri>=10> <hr> <min> <repeat_mask> <ramp>=10>`; verified @ 0x010033FC)."""
+    bri = max(10, min(100, int(final_brightness)))
+    hr = max(0, min(23, int(hour)))
+    mn = max(0, min(59, int(minute)))
+    mask = int(repeat_mask) & 0x7F
+    ramp = max(10, min(60, int(ramp_min)))
+    return xor_frame(bytes([0x33, 0x12, 1 if enabled else 0, bri, hr, mn, mask, ramp]))
+
+
+def sleep_fade_h60b0(
+    enabled: bool,
+    start_brightness: int,
+    duration_min: int,
+    *,
+    rgb: tuple[int, int, int] = (0, 0, 0),
+    kelvin: int | None = 2700,
+) -> bytes:
+    """H60B0 Sleep Fade (`33 11 <en> <bri> <dur> 00 00 <R G B> <K_hi K_lo>`; verified @ 0x0102C060)."""
+    bri = max(1, min(100, int(start_brightness)))
+    dur = max(1, min(240, int(duration_min)))
+    r, g, b = (0, 0, 0) if kelvin else rgb
+    return xor_frame(
+        bytes([0x33, 0x11, 1 if enabled else 0, bri, dur, 0, 0]) + _rgb((r, g, b)) + _kelvin_be(kelvin)
+    )
+
+
+def wake_alarm_h60b0(
+    enabled: bool,
+    final_brightness: int,
+    hour: int,
+    minute: int,
+    repeat_mask: int,
+    ramp_min: int,
+    *,
+    rgb: tuple[int, int, int] = (0, 0, 0),
+    kelvin: int | None = 2700,
+) -> bytes:
+    """H60B0 Sunrise Wake (`33 12 <en> <bri> <hr> <min> <mask> <ramp> 00 <R G B> <K_hi K_lo>`; verified @ 0x0102BF28)."""
+    bri = max(1, min(100, int(final_brightness)))
+    hr = max(0, min(23, int(hour)))
+    mn = max(0, min(59, int(minute)))
+    mask = int(repeat_mask) & 0x7F
+    ramp = max(10, min(60, int(ramp_min)))
+    r, g, b = (0, 0, 0) if kelvin else rgb
+    return xor_frame(
+        bytes([0x33, 0x12, 1 if enabled else 0, bri, hr, mn, mask, ramp, 0])
+        + _rgb((r, g, b))
+        + _kelvin_be(kelvin)
+    )
+
+
 # --- H6095 scenes: PREPARED, NOT USED (model is `verified=False`; see docs/devices/h6095.md) ---
 
 OP_SCENE_H6095 = 0x58  # stream opcode of the H6095 catalogue scenes (from the app's packet config)
