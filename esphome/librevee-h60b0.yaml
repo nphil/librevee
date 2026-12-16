@@ -2,35 +2,30 @@ substitutions:
   name: librevee-h60b0
   friendly_name: "Uplighter"
 
-# Build for the Govee H60B0 Uplighter (RTL8720CM Wi-Fi module). It carries the lamp's own boot
-# order, zones, Kelvin range and answers, an optional Govee LAN API, and support for the patched
-# controller. It is meant to be delivered through the stock firmware's own Matter OTA slot. Read
-# docs/devices/esphome-lamps.md ("H60B0 build" and "H60B0 Matter OTA route") before using it:
-# the flash map below is INFERRED, not read from the lamp.
+# Build for the Govee H60B0 Uplighter (RTL8720CM Wi-Fi module). Live-verified on hardware:
+# carries the lamp's own boot order, live AA 42 zones, Kelvin range and answers, low-latency
+# LwIP fast-select LAN API (`stream_only` default), full patched-controller Patch 2 v2 support
+# (35 B 3-zone E0 stream, E6 motor, E7 power budget, E5 14-gesture buttons, E4 fast baud, opt-in
+# E1/E2 mic), and A/B OTA rollback (`boot_guard` with `preserve_fallback_on_ota: true`).
+# Read docs/devices/esphome-lamps.md ("H60B0 build") for the hardware-verified flash map.
 
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
-  # INFERRED from the stock updater's window constants (start >= 0x00C000, slot <= 0x1D0000,
-  # end <= 0x3AC000): two equal slots from 0x00C000. They are declared 0x1AC000 long, the smaller
-  # of the updater ceiling and the SDK-default length the stock Matter abort erases, so an image
-  # that fits here fits either way. Verify both addresses against the partition table in the
-  # first flash backup before using ESPHome's own OTA: it writes to the address declared here.
+  # HARDWARE-VERIFIED from a full 4 MiB flash backup (ROM partition table @ 0x000000,
+  # 2026-12-16): Boot 0x004000+0x8000 (serial-selecting, no "fw1 USE"), OTA1 0x00C000+0x1D0000
+  # (end 0x1DC000), OTA2 0x1DC000+0x1D0000 (end 0x3AC000).
   #
-  # The preferences store (kvs) is moved to 0x3FB000+0x4000. LibreTiny's default for this board
-  # (0x3F8000+0x8000) would overwrite the Matter factory data at 0x3F8000 (per-unit device
-  # attestation certificate and keys, not recoverable) and the GID copy at 0x3FA000. The new
-  # range is a gap in every flash address the stock image uses (INFERRED, not proven free). The
-  # store is formatted on first boot, so whatever is there is erased. "tail" declares the last
-  # sector only so the backup helper can read the whole 4 MB chip; nothing writes it.
+  # The preferences store (kvs) is moved to 0x3FB000+0x4000 so it stays completely clear of
+  # Matter factory data at 0x3F8000 (per-unit DAC/keys) and GID copies at 0x3F7000 / 0x3FA000.
+  # "tail" declares the last sector (0x3FF000, untouched 0xFF) so flash_backup reads all 4 MiB.
   platformio_options:
-    board_flash.ota1: "0x00C000+0x1AC000"
-    board_flash.ota2: "0x1DC000+0x1AC000"
+    board_flash.ota1: "0x00C000+0x1D0000"
+    board_flash.ota2: "0x1DC000+0x1D0000"
     board_flash.kvs: "0x3FB000+0x4000"
     board_flash.tail: "0x3FF000+0x1000"
     build_flags:
-      # Hardware UART0 on PA14 (TX) / PA13 (RX): the pins the stock Wi-Fi firmware drives toward
-      # the controller (observed in its code). The board wiring itself is not confirmed.
+      # Hardware UART0 on PA14 (TX) / PA13 (RX), live-verified on H60B0 hardware.
       - -DPIN_SERIAL0_TX=14u
       - -DPIN_SERIAL0_RX=13u
       - -DLT_SERIAL_BUFFER_SIZE=1024
@@ -171,7 +166,7 @@ time:
   - platform: homeassistant
     id: ha_time
 
-# Controller link: 115200 8N1 on PA14 TX / PA13 RX (INFERRED from the stock firmware).
+# Controller link: 115200 8N1 on PA14 TX / PA13 RX (live-verified on H60B0 hardware).
 uart:
   id: controller_uart
   tx_pin: PA14
@@ -199,7 +194,7 @@ librevee_lamp:
   #   stream_only  : keeps UDP discovery, status and fast Razer streaming open while blocking
   #                  unauthenticated UDP power/colour/ptReal writes (pair with ESPHome HA backend)
   #   full / true  : full Govee LAN UDP compatibility
-  lan_api: off
+  lan_api: stream_only
   # Patched controller (docs/devices/custom-controller-firmware.md): send E3 at link-up. Only a
   # controller that answers protocol >= 2 ever gets E0/E1/E2/E4/E6/E7 commands. Safe on stock
   # controllers (drops unknown E3 silently; declares stock after 5 s).
@@ -219,13 +214,13 @@ librevee_lamp:
     token: !secret h60b0_backup_token
     port: 8099
     window: 10min
-  # Boot guard, OFF by default until the real 4 MB flash backup confirms the ROM partition table.
-  # Read docs/devices/esphome-lamps.md "Boot guard" before turning it on.
-  # boot_guard:
-  #   max_failed_boots: 12
-  #   confirm_after: 2min
-  #   require_wifi: true
-  #   preserve_fallback_on_ota: true
+  # Boot guard: hardware-verified against the real 4 MiB ROM partition table (serial-selecting).
+  # Preserves the previous working ESPHome slot across OTAs for automatic A/B crash-loop rollback.
+  boot_guard:
+    max_failed_boots: 12
+    confirm_after: 2min
+    require_wifi: true
+    preserve_fallback_on_ota: true
 
 # Optional standalone ESPHome light (uncomment ONLY if you are NOT using the Librevee custom
 # Home Assistant integration, to avoid duplicate light/zone entities in Home Assistant; also
@@ -295,9 +290,8 @@ text_sensor:
       name: "Controller Link Stats"
     flash_backup_status:
       name: "Flash Backup Status"
-    # Uncomment once boot_guard: is verified and enabled:
-    # boot_guard_status:
-    #   name: "Boot Guard Status"
+    boot_guard_status:
+      name: "Boot Guard Status"
     controller_patch:
       name: "Controller Patch"
     rf_event:
@@ -308,10 +302,9 @@ button:
     librevee_lamp_id: lamp_hub
     start_flash_backup:
       name: "Start Flash Backup"
-    # Uncomment once boot_guard: is verified and enabled:
-    # rollback_to_stock:
-    #   name: "Roll Back to Previous Firmware"
-    #   disabled_by_default: true
+    rollback_to_stock:
+      name: "Roll Back to Previous Firmware"
+      disabled_by_default: true
   - platform: restart
     name: "Restart"
     entity_category: diagnostic
