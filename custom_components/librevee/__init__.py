@@ -264,7 +264,7 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.runtime_data = lamp
 
         async def _revert_preview(_event: Event) -> None:
-            await lamp.preview.async_shutdown()  # a running preview is put back before HA stops
+            await lamp.async_shutdown()  # revert any running preview and stop 132-LED stream before HA stops
 
         entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _revert_preview))
 

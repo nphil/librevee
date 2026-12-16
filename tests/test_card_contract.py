@@ -30,6 +30,9 @@ class CardContractTest(unittest.TestCase):
         known = set()
         for mod in (ai, fx, pal):
             for obj in vars(mod).values():
+                if hasattr(obj, "_ws_command"):
+                    known.add(str(obj._ws_command))
+                    continue
                 schema = getattr(obj, "_ws_schema", None)
                 if schema is not None and hasattr(schema, "schema"):
                     known.add(str(schema.schema[next(k for k in schema.schema if str(k) == "type")]))
@@ -78,7 +81,7 @@ class CardContractTest(unittest.TestCase):
 
     def test_patch2_custom_firmware_drawer_contract(self) -> None:
         """Patched controller controls stay inside Routines & lamp settings and stay hidden on stock."""
-        self.assertIn('const CARD_VERSION = "0.4.0";', CARD)
+        self.assertIn('const CARD_VERSION = "0.5.0";', CARD)
         self.assertIn("Boolean(a.controller_patched)", CARD)
         self.assertIn("isPatched && (hasMic || hasRf)", CARD)
         self.assertIn('_call("librevee", "set_microphone"', CARD)
@@ -106,4 +109,39 @@ class CardContractTest(unittest.TestCase):
             "music_cycle",
         ):
             self.assertIn(f"{key}:", CARD)
+
+    def test_hd_132_led_studio_and_stream_contract(self) -> None:
+        """Patched 132-LED lamps expose the HD Studio, Gradient Stop Bar, 12 motions, White blend and stream WS."""
+        from custom_components.librevee.stream_engine import HD_MOTIONS
+
+        # Gated strictly on controller_patched && controller_num_pixels === 132 (zero change on stock)
+        self.assertIn("Boolean(a.controller_patched && Number(a.controller_num_pixels) === 132)", CARD)
+        # All 3 stream WS commands plus palettes/apply are wired
+        for cmd in (
+            "librevee/stream/apply",
+            "librevee/stream/save",
+            "librevee/stream/stop",
+            "librevee/palettes/apply",
+        ):
+            self.assertIn(f'type: "{cmd}"', CARD)
+        # Every backend HD motion is offered in the card
+        for motion in HD_MOTIONS:
+            self.assertIn(f'["{motion}",', CARD)
+        # Gradient Stop Bar: pointer capture, keyboard slider semantics, Smooth/Crisp, Reverse/Space/Remove
+        self.assertIn('role", "slider"', CARD)
+        self.assertIn("setPointerCapture", CARD)
+        self.assertIn("ArrowLeft", CARD)
+        self.assertIn("ArrowRight", CARD)
+        self.assertIn('data-act="hd-smooth"', CARD)
+        self.assertIn('data-act="hd-reverse"', CARD)
+        self.assertIn('data-act="hd-space"', CARD)
+        self.assertIn('data-act="hd-remove"', CARD)
+        # Inline mic notice for Sound motion + White blend sliders + AI stream_spec handoff
+        self.assertIn("Hardware mic is off", CARD)
+        self.assertIn('data-act="hd-mic-on"', CARD)
+        self.assertIn('label: "Warm white"', CARD)
+        self.assertIn('label: "Cool white"', CARD)
+        self.assertIn("renderObj.engine === \"stream\" && renderObj.stream_spec", CARD)
+        # Stream items accepted by backend ITEM schema
+        ITEM({"type": "stream", "name": "Test", "spec": {"stops": [{"pos": 0, "color": [255, 0, 0]}]}})
 

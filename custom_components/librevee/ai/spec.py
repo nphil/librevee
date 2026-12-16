@@ -18,9 +18,14 @@ ENERGIES = ("calm", "medium", "lively")
 LOOK_TYPES = ("solid", "gradient", "bands", "spots", "white")
 SPREADS = ("along", "mirror", "alternate", "random")
 MOTIONS = ("none", "flow", "breathe", "twinkle", "wave", "pulse", "chase", "step", "ripple")
+HD_ONLY_MOTIONS = ("comet", "aurora", "embers", "rain", "prism", "sound")
 # What a model may ask for: `wave` and `pulse` exist only as close relatives of these.
 MODEL_MOTIONS = ("none", "flow", "breathe", "twinkle", "chase", "step")
+HD_MODEL_MOTIONS = (*MODEL_MOTIONS, *HD_ONLY_MOTIONS)
 BODY_MOTIONS = ("none", "flow", "breathe", "twinkle", "wave", "pulse", "chase", "step")
+ALL_HD_MOTIONS = (*BODY_MOTIONS, *HD_ONLY_MOTIONS)
+ALL_MOTIONS = (*MOTIONS, *HD_ONLY_MOTIONS)
+NIGHT_MAX_COLD_WHITE = 20
 DIRECTIONS = ("cw", "ccw", "up", "down")
 PART_ORDER = ("body", "projector", "base")
 ROLES = ("dominant", "secondary", "accent", "highlight")
@@ -118,6 +123,41 @@ def _warm_index(entries: list[dict[str, Any]]) -> int:
     return min(range(len(entries)), key=key)
 
 
+def _parse_stop_color(value: object) -> list[int] | None:
+    if isinstance(value, str):
+        rgb = pal.parse_hex(value) or pal.parse_hex(COLOR_NAMES.get(value.strip().lower(), ""))
+        return [rgb[0], rgb[1], rgb[2]] if rgb else None
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        return [
+            int(_clamp(_int(value[0], 0), 0, 255)),
+            int(_clamp(_int(value[1], 0), 0, 255)),
+            int(_clamp(_int(value[2], 0), 0, 255)),
+        ]
+    return None
+
+
+def _clean_stops(raw_stops: object, limit: int = 16) -> list[dict[str, Any]]:
+    if not isinstance(raw_stops, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_stops:
+        if not isinstance(item, dict):
+            continue
+        color = _parse_stop_color(item.get("color") if "color" in item else item.get("hex"))
+        if color is None:
+            continue
+        try:
+            pos = float(item.get("pos", 0.0))
+        except (TypeError, ValueError):
+            pos = 0.0
+        out.append({"pos": round(_clamp(pos, 0.0, 1.0), 4), "color": color})
+    out.sort(key=lambda s: s["pos"])
+    if len(out) > limit:
+        last = len(out) - 1
+        out = [out[round(i * last / (limit - 1))] for i in range(limit)]
+    return out
+
+
 def derive_spec(
     *,
     name: str,
@@ -130,6 +170,11 @@ def derive_spec(
     theme: str | None = None,
     tags: list[str] | None = None,
     motion: str = "none",
+    hd: bool = False,
+    white_blend: dict[str, int] | None = None,
+    stops: list[dict[str, Any]] | None = None,
+    smooth: bool | None = None,
+    speed: int | None = None,
 ) -> dict[str, Any]:
     """A full spec from the few things a person (or a small model) decides.
 
@@ -142,11 +187,16 @@ def derive_spec(
     caps = CAPABILITIES.get(sku, CAPABILITIES["H6072"])
     look_type = layout if layout in LOOK_TYPES else "gradient"
     colours = indices if look_type != "solid" else [0]
+    body_motions = ALL_HD_MOTIONS if hd else caps["body"].motions
+    body_motion_type = motion if motion in body_motions else "none"
+    body_motion: dict[str, Any] = {"type": body_motion_type}
+    if body_motion_type != "none" and speed is not None:
+        body_motion["speed"] = int(_clamp(speed, 1, 100))
     parts: dict[str, Any] = {
         "body": {
             "on": True,
             "look": {"type": look_type, "colors": colours, "spread": "along"},
-            "motion": {"type": motion if motion in caps["body"].motions else "none"},
+            "motion": body_motion,
         }
     }
     if "projector" in caps:
@@ -161,7 +211,7 @@ def derive_spec(
             "look": {"type": "white", "colors": [_warm_index(entries)]},
             "motion": {"type": "none"},
         }
-    return {
+    out: dict[str, Any] = {
         "v": SPEC_VERSION,
         "name": name,
         "reason": reason,
@@ -173,10 +223,23 @@ def derive_spec(
         "parts": parts,
         "stages": None,
     }
+    if hd:
+        if white_blend is not None:
+            out["white_blend"] = {
+                "warm_white": int(_clamp(_int(white_blend.get("warm_white"), 0), 0, 100)),
+                "cold_white": int(_clamp(_int(white_blend.get("cold_white"), 0), 0, 100)),
+            }
+        if stops:
+            cleaned = _clean_stops(stops)
+            if cleaned:
+                out["stops"] = cleaned
+        if smooth is not None:
+            out["smooth"] = bool(smooth)
+    return out
 
 
 def validate_spec(
-    raw: object, sku: str, *, night: bool = False
+    raw: object, sku: str, *, night: bool = False, hd: bool = False
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """Clamp any spec to what `sku` can show. Returns the clean spec and a report.
 
@@ -240,8 +303,9 @@ def validate_spec(
             colours = colours[:1]
         spread = look.get("spread") if look.get("spread") in SPREADS else "along"
         motion = part.get("motion") if isinstance(part.get("motion"), dict) else {}
-        m_type = motion.get("type") if motion.get("type") in MOTIONS else "none"
-        if m_type not in part_caps.motions:
+        m_type = motion.get("type") if motion.get("type") in ALL_MOTIONS else "none"
+        allowed_motions = ALL_HD_MOTIONS if (hd and name == "body") else part_caps.motions
+        if m_type not in allowed_motions:
             if m_type != "none":
                 report["approximated"].append(f"{name} motion {m_type} shown still")
             m_type = "none"
@@ -273,7 +337,7 @@ def validate_spec(
                 parts[p]["on"] = False
                 report["dropped"].append(f"{p} (only two of three parts can be lit)")
 
-    spec = {
+    spec: dict[str, Any] = {
         "v": SPEC_VERSION,
         "name": str(raw.get("name") or "").strip()[:40] or "Untitled look",
         "reason": str(raw.get("reason") or "").strip()[:140],
@@ -285,14 +349,57 @@ def validate_spec(
         "parts": parts,
         "stages": None,
     }
+    if hd:
+        raw_wb = raw.get("white_blend")
+        if isinstance(raw_wb, dict):
+            ww_in = _int(raw_wb.get("warm_white"), 0)
+            cw_in = _int(raw_wb.get("cold_white"), 0)
+            ww = int(_clamp(ww_in, 0, 100))
+            cw_cap = NIGHT_MAX_COLD_WHITE if night else 100
+            cw = int(_clamp(cw_in, 0, cw_cap))
+            if ww != ww_in or cw != cw_in:
+                report["clamped"].append("white_blend")
+            spec["white_blend"] = {"warm_white": ww, "cold_white": cw}
+        if "stops" in raw and isinstance(raw.get("stops"), list):
+            cleaned_stops = _clean_stops(raw["stops"])
+            if cleaned_stops:
+                spec["stops"] = cleaned_stops
+        if "smooth" in raw and raw["smooth"] is not None:
+            spec["smooth"] = bool(raw["smooth"])
+    else:
+        raw_wb = raw.get("white_blend")
+        if isinstance(raw_wb, dict) and (
+            _int(raw_wb.get("warm_white"), 0) > 0 or _int(raw_wb.get("cold_white"), 0) > 0
+        ):
+            report["dropped"].append("white_blend (this lamp cannot blend RGB and white)")
     return spec, report
 
 
 # -- what the language model is asked for ---------------------------------------------------
 
 
-def llm_schema() -> dict[str, Any]:
+def llm_schema(*, hd: bool = False) -> dict[str, Any]:
     """JSON schema of the small structure a model fills in (everything else is derived)."""
+    if not hd:
+        return {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "maxLength": 40},
+                "reason": {"type": "string", "maxLength": 90},
+                "palette": {
+                    "type": "array",
+                    "items": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+                    "minItems": 2,
+                    "maxItems": 5,
+                },
+                "layout": {"type": "string", "enum": list(LAYOUTS)},
+                "energy": {"type": "string", "enum": list(ENERGIES)},
+                "motion": {"type": "string", "enum": list(MODEL_MOTIONS)},
+                "brightness_pct": {"type": "integer", "minimum": MIN_BRIGHTNESS, "maximum": 100},
+            },
+            "required": ["name", "reason", "palette", "layout", "energy", "motion", "brightness_pct"],
+            "additionalProperties": False,
+        }
     return {
         "type": "object",
         "properties": {
@@ -306,16 +413,56 @@ def llm_schema() -> dict[str, Any]:
             },
             "layout": {"type": "string", "enum": list(LAYOUTS)},
             "energy": {"type": "string", "enum": list(ENERGIES)},
-            "motion": {"type": "string", "enum": list(MODEL_MOTIONS)},
+            "motion": {"type": "string", "enum": list(HD_MODEL_MOTIONS)},
             "brightness_pct": {"type": "integer", "minimum": MIN_BRIGHTNESS, "maximum": 100},
+            "white_blend": {
+                "type": "object",
+                "properties": {
+                    "warm_white": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "cold_white": {"type": "integer", "minimum": 0, "maximum": 100},
+                },
+                "required": ["warm_white", "cold_white"],
+                "additionalProperties": False,
+            },
+            "stops": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "pos": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "color": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "minItems": 3,
+                            "maxItems": 3,
+                        },
+                    },
+                    "required": ["pos", "color"],
+                    "additionalProperties": False,
+                },
+                "minItems": 0,
+                "maxItems": 12,
+            },
+            "smooth": {"type": "boolean"},
         },
-        "required": ["name", "reason", "palette", "layout", "energy", "motion", "brightness_pct"],
+        "required": [
+            "name",
+            "reason",
+            "palette",
+            "layout",
+            "energy",
+            "motion",
+            "brightness_pct",
+            "white_blend",
+            "stops",
+            "smooth",
+        ],
         "additionalProperties": False,
     }
 
 
 def spec_from_model(
-    raw: object, sku: str, *, theme: str | None = None, night: bool = False
+    raw: object, sku: str, *, theme: str | None = None, night: bool = False, hd: bool = False
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """Model output (already parsed JSON) to a validated spec. Raises ValueError if unusable."""
     if not isinstance(raw, dict):
@@ -330,6 +477,10 @@ def spec_from_model(
         raise ValueError("model gave no usable colours")
     layout = raw.get("layout") if raw.get("layout") in LAYOUTS else "gradient"
     energy = raw.get("energy") if raw.get("energy") in ENERGIES else "medium"
+    white_blend = raw.get("white_blend") if isinstance(raw.get("white_blend"), dict) else None
+    stops = raw.get("stops") if isinstance(raw.get("stops"), list) else None
+    smooth = raw.get("smooth") if "smooth" in raw and raw["smooth"] is not None else None
+    speed = _int(raw.get("speed"), 50) if "speed" in raw else None
     spec = derive_spec(
         name=str(raw.get("name") or "").strip()[:40] or "Untitled look",
         reason=str(raw.get("reason") or "").strip()[:90],
@@ -340,5 +491,10 @@ def spec_from_model(
         sku=sku,
         theme=theme,
         motion=str(raw.get("motion") or "none"),
+        hd=hd,
+        white_blend=white_blend if hd else None,
+        stops=stops if hd else None,
+        smooth=smooth if hd else None,
+        speed=speed if hd else None,
     )
-    return validate_spec(spec, sku, night=night)
+    return validate_spec(spec, sku, night=night, hd=hd)
