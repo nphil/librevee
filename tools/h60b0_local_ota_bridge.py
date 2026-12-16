@@ -36,6 +36,7 @@ import os
 import re
 import socketserver
 import ssl
+import struct
 import tempfile
 import threading
 import time
@@ -290,6 +291,7 @@ class BridgeState:
         hostname: str,
         http_port: int = 80,
         https_port: int = 443,
+        mqtt_port: int = 0,
         sku: str = "H60B0",
         require_soft: str = "1.06.24",
         version_soft: str = "1.06.99",
@@ -304,6 +306,7 @@ class BridgeState:
         self.hostname = hostname
         self.http_port = http_port
         self.https_port = https_port
+        self.mqtt_port = mqtt_port
         self.sku = sku
         self.require_soft = require_soft
         self.version_soft = version_soft
@@ -322,6 +325,7 @@ class BridgeState:
         self.lock = threading.Lock()
         self.events: list[dict[str, Any]] = []
         self.registered = False
+        self.mqtt_connected = False
         self.ota_checked = False
         self.download_completed = False
         self.download_completed_event = threading.Event()
@@ -514,6 +518,7 @@ def make_http_handler(state: BridgeState, *, scheme: str):
                         "size": state.fw_size,
                         "md5_16": state.fw_md5_16,
                         "registered": state.registered,
+                        "mqtt_connected": state.mqtt_connected,
                         "ota_checked": state.ota_checked,
                         "download_completed": state.download_completed,
                     },
@@ -565,20 +570,42 @@ def make_http_handler(state: BridgeState, *, scheme: str):
 
             if send_body:
                 sent = 0
+                next_log = 262144
+                t_dl = time.monotonic()
                 mv = memoryview(chunk)
                 try:
+                    import socket as _sock
+                    try:
+                        self.connection.setsockopt(_sock.SOL_SOCKET, _sock.SO_SNDBUF, 32768)
+                    except OSError:
+                        pass
                     while sent < len(chunk):
-                        piece = mv[sent : sent + 16384]
+                        piece = mv[sent : sent + 4096]
                         self.wfile.write(piece)
                         sent += len(piece)
+                        if sent >= next_log and sent < len(chunk):
+                            elapsed = time.monotonic() - t_dl
+                            state.log(
+                                f"OTA DOWNLOAD PROGRESS -> {peer}: {sent}/{state.fw_size} bytes "
+                                f"({100.0 * sent / state.fw_size:.1f}%, {elapsed:.1f}s)"
+                            )
+                            next_log += 262144
                     self.wfile.flush()
                     if end == state.fw_size - 1:
                         state.download_completed = True
                         state.download_completed_event.set()
-                    state.log(f"OTA DOWNLOAD CHUNK -> {peer}: {sent}/{state.fw_size} bytes ({start}-{end})")
+                    elapsed = time.monotonic() - t_dl
+                    state.log(
+                        f"OTA DOWNLOAD CHUNK -> {peer}: {sent}/{state.fw_size} bytes "
+                        f"({start}-{end}, {elapsed:.1f}s)"
+                    )
                     state.record("download_chunk", peer=peer, start=start, end=end, sent=sent)
                 except Exception as exc:
-                    state.log(f"OTA DOWNLOAD INTERRUPTED -> {peer}: {exc}")
+                    elapsed = time.monotonic() - t_dl
+                    state.log(
+                        f"OTA DOWNLOAD INTERRUPTED -> {peer}: {sent}/{state.fw_size} bytes "
+                        f"({start}-{end}, {elapsed:.1f}s): {exc}"
+                    )
 
     return Handler
 
@@ -596,6 +623,135 @@ def _build_tls_ctx(cert_path: Path, key_path: Path) -> ssl.SSLContext:
     return ctx
 
 
+def _mqtt_rem_len(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n % 128
+        n //= 128
+        if n > 0:
+            b |= 0x80
+        out.append(b)
+        if n == 0:
+            break
+    return bytes(out)
+
+
+async def _read_mqtt_packet(
+    reader: asyncio.StreamReader, state: BridgeState | None = None
+) -> tuple[int, int, bytes] | None:
+    while True:
+        first = await reader.read(1)
+        if not first:
+            return None
+        header = first[0]
+        ptype = (header >> 4) & 0x0F
+        if ptype == 0 or ptype == 15:
+            if state is not None:
+                state.log(f"MQTT skipping invalid header byte 0x{header:02x}")
+            continue
+        break
+    flags = header & 0x0F
+    mult = 1
+    rem_len = 0
+    for _ in range(4):
+        b_raw = await reader.read(1)
+        if not b_raw:
+            return None
+        b = b_raw[0]
+        rem_len += (b & 0x7F) * mult
+        if (b & 0x80) == 0:
+            break
+        mult *= 128
+    payload = await reader.readexactly(rem_len) if rem_len > 0 else b""
+    return ptype, flags, payload
+
+
+async def _handle_mqtt_client(
+    state: BridgeState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    peer = writer.get_extra_info("peername")
+    client_id = f"peer-{peer}"
+    state.log(f"MQTT TLS client connected from {peer}")
+    try:
+        while True:
+            pkt = await _read_mqtt_packet(reader, state)
+            if pkt is None:
+                break
+            ptype, flags, payload = pkt
+            if ptype == 1:  # CONNECT
+                pos = 0
+                if len(payload) >= 2:
+                    plen = struct.unpack("!H", payload[pos : pos + 2])[0]
+                    pos += 2 + plen + 4
+                    if pos + 2 <= len(payload):
+                        clen = struct.unpack("!H", payload[pos : pos + 2])[0]
+                        pos += 2
+                        client_id = payload[pos : pos + clen].decode("utf-8", errors="replace")
+                extra = bytearray()
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(reader.read(4096), timeout=0.15)
+                        if not chunk:
+                            break
+                        extra.extend(chunk)
+                    except asyncio.TimeoutError:
+                        break
+                extra_note = f" drained_extra={len(extra)}" if extra else ""
+                state.mqtt_connected = True
+                state.log(f"MQTT CONNECT client_id={client_id!r} len={len(payload)}{extra_note} from {peer}")
+                state.record("mqtt_connect", peer=str(peer), client_id=client_id)
+                writer.write(b"\x20\x02\x00\x00")
+                await writer.drain()
+            elif ptype == 8:  # SUBSCRIBE
+                pkt_id = struct.unpack("!H", payload[0:2])[0]
+                pos = 2
+                grants = bytearray()
+                topics = []
+                while pos < len(payload):
+                    tlen = struct.unpack("!H", payload[pos : pos + 2])[0]
+                    pos += 2
+                    topic = payload[pos : pos + tlen].decode("utf-8", errors="replace")
+                    pos += tlen
+                    qos = payload[pos] if pos < len(payload) else 0
+                    pos += 1
+                    topics.append(topic)
+                    grants.append(min(qos, 1))
+                state.log(f"MQTT SUBSCRIBE {client_id}: {topics}")
+                suback_body = struct.pack("!H", pkt_id) + bytes(grants)
+                writer.write(bytes([0x90]) + _mqtt_rem_len(len(suback_body)) + suback_body)
+                await writer.drain()
+            elif ptype == 3:  # PUBLISH
+                qos = (flags >> 1) & 0x03
+                tlen = struct.unpack("!H", payload[0:2])[0]
+                pos = 2
+                topic = payload[pos : pos + tlen].decode("utf-8", errors="replace")
+                pos += tlen
+                pkt_id = None
+                if qos > 0:
+                    pkt_id = struct.unpack("!H", payload[pos : pos + 2])[0]
+                    pos += 2
+                body_str = payload[pos:].decode("utf-8", errors="replace")
+                state.log(f"MQTT PUBLISH {client_id} topic={topic!r} body={body_str[:200]!r}")
+                if qos == 1 and pkt_id is not None:
+                    writer.write(struct.pack("!BBH", 0x40, 2, pkt_id))
+                    await writer.drain()
+            elif ptype == 12:  # PINGREQ
+                state.log(f"MQTT PINGREQ {client_id}")
+                writer.write(b"\xD0\x00")
+                await writer.drain()
+            elif ptype == 14:  # DISCONNECT
+                state.log(f"MQTT DISCONNECT {client_id}")
+                break
+    except Exception as exc:
+        state.log(f"MQTT session ended for {client_id}: {exc}")
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
 async def run_bridge(
     state: BridgeState, cert_path: Path, key_path: Path, *, ready_event: asyncio.Event | None = None
 ) -> None:
@@ -611,9 +767,20 @@ async def run_bridge(
     t_http.start()
     t_https.start()
 
+    mqtt_srv = None
+    if state.mqtt_port:
+        mqtt_srv = await asyncio.start_server(
+            lambda r, w: _handle_mqtt_client(state, r, w),
+            host=state.bind_ip,
+            port=state.mqtt_port,
+            ssl=tls_ctx,
+            reuse_address=True,
+        )
+
+    mqtt_note = f" | TLS MQTT {state.hostname}:{state.mqtt_port}" if state.mqtt_port else ""
     state.log(
-        f"H60B0 Bridge ready (HTTPS + HTTP, no MQTT needed): "
-        f"HTTPS https://{state.hostname}:{state.https_port} | "
+        f"H60B0 Bridge ready: "
+        f"HTTPS https://{state.hostname}:{state.https_port}{mqtt_note} | "
         f"otaUrl={state.ota_url} | "
         f"HTTP OTA {state.download_url} "
         f"(sku={state.sku} {state.require_soft}->{state.version_soft} size={state.fw_size} md5={state.fw_md5_16})"
@@ -623,6 +790,9 @@ async def run_bridge(
     try:
         await asyncio.Event().wait()
     finally:
+        if mqtt_srv is not None:
+            mqtt_srv.close()
+            await mqtt_srv.wait_closed()
         http_srv.shutdown()
         https_srv.shutdown()
         http_srv.server_close()
@@ -740,6 +910,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--bind-ip", default="", help="Local LAN IPv4 to bind (required with --serve)")
     ap.add_argument("--http-port", type=int, default=80)
     ap.add_argument("--https-port", type=int, default=443)
+    ap.add_argument("--mqtt-port", type=int, default=8883, help="Local TLS MQTT port (0 to disable)")
     ap.add_argument("--fw", type=Path, help="Firmware image to serve over HTTP OTA")
     ap.add_argument("--sku", default="H60B0")
     ap.add_argument("--require-soft", default="1.06.24")
@@ -773,6 +944,7 @@ def main(argv: list[str] | None = None) -> None:
             hostname=hostname,
             http_port=args.http_port,
             https_port=args.https_port,
+            mqtt_port=args.mqtt_port,
             sku=args.sku,
             require_soft=args.require_soft,
             version_soft=args.version_soft,
