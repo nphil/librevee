@@ -252,6 +252,7 @@ struct Sim {
     for (size_t i = 1; i < this->sent.size(); i++) {
       CHECK(this->sent[i].at - this->sent[i - 1].at >= 150);
     }
+    CHECK(this->count(CMD_TARGET_TEMP) == 0);
     CHECK(this->mcu.heat_during_fault == 0);
     CHECK(this->mcu.zero_len_f2 == 0);
     if (!this->blind_off_expected) {
@@ -592,7 +593,8 @@ static void test_off_survives_a_burst() {
   CHECK(!s.mcu.running);
   CHECK(s.count(CMD_MODE) == mode_before && s.heat_gears() == gears_before);
   CHECK(s.count(CMD_SWING) == 1 && s.count(CMD_SHUTDOWN_TIMER) == 1 && s.count(CMD_CHILD_LOCK) == 1);
-  CHECK(s.count(CMD_DISPLAY_SLEEP) == 1 && s.count(CMD_TARGET_TEMP) == 1);
+  CHECK(s.count(CMD_DISPLAY_SLEEP) == 1 && s.count(CMD_TARGET_TEMP) == 0);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 25.0f) < 0.01f);
   s.finish();
 }
 
@@ -1371,8 +1373,9 @@ static void test_target_is_published() {
   CHECK(s.climate.publishes == before + 1);
   CHECK(std::fabs(s.climate.published.target_temperature - 23.0f) < 0.05f);
   s.step(1000);
-  CHECK(s.mcu.target_f100 == c_to_f100(23.0f));
-  CHECK(s.climate.publishes == before + 1);  // the MCU's silence about 0x15 adds nothing
+  CHECK(s.count(CMD_TARGET_TEMP) == 0);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 23.0f) < 0.01f);
+  CHECK(s.climate.publishes == before + 1);
   s.finish();
 }
 
@@ -1405,7 +1408,8 @@ static void test_climate_commands() {
   s.climate.make_call().set_swing_mode(climate::CLIMATE_SWING_HORIZONTAL).perform();
   s.step(2000);
   CHECK(s.count(CMD_POWER) == 0 && !s.mcu.running);
-  CHECK(s.mcu.target_f100 == c_to_f100(24.0f));
+  CHECK(s.count(CMD_TARGET_TEMP) == 0);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 24.0f) < 0.01f);
 
   s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT_COOL).perform();
   s.step(2000);
@@ -1419,7 +1423,8 @@ static void test_climate_commands() {
 
   s.climate.make_call().set_target_temperature(99.0f).perform();  // clamped to 30 °C / 86 °F
   s.step(1000);
-  CHECK(s.mcu.target_f100 == TARGET_MAX_F100);
+  CHECK(s.count(CMD_TARGET_TEMP) == 0);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - TARGET_MAX_C) < 0.01f);
   CHECK(!s.mcu.running);
   s.finish();
 }
@@ -1501,6 +1506,281 @@ static void test_manual_start_clears_old_gear() {
 }
 
 // ---------------------------------------------------------------------------
+// Protocol cleanup (0x15 TX removal) & portable night light core
+// ---------------------------------------------------------------------------
+
+static void test_target_temp_never_transmitted() {
+  g_test = "0x15 CMD_TARGET_TEMP is never transmitted while RX boot-zero guard stays intact";
+  Sim s;
+  s.climate.restored = climate::ClimateDeviceRestoreState{21.0f};
+  s.boot();
+  s.step(2000);
+
+  // Direct hub call updates target, clamps bounds, publishes climate immediately, and never sends 0x15.
+  const uint32_t pub0 = s.climate.publishes;
+  CHECK(!s.hub.set_target_temp_c(NAN, true));
+  CHECK(s.hub.set_target_temp_c(24.5f, true));
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 24.5f) < 0.01f);
+  CHECK(s.climate.publishes == pub0 + 1);
+  CHECK(std::fabs(s.climate.published.target_temperature - 24.5f) < 0.05f);
+
+  CHECK(s.hub.set_target_temp_c(2.0f, true));  // clamped to TARGET_MIN_C
+  CHECK(std::fabs(s.hub.get_target_temp_c() - TARGET_MIN_C) < 0.01f);
+  s.climate.make_call().set_target_temperature(22.0f).perform();
+  s.step(2000);
+  CHECK(s.count(CMD_TARGET_TEMP) == 0);
+  CHECK(s.mcu.target_f100 == 0);
+
+  // RX boot-zero protection still drops 0x0000 and out-of-range values, accepts valid panel updates.
+  s.push(s.mcu.frame(CMD_TARGET_TEMP, {0x00, 0x00}));
+  s.push(s.mcu.frame(CMD_TARGET_TEMP, {0x03, 0xE8}));  // 10.00 °F (below TARGET_MIN_F100)
+  s.step(200);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 22.0f) < 0.01f);
+
+  s.push(s.mcu.frame(CMD_TARGET_TEMP, {0x1B, 0x58}));  // 70.00 °F -> 21.11 °C
+  s.step(200);
+  CHECK(std::fabs(s.hub.get_target_temp_c() - 21.11f) < 0.02f);
+  CHECK(s.count(CMD_TARGET_TEMP) == 0);
+  s.finish();
+}
+
+static void test_night_light_custom_engine() {
+  g_test = "NightLightCustomEngine parsing, canonical spec, and 60 fps sampling across all 5 motions";
+  NightLightCustomEngine eng;
+  CHECK(eng.motion() == NightLightMotion::BLEND);
+  CHECK(eng.speed() == 50);
+  CHECK(eng.stop_count() == 3);
+  CHECK(eng.spec_string() == "blend|50|#f97316,#fb7185,#a78bfa");
+
+  // Invalid inputs rejected without disturbing existing state.
+  CHECK(!eng.configure("rainbow", 50, "#ff0000"));
+  CHECK(!eng.configure("", 50, "#ff0000"));
+  CHECK(!eng.configure("blend", 50, ""));
+  CHECK(!eng.configure("blend", 50, "   , ;  "));
+  CHECK(!eng.configure("blend", 50, "#12345"));
+  CHECK(!eng.configure("blend", 50, "#gggggg"));
+  CHECK(!eng.configure("blend", 50, "#1234567"));
+  CHECK(!eng.configure("blend", 50, "#010101,#020202,#030303,#040404,#050505,#060606,#070707,#080808,#090909"));
+  CHECK(eng.spec_string() == "blend|50|#f97316,#fb7185,#a78bfa");
+
+  // Case-insensitive motion, speed clamping, mixed separators, optional '#', 1..8 stops.
+  CHECK(eng.configure("  BrEaThE ", 0, "FF0000; #00ff00  0000FF"));
+  CHECK(eng.motion() == NightLightMotion::BREATHE);
+  CHECK(eng.speed() == 1);
+  CHECK(eng.stop_count() == 3);
+  CHECK(eng.spec_string() == "breathe|1|#ff0000,#00ff00,#0000ff");
+
+  CHECK(eng.configure("STEP", 250, "#112233,#445566,#778899,#aabbcc,#ddeeff,#001122,#334455,#667788"));
+  CHECK(eng.motion() == NightLightMotion::STEP);
+  CHECK(eng.speed() == 100);
+  CHECK(eng.stop_count() == 8);
+  CHECK(eng.spec_string() == "step|100|#112233,#445566,#778899,#aabbcc,#ddeeff,#001122,#334455,#667788");
+
+  // Single-stop BLEND stays steady.
+  CHECK(eng.configure("blend", 50, "#ff8000"));
+  for (uint32_t t = 0; t < 5000; t += 16) {
+    float r, g, b, bri;
+    eng.sample(t, r, g, b, bri);
+    CHECK(std::fabs(r - 1.0f) < 0.01f && std::fabs(g - 128.0f / 255.0f) < 0.01f && b < 0.01f);
+    CHECK(std::fabs(bri - 1.0f) < 0.001f);
+  }
+
+  // Exercise all 5 motions at 60 fps (16 ms step) with 2 stops (#ff0000, #0000ff).
+  struct MotionExpect {
+    const char *name;
+    float min_bri;
+    float max_bri;
+    bool varies_bri;
+  };
+  const MotionExpect cases[] = {
+      {"blend", 1.0f, 1.0f, false},
+      {"breathe", 0.12f, 1.0f, true},
+      {"pulse", 0.22f, 1.0f, true},
+      {"flicker", 0.45f, 1.0f, true},
+      {"step", 1.0f, 1.0f, false},
+  };
+  for (const auto &c : cases) {
+    CHECK(eng.configure(c.name, 75, "#ff0000,#0000ff"));
+    float seen_min_bri = 2.0f;
+    float seen_max_bri = -1.0f;
+    float seen_max_r = 0.0f;
+    float seen_max_b = 0.0f;
+    for (uint32_t t = 0; t < 12000; t += 16) {
+      float r = -1.0f, g = -1.0f, b = -1.0f, bri = -1.0f;
+      eng.sample(t, r, g, b, bri);
+      CHECK(r >= 0.0f && r <= 1.0f);
+      CHECK(g >= 0.0f && g <= 1.0f);
+      CHECK(b >= 0.0f && b <= 1.0f);
+      CHECK(bri >= c.min_bri - 0.001f && bri <= c.max_bri + 0.001f);
+      seen_min_bri = std::min(seen_min_bri, bri);
+      seen_max_bri = std::max(seen_max_bri, bri);
+      seen_max_r = std::max(seen_max_r, r);
+      seen_max_b = std::max(seen_max_b, b);
+    }
+    CHECK(seen_max_r > 0.9f && seen_max_b > 0.9f);
+    if (c.varies_bri) {
+      CHECK(seen_max_bri - seen_min_bri > 0.25f);
+    } else {
+      CHECK(seen_max_bri - seen_min_bri < 0.001f);
+    }
+  }
+
+  // Hub publishes initial spec to night_light_custom text sensor and updates on valid config only.
+  Sim s;
+  text_sensor::TextSensor custom_ts;
+  s.hub.set_night_light_custom_text_sensor(&custom_ts);
+  s.boot();
+  CHECK(custom_ts.state == "blend|50|#f97316,#fb7185,#a78bfa");
+  CHECK(!s.hub.set_night_light_custom("bogus", 50, "#ff0000"));
+  CHECK(custom_ts.state == "blend|50|#f97316,#fb7185,#a78bfa");
+  CHECK(s.hub.set_night_light_custom("pulse", 80, "#ffaa00,#00aaff"));
+  CHECK(custom_ts.state == "pulse|80|#ffaa00,#00aaff");
+  s.finish();
+}
+
+static void test_heater_glow_states() {
+  g_test = "sample_heater_glow covers fault, off, fan-only, auto idle, and heating Low/Med/High";
+  float r, g, b, bri;
+
+  // Fault inhibited: red #ef4444 pulse in [0.25, 1.0], ~1.2 s period.
+  float fault_min = 2.0f, fault_max = -1.0f;
+  for (uint32_t t = 0; t < 1200; t += 20) {
+    sample_heater_glow(t, true, MCU_MODE_HIGH, 0, true, r, g, b, bri);
+    CHECK(std::fabs(r - 239.0f / 255.0f) < 0.01f && std::fabs(g - 68.0f / 255.0f) < 0.01f &&
+          std::fabs(b - 68.0f / 255.0f) < 0.01f);
+    CHECK(bri >= 0.249f && bri <= 1.001f);
+    fault_min = std::min(fault_min, bri);
+    fault_max = std::max(fault_max, bri);
+  }
+  CHECK(fault_min < 0.27f && fault_max > 0.98f);
+
+  // Off standby: calm warm amber #ff9b4a, bri 0.18.
+  sample_heater_glow(1234, false, MCU_MODE_HIGH, 3, false, r, g, b, bri);
+  CHECK(std::fabs(r - 1.0f) < 0.01f && std::fabs(g - 155.0f / 255.0f) < 0.01f &&
+        std::fabs(b - 74.0f / 255.0f) < 0.01f);
+  CHECK(std::fabs(bri - 0.18f) < 0.001f);
+
+  // Fan Only: sky blue #38bdf8, bri in [0.55, 0.90].
+  float fan_min = 2.0f, fan_max = -1.0f;
+  for (uint32_t t = 0; t < 4000; t += 50) {
+    sample_heater_glow(t, true, MCU_MODE_FAN, 0, false, r, g, b, bri);
+    CHECK(std::fabs(r - 56.0f / 255.0f) < 0.01f && std::fabs(g - 189.0f / 255.0f) < 0.01f &&
+          std::fabs(b - 248.0f / 255.0f) < 0.01f);
+    CHECK(bri >= 0.549f && bri <= 0.901f);
+    fan_min = std::min(fan_min, bri);
+    fan_max = std::max(fan_max, bri);
+  }
+  CHECK(fan_min < 0.57f && fan_max > 0.88f);
+
+  // Auto idle: soft gold #fbbf24, bri in [0.40, 0.55].
+  float idle_min = 2.0f, idle_max = -1.0f;
+  for (uint32_t t = 0; t < 5000; t += 50) {
+    sample_heater_glow(t, true, MCU_MODE_AUTO, 0, false, r, g, b, bri);
+    CHECK(std::fabs(r - 251.0f / 255.0f) < 0.01f && std::fabs(g - 191.0f / 255.0f) < 0.01f &&
+          std::fabs(b - 36.0f / 255.0f) < 0.01f);
+    CHECK(bri >= 0.399f && bri <= 0.551f);
+    idle_min = std::min(idle_min, bri);
+    idle_max = std::max(idle_max, bri);
+  }
+  CHECK(idle_min < 0.42f && idle_max > 0.53f);
+
+  // Heating Low (1), Med (2), High (3) — both manual mode and Auto output gear.
+  struct HeatExpect {
+    uint8_t mode;
+    uint8_t gear;
+    float min_bri;
+    float max_bri;
+  };
+  const HeatExpect heat_cases[] = {
+      {MCU_MODE_LOW, 0, 0.45f, 0.65f},
+      {MCU_MODE_AUTO, 1, 0.45f, 0.65f},
+      {MCU_MODE_MEDIUM, 0, 0.65f, 0.85f},
+      {MCU_MODE_AUTO, 2, 0.65f, 0.85f},
+      {MCU_MODE_HIGH, 0, 0.82f, 1.00f},
+      {MCU_MODE_AUTO, 3, 0.82f, 1.00f},
+  };
+  for (const auto &hc : heat_cases) {
+    for (uint32_t t = 0; t < 4000; t += 40) {
+      sample_heater_glow(t, true, hc.mode, hc.gear, false, r, g, b, bri);
+      CHECK(r > 0.85f && r <= 1.0f && g >= 0.0f && g <= 1.0f && b >= 0.0f && b <= 0.25f);
+      CHECK(bri >= hc.min_bri - 0.001f && bri <= hc.max_bri + 0.001f);
+    }
+  }
+}
+
+static void test_night_light_ddp_receiver() {
+  g_test = "NightLightDdpReceiver v1 data, timecode, 0xFA/0xFB query, bad packets, and lease expiry";
+  NightLightDdpReceiver ddp(2500);
+  std::vector<uint8_t> reply;
+  CHECK(!ddp.active() && !ddp.expired(1000));
+
+  // Standard 10-byte DDP v1 PUSH packet with RGB=(12, 34, 56).
+  const uint8_t pkt_v1[] = {0x41, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 12, 34, 56};
+  CHECK(ddp.feed(pkt_v1, sizeof(pkt_v1), 1000, reply) == NightLightDdpReceiver::Result::PUSH);
+  CHECK(reply.empty());
+  CHECK(ddp.r() == 12 && ddp.g() == 34 && ddp.b() == 56);
+  CHECK(ddp.active() && ddp.last_rx_ms() == 1000);
+  CHECK(!ddp.expired(3499));
+  CHECK(ddp.expired(3500));
+  CHECK(ddp.rx == 1 && ddp.push == 1 && ddp.bad == 0 && ddp.query == 0);
+
+  // Timecode 14-byte DDP v1 PUSH packet (flags1 = 0x51) with RGB=(200, 100, 50).
+  const uint8_t pkt_tc[] = {0x51, 0x00, 0x0B, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+                            0xDE, 0xAD, 0xBE, 0xEF, 200, 100, 50};
+  CHECK(ddp.feed(pkt_tc, sizeof(pkt_tc), 2000, reply) == NightLightDdpReceiver::Result::PUSH);
+  CHECK(ddp.r() == 200 && ddp.g() == 100 && ddp.b() == 50);
+  CHECK(ddp.last_rx_ms() == 2000 && ddp.push == 2);
+
+  // Multi-packet: BUFFERED at offset 0 (R, G) then PUSH at offset 2 (B).
+  const uint8_t pkt_part1[] = {0x40, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 99, 88};
+  const uint8_t pkt_part2[] = {0x41, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 77};
+  CHECK(ddp.feed(pkt_part1, sizeof(pkt_part1), 2100, reply) == NightLightDdpReceiver::Result::BUFFERED);
+  CHECK(ddp.feed(pkt_part2, sizeof(pkt_part2), 2110, reply) == NightLightDdpReceiver::Result::PUSH);
+  CHECK(ddp.r() == 99 && ddp.g() == 88 && ddp.b() == 77);
+  CHECK(ddp.push == 3);
+
+  // 0xFA JSON status QUERY.
+  const uint8_t q_status[] = {0x42, 0x00, 0x00, 0xFA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  CHECK(ddp.feed(q_status, sizeof(q_status), 2200, reply) == NightLightDdpReceiver::Result::QUERY_REPLY);
+  CHECK(reply.size() > DDP_HEADER_LEN && reply[0] == DDP_REPLY_FLAGS1 && reply[3] == 0xFA);
+  std::string status_json(reinterpret_cast<const char *>(reply.data() + DDP_HEADER_LEN),
+                          reply.size() - DDP_HEADER_LEN);
+  CHECK(status_json.find("Librevee H7131") != std::string::npos);
+  CHECK(status_json.find("\"pixels\":1") != std::string::npos);
+
+  // 0xFB JSON config QUERY.
+  const uint8_t q_config[] = {0x42, 0x00, 0x00, 0xFB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  CHECK(ddp.feed(q_config, sizeof(q_config), 2210, reply) == NightLightDdpReceiver::Result::QUERY_REPLY);
+  CHECK(reply.size() > DDP_HEADER_LEN && reply[0] == DDP_REPLY_FLAGS1 && reply[3] == 0xFB);
+  std::string config_json(reinterpret_cast<const char *>(reply.data() + DDP_HEADER_LEN),
+                          reply.size() - DDP_HEADER_LEN);
+  CHECK(config_json.find("Librevee H7131") != std::string::npos);
+  CHECK(config_json.find("\"l\":1") != std::string::npos);
+  CHECK(ddp.query == 2);
+
+  // Bad packets rejected cleanly.
+  const uint8_t bad_short[] = {0x41, 0x00, 0x01};
+  const uint8_t bad_ver[] = {0x81, 0x00, 0x01, 0x01, 0, 0, 0, 0, 0, 3, 1, 2, 3};
+  const uint8_t bad_tc_short[] = {0x51, 0x00, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 1, 2};
+  const uint8_t bad_len[] = {0x41, 0x00, 0x01, 0x01, 0, 0, 0, 0, 0, 10, 1, 2, 3};
+  const uint8_t bad_dt[] = {0x41, 0x00, 0x09, 0x01, 0, 0, 0, 0, 0, 3, 1, 2, 3};
+  CHECK(ddp.feed(bad_short, sizeof(bad_short), 2300, reply) == NightLightDdpReceiver::Result::INVALID);
+  CHECK(ddp.feed(bad_ver, sizeof(bad_ver), 2300, reply) == NightLightDdpReceiver::Result::INVALID);
+  CHECK(ddp.feed(bad_tc_short, sizeof(bad_tc_short), 2300, reply) == NightLightDdpReceiver::Result::INVALID);
+  CHECK(ddp.feed(bad_len, sizeof(bad_len), 2300, reply) == NightLightDdpReceiver::Result::INVALID);
+  CHECK(ddp.feed(bad_dt, sizeof(bad_dt), 2300, reply) == NightLightDdpReceiver::Result::INVALID);
+  CHECK(ddp.bad == 5);
+
+  // Lease wraparound check across uint32_t overflow + clear_active().
+  const uint32_t near_wrap = 0xFFFFFFFFu - 1000u;
+  CHECK(ddp.feed(pkt_v1, sizeof(pkt_v1), near_wrap, reply) == NightLightDdpReceiver::Result::PUSH);
+  CHECK(!ddp.expired(near_wrap + 2499u));
+  CHECK(ddp.expired(near_wrap + 2500u));
+  ddp.clear_active();
+  CHECK(!ddp.active() && !ddp.expired(near_wrap + 5000u));
+}
+
+// ---------------------------------------------------------------------------
 // Latency report: `sim_h7131 latency` prints how long each user action takes, from the
 // climate call to the frame on the wire and to the moment Home Assistant is told the new
 // state (a climate publish_state()). The MCU is modelled with echo/answer delays that are
@@ -1546,12 +1826,12 @@ static Latency measure_latency(Act act, uint32_t phase_ms) {
   }
   const uint8_t cmd = act == Act::POWER_ON || act == Act::OFF ? CMD_POWER
                       : act == Act::MODE                      ? CMD_MODE
-                                                              : CMD_TARGET_TEMP;
+                                                              : 0;
   const int arg = act == Act::POWER_ON ? 1 : act == Act::OFF ? 0 : -1;
-  for (uint32_t t = 0; t <= 6000 && (out.wire_ms < 0 || out.ha_ms < 0); t += 10) {
+  for (uint32_t t = 0; t <= 6000 && ((cmd != 0 && out.wire_ms < 0) || out.ha_ms < 0); t += 10) {
     for (size_t i = sent0; i < s.sent.size(); i++) {
       const Sent &f = s.sent[i];
-      if (out.wire_ms < 0 && f.cmd == cmd && (arg < 0 || (!f.data.empty() && f.data[0] == arg))) {
+      if (cmd != 0 && out.wire_ms < 0 && f.cmd == cmd && (arg < 0 || (!f.data.empty() && f.data[0] == arg))) {
         out.wire_ms = static_cast<int>(f.at - t0);
       }
       if (act == Act::POWER_ON && out.mode_ms < 0 && f.cmd == CMD_MODE) {
@@ -1686,6 +1966,10 @@ int main(int argc, char **argv) {
   test_heater_stays_on();
   test_fan_only_start_never_heats();
   test_manual_start_clears_old_gear();
+  test_target_temp_never_transmitted();
+  test_night_light_custom_engine();
+  test_heater_glow_states();
+  test_night_light_ddp_receiver();
   if (g_failures != 0) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

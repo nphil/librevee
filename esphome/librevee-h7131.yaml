@@ -45,14 +45,25 @@ api:
   # Never reboot because Home Assistant is unreachable: the default (15 min) restarts the heater
   # every 15 minutes during an outage, and each restart pauses Auto heat for about a minute.
   reboot_timeout: 0s
-  # Room temperature for Auto mode. The Librevee Home Assistant integration calls this with
-  # every new reading of the room sensor chosen in the card settings (in °C; NaN = none).
+  # Room temperature for Auto mode and custom night light palette updates.
   actions:
     - action: set_room_temperature
       variables:
         temperature: float
       then:
         - lambda: id(room_temperature).publish_state(temperature);
+    - action: set_night_light_custom
+      variables:
+        motion: string
+        speed: int
+        colors: string
+      then:
+        - lambda: |-
+            if (id(h7131_hub).set_night_light_custom(motion, speed, colors)) {
+              auto call = id(night_light).turn_on();
+              call.set_effect("Custom");
+              call.perform();
+            }
 
 ota:
   - platform: esphome
@@ -105,6 +116,18 @@ librevee_h7131:
   auto_response_profile: balanced
   auto_hysteresis: 0.5
   auto_stage_hold: 30s
+  night_light_id: night_light
+  # Direct 1-pixel RGB DDP (UDP :4048) receiver for WLED, Hyperion, SignalRGB, LedFX and
+  # Librevee room sync. Restores previous night light state after 2.5 s of silence.
+  ddp: true
+  # Optional read-only 2 MiB HTTP flash backup. To take a backup, add `h7131_backup_token`
+  # (8..64 URL-safe chars) to secrets.yaml and uncomment this block plus `flash_backup_status`
+  # and `button` below, then press "Start Flash Backup" in Home Assistant and run:
+  #   curl -o h7131-flash.bin "http://<heater-ip>:8099/flash.bin?token=<token>"
+  # flash_backup:
+  #   token: !secret h7131_backup_token
+  #   port: 8099
+  #   window: 10min
 
 climate:
   - platform: librevee_h7131
@@ -209,6 +232,22 @@ text_sensor:
     mcu_firmware_version:
       id: mcu_fw_version_ts
       name: "MCU Firmware Version"
+    night_light_custom:
+      id: night_light_custom_ts
+      name: "Night Light Custom"
+      entity_category: diagnostic
+    # Uncomment together with `flash_backup:` above to see backup progress and checksums:
+    # flash_backup_status:
+    #   id: flash_backup_status_ts
+    #   name: "Flash Backup Status"
+
+# Uncomment together with `flash_backup:` above to expose the one-shot backup button:
+# button:
+#   - platform: librevee_h7131
+#     librevee_h7131_id: h7131_hub
+#     start_flash_backup:
+#       id: start_flash_backup_btn
+#       name: "Start Flash Backup"
 
 event:
   - platform: librevee_h7131
@@ -248,6 +287,16 @@ light:
     default_transition_length: 300ms
     restore_mode: RESTORE_DEFAULT_OFF
     effects:
+      - lambda:
+          name: "Custom"
+          update_interval: 16ms
+          lambda: |-
+            id(h7131_hub).apply_night_light_custom(millis());
+      - lambda:
+          name: "Heater Glow"
+          update_interval: 16ms
+          lambda: |-
+            id(h7131_hub).apply_heater_glow(millis());
       - pulse:
           name: "Pulse"
           transition_length: 1.5s
@@ -260,18 +309,18 @@ light:
           update_interval: 5s
       - lambda:
           name: "Ember Glow"
-          update_interval: 120ms
+          update_interval: 20ms
           lambda: |-
             static float phase = 0.0f;
-            phase += 0.14f;
+            phase += 0.024f;
             if (phase > 6.283185f) phase -= 6.283185f;
             float flicker = 0.72f + 0.18f * sinf(phase) + 0.10f * sinf(phase * 2.7f);
             if (flicker < 0.35f) flicker = 0.35f;
             if (flicker > 1.0f) flicker = 1.0f;
             auto call = id(night_light).turn_on();
-            call.set_transition_length(120);
+            call.set_transition_length(0);
             call.set_rgb(1.0f, 0.28f * flicker, 0.02f);
-            call.set_brightness(flicker);
+            call.set_color_brightness(flicker);
             call.set_publish(false);
             call.set_save(false);
             call.perform();
@@ -282,45 +331,49 @@ light:
       # The effects below only change the colour, so the brightness you set is kept.
       - lambda:
           name: "Rainbow"
-          update_interval: 100ms
+          update_interval: 20ms
           lambda: |-
-            static int hue = 0;
-            hue = (hue + 1) % 360;
+            static float hue = 0.0f;
+            hue += 0.2f;
+            if (hue >= 360.0f) hue -= 360.0f;
             float r, g, b;
-            hsv_to_rgb(hue, 1.0f, 1.0f, r, g, b);
+            hsv_to_rgb(static_cast<int>(hue), 1.0f, 1.0f, r, g, b);
             auto call = id(night_light).turn_on();
-            call.set_transition_length(100);
+            call.set_transition_length(0);
             call.set_rgb(r, g, b);
+            call.set_color_brightness(1.0f);
             call.set_publish(false);
             call.set_save(false);
             call.perform();
       - lambda:
           name: "Ocean"
-          update_interval: 150ms
+          update_interval: 20ms
           lambda: |-
             static float phase = 0.0f;
-            phase += 0.03f;
+            phase += 0.004f;
             if (phase > 6.283185f) phase -= 6.283185f;
             float r, g, b;
             hsv_to_rgb(static_cast<int>(200.0f + 28.0f * sinf(phase)), 1.0f, 1.0f, r, g, b);
             auto call = id(night_light).turn_on();
-            call.set_transition_length(150);
+            call.set_transition_length(0);
             call.set_rgb(r, g, b);
+            call.set_color_brightness(1.0f);
             call.set_publish(false);
             call.set_save(false);
             call.perform();
       - lambda:
           name: "Sunset"
-          update_interval: 150ms
+          update_interval: 20ms
           lambda: |-
             static float phase = 0.0f;
-            phase += 0.025f;
+            phase += 0.0033f;
             if (phase > 6.283185f) phase -= 6.283185f;
             float r, g, b;
             hsv_to_rgb(static_cast<int>(360.0f + 8.0f + 22.0f * sinf(phase)) % 360, 1.0f, 1.0f, r, g, b);
             auto call = id(night_light).turn_on();
-            call.set_transition_length(150);
+            call.set_transition_length(0);
             call.set_rgb(r, g, b);
+            call.set_color_brightness(1.0f);
             call.set_publish(false);
             call.set_save(false);
             call.perform();

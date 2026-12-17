@@ -5,6 +5,9 @@
 #ifdef USE_WIFI
 #include "esphome/components/wifi/wifi_component.h"
 #endif
+#ifdef USE_NETWORK
+#include "esphome/components/network/util.h"
+#endif
 #ifdef USE_CAPTIVE_PORTAL
 #include "esphome/components/captive_portal/captive_portal.h"
 #endif
@@ -13,6 +16,8 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 
@@ -82,6 +87,22 @@ void LibreveeH7131::setup() {
     this->mcu_connected_bs_->publish_state(false);
   }
 #endif
+#ifdef USE_TEXT_SENSOR
+  if (this->night_light_custom_ts_ != nullptr) {
+    this->night_light_custom_ts_->publish_state(this->night_light_custom_.spec_string());
+  }
+#if defined(USE_LIBRETINY) && defined(USE_LIBREVEE_H7131_FLASH_BACKUP)
+  if (this->flash_backup_status_ts_ != nullptr && this->flash_backup_.configured()) {
+    this->flash_backup_status_ts_->publish_state("idle");
+  }
+#endif
+#endif
+#ifdef USE_LIGHT
+  if (this->night_light_ != nullptr && !this->ddp_listener_registered_) {
+    this->night_light_->add_remote_values_listener(&this->ddp_light_listener_);
+    this->ddp_listener_registered_ = true;
+  }
+#endif
 
   // Initial MCU handshake: first heartbeat (0x00), status poll, temp poll, MCU SW version query
   const uint8_t hb0 = 0x00;
@@ -108,6 +129,17 @@ void LibreveeH7131::dump_config() {
   }
   ESP_LOGCONFIG(TAG, "  Auto profile: %s (hysteresis=%.2f°C, stage_hold=%u ms)", prof,
                 this->auto_hysteresis_c_, this->auto_stage_hold_ms_);
+  if (this->ddp_enabled_) {
+    ESP_LOGCONFIG(TAG, "  Night light DDP: YES (UDP %u, lease=%" PRIu32 " ms)", this->ddp_port_,
+                  this->ddp_.lease_ms());
+  } else {
+    ESP_LOGCONFIG(TAG, "  Night light DDP: NO");
+  }
+#if defined(USE_LIBRETINY) && defined(USE_LIBREVEE_H7131_FLASH_BACKUP)
+  ESP_LOGCONFIG(TAG, "  Flash backup: %s", this->flash_backup_.configured() ? "configured" : "off");
+#else
+  ESP_LOGCONFIG(TAG, "  Flash backup: off");
+#endif
 }
 
 void LibreveeH7131::loop() {
@@ -195,6 +227,19 @@ void LibreveeH7131::loop() {
   this->service_off_(now);
   this->service_mode_(now);
   this->flush_tx_queue_(now);
+
+  if (this->ddp_enabled_) {
+    this->ddp_loop_(now);
+  }
+#if defined(USE_LIBRETINY) && defined(USE_LIBREVEE_H7131_FLASH_BACKUP)
+  this->flash_backup_.loop(now);
+#ifdef USE_TEXT_SENSOR
+  std::string fb_status;
+  if (this->flash_backup_.take_status(fb_status) && this->flash_backup_status_ts_ != nullptr) {
+    this->flash_backup_status_ts_->publish_state(fb_status);
+  }
+#endif
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +477,7 @@ void LibreveeH7131::on_shutdown() {
   const bool auto_possible = !this->has_status_ || this->power_on_recent_(called) || auto_requested ||
                              this->mcu_mode_ == MCU_MODE_AUTO;
   if (!this->off_pending_ && !auto_possible) {
+    this->ddp_shutdown_();
     return;
   }
   const uint32_t since_tx = called - this->last_tx_ms_;
@@ -444,6 +490,7 @@ void LibreveeH7131::on_shutdown() {
     this->send_idle_now_(millis());
   }
   this->flush();
+  this->ddp_shutdown_();
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,20 +1300,15 @@ bool LibreveeH7131::set_display_sleep(bool on) {
   return true;
 }
 
-bool LibreveeH7131::set_target_temp_c(float temp_c, bool send_to_mcu) {
+bool LibreveeH7131::set_target_temp_c(float temp_c, bool /*send_to_mcu*/) {
   if (std::isnan(temp_c)) {
     return false;
   }
   const float clamped = std::max(TARGET_MIN_C, std::min(TARGET_MAX_C, temp_c));
   this->target_temp_c_ = clamped;
-  if (send_to_mcu) {
-    const uint16_t raw = c_to_centi_f(clamped);
-    const uint8_t payload[2] = {
-        static_cast<uint8_t>((raw >> 8) & 0xFF),
-        static_cast<uint8_t>(raw & 0xFF),
-    };
-    this->enqueue_frame_(CMD_TARGET_TEMP, payload, 2, true);
-  }
+  // Disassembly of stock 1.00.29 confirmed it never transmits CMD_TARGET_TEMP (0x15)
+  // and the MCU ignores it silently. Keep target temperature locally and publish immediately.
+  this->publish_climate_();
   return true;
 }
 
@@ -1274,6 +1316,300 @@ void LibreveeH7131::set_restored_target_temp_c(float temp_c) {
   if (!std::isnan(temp_c) && temp_c >= TARGET_MIN_C && temp_c <= TARGET_MAX_C) {
     this->target_temp_c_ = temp_c;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only HTTP flash backup
+// ---------------------------------------------------------------------------
+
+void LibreveeH7131::configure_flash_backup(const std::string &token, uint16_t port, uint32_t window_ms) {
+#if defined(USE_LIBRETINY) && defined(USE_LIBREVEE_H7131_FLASH_BACKUP)
+  this->flash_backup_.configure(token, port, window_ms);
+#else
+  (void) token;
+  (void) port;
+  (void) window_ms;
+#endif
+}
+
+void LibreveeH7131::start_flash_backup() {
+#if defined(USE_LIBRETINY) && defined(USE_LIBREVEE_H7131_FLASH_BACKUP)
+  if (!this->flash_backup_.configured()) {
+    ESP_LOGW(TAG, "Flash backup is not configured");
+    return;
+  }
+#ifdef USE_NETWORK
+  if (!network::is_connected()) {
+    ESP_LOGW(TAG, "Flash backup needs Wi-Fi");
+    return;
+  }
+#elif defined(USE_WIFI)
+  if (wifi::global_wifi_component == nullptr || !wifi::global_wifi_component->is_connected()) {
+    ESP_LOGW(TAG, "Flash backup needs Wi-Fi");
+    return;
+  }
+#endif
+  this->flash_backup_.open_window(millis());
+#else
+  ESP_LOGW(TAG, "Flash backup is not enabled in this build");
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Night light custom effect engine, Heater Glow & DDP receiver (UDP :4048)
+// Never touches MCU UART.
+// ---------------------------------------------------------------------------
+
+bool LibreveeH7131::set_night_light_custom(const std::string &motion, int speed, const std::string &colors) {
+  if (!this->night_light_custom_.configure(motion, speed, colors)) {
+    ESP_LOGW(TAG, "Rejected invalid night light custom spec: motion='%s' speed=%d colors='%s'",
+             motion.c_str(), speed, colors.c_str());
+    return false;
+  }
+  ESP_LOGI(TAG, "Night light custom effect updated: %s", this->night_light_custom_.spec_string().c_str());
+#ifdef USE_TEXT_SENSOR
+  if (this->night_light_custom_ts_ != nullptr) {
+    this->night_light_custom_ts_->publish_state(this->night_light_custom_.spec_string());
+  }
+#endif
+  return true;
+}
+
+void LibreveeH7131::apply_night_light_rgb_(float r, float g, float b, float bri_scale) {
+#ifdef USE_LIGHT
+  if (this->night_light_ == nullptr) {
+    return;
+  }
+  const float cr = std::max(0.0f, std::min(1.0f, r));
+  const float cg = std::max(0.0f, std::min(1.0f, g));
+  const float cb = std::max(0.0f, std::min(1.0f, b));
+  const float cbri = std::max(0.0f, std::min(1.0f, bri_scale));
+  const float max_c = std::max(cr, std::max(cg, cb));
+  auto call = this->night_light_->turn_on();
+  call.set_transition_length(0);
+  if (max_c <= 0.0f || cbri <= 0.0f) {
+    call.set_color_brightness(0.0f);
+  } else {
+    call.set_rgb(cr / max_c, cg / max_c, cb / max_c);
+    call.set_color_brightness(cbri * max_c);
+  }
+  call.set_publish(false);
+  call.set_save(false);
+  call.perform();
+#else
+  (void) r;
+  (void) g;
+  (void) b;
+  (void) bri_scale;
+#endif
+}
+
+void LibreveeH7131::apply_night_light_custom(uint32_t now_ms) {
+  float r = 0.0f, g = 0.0f, b = 0.0f, bri = 1.0f;
+  this->night_light_custom_.sample(now_ms, r, g, b, bri);
+  this->apply_night_light_rgb_(r, g, b, bri);
+}
+
+void LibreveeH7131::apply_heater_glow(uint32_t now_ms) {
+  float r = 0.0f, g = 0.0f, b = 0.0f, bri = 1.0f;
+  sample_heater_glow(now_ms, this->appliance_running_, this->mcu_mode_, this->auto_output_,
+                     this->control_inhibited_, r, g, b, bri);
+  this->apply_night_light_rgb_(r, g, b, bri);
+}
+
+#ifdef USE_LIBRETINY
+bool LibreveeH7131::ddp_open_socket_() {
+  auto s = socket::socket_loop_monitored(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+  if (s == nullptr) {
+    return false;
+  }
+  int enable = 1;
+  s->setsockopt(SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
+  struct sockaddr_storage addr;
+  socklen_t len =
+      socket::set_sockaddr(reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr), "0.0.0.0", this->ddp_port_);
+  if (len == 0 || s->setblocking(false) != 0 || s->bind(reinterpret_cast<struct sockaddr *>(&addr), len) != 0) {
+    ESP_LOGE(TAG, "Cannot bind night light DDP UDP %u (errno %d)", this->ddp_port_, errno);
+    return false;
+  }
+  this->ddp_sock_ = std::move(s);
+  return true;
+}
+
+void LibreveeH7131::ddp_service_(uint32_t now) {
+  static constexpr int DDP_DATAGRAMS_PER_LOOP = 8;
+  std::vector<uint8_t> reply;
+  for (int i = 0; i < DDP_DATAGRAMS_PER_LOOP; i++) {
+    struct sockaddr_storage from;
+    socklen_t from_len = sizeof(from);
+    ssize_t n = this->ddp_sock_->recvfrom(this->ddp_buf_, sizeof(this->ddp_buf_),
+                                          reinterpret_cast<struct sockaddr *>(&from), &from_len);
+    if (n <= 0) {
+      return;
+    }
+    if (from.ss_family != AF_INET) {
+      this->ddp_.rx++;
+      this->ddp_.bad++;
+      continue;
+    }
+    reply.clear();
+    const NightLightDdpReceiver::Result res =
+        this->ddp_.feed(this->ddp_buf_, static_cast<size_t>(n), now, reply);
+    if (res == NightLightDdpReceiver::Result::QUERY_REPLY && !reply.empty()) {
+      this->ddp_sock_->sendto(reply.data(), reply.size(), 0, reinterpret_cast<struct sockaddr *>(&from), from_len);
+    } else if (res == NightLightDdpReceiver::Result::PUSH) {
+      this->ddp_handle_push_();
+    }
+  }
+}
+#endif  // USE_LIBRETINY
+
+void LibreveeH7131::ddp_loop_(uint32_t now) {
+#ifdef USE_LIBRETINY
+  bool net_up = false;
+#ifdef USE_NETWORK
+  net_up = network::is_connected();
+#elif defined(USE_WIFI)
+  net_up = (wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected());
+#endif
+  if (net_up) {
+    if (this->ddp_sock_ == nullptr) {
+      if (this->ddp_retry_ms_ == 0 || now - this->ddp_retry_ms_ >= 10000) {
+        this->ddp_retry_ms_ = now == 0 ? 1 : now;
+        if (this->ddp_open_socket_()) {
+          ESP_LOGI(TAG, "Night light DDP receiver listening on UDP %u", this->ddp_port_);
+        }
+      }
+    }
+    if (this->ddp_sock_ != nullptr) {
+      this->ddp_service_(now);
+    }
+  }
+#endif
+  if (this->ddp_.expired(now)) {
+    this->ddp_end_stream_();
+  }
+}
+
+void LibreveeH7131::on_night_light_user_update_() {
+  if (this->ddp_writing_) {
+    return;
+  }
+  if (this->ddp_.active() || this->ddp_snapshot_.valid) {
+    this->ddp_user_override_ = true;
+    this->ddp_snapshot_.valid = false;
+    ESP_LOGI(TAG, "Night light changed by user; yielding active DDP stream");
+  }
+}
+
+void LibreveeH7131::ddp_handle_push_() {
+#ifdef USE_LIGHT
+  if (this->night_light_ == nullptr || this->ddp_user_override_) {
+    return;
+  }
+  this->ddp_writing_ = true;
+  if (!this->ddp_snapshot_.valid) {
+    const auto &rv = this->night_light_->remote_values;
+    this->ddp_snapshot_.valid = true;
+    this->ddp_snapshot_.was_on = rv.is_on();
+    this->ddp_snapshot_.r = rv.get_red();
+    this->ddp_snapshot_.g = rv.get_green();
+    this->ddp_snapshot_.b = rv.get_blue();
+    this->ddp_snapshot_.brightness = rv.get_brightness();
+    this->ddp_snapshot_.color_brightness = rv.get_color_brightness();
+    const auto fx = this->night_light_->get_effect_name();
+    this->ddp_snapshot_.effect_name.assign(fx.c_str(), fx.size());
+
+    if (this->night_light_->get_current_effect_index() != 0) {
+      auto stop_fx = this->night_light_->make_call();
+      stop_fx.set_effect(static_cast<uint32_t>(0));
+      stop_fx.set_publish(false);
+      stop_fx.set_save(false);
+      stop_fx.perform();
+    }
+  }
+
+  const float rf = static_cast<float>(this->ddp_.r()) / 255.0f;
+  const float gf = static_cast<float>(this->ddp_.g()) / 255.0f;
+  const float bf = static_cast<float>(this->ddp_.b()) / 255.0f;
+  const float max_c = std::max(rf, std::max(gf, bf));
+
+  auto call = this->night_light_->turn_on();
+  call.set_transition_length(0);
+  call.set_brightness(1.0f);
+  if (max_c <= 0.0f) {
+    call.set_color_brightness(0.0f);
+  } else {
+    call.set_rgb(rf / max_c, gf / max_c, bf / max_c);
+    call.set_color_brightness(max_c);
+  }
+  call.set_publish(false);
+  call.set_save(false);
+  call.perform();
+  this->ddp_writing_ = false;
+#endif
+}
+
+void LibreveeH7131::ddp_end_stream_() {
+  this->ddp_.clear_active();
+  this->ddp_user_override_ = false;
+#ifdef USE_LIGHT
+  if (!this->ddp_snapshot_.valid || this->night_light_ == nullptr) {
+    this->ddp_snapshot_.valid = false;
+    return;
+  }
+  const DdpLightSnapshot snap = this->ddp_snapshot_;
+  this->ddp_snapshot_.valid = false;
+
+  this->ddp_writing_ = true;
+  if (!snap.was_on) {
+    auto call = this->night_light_->turn_off();
+    call.set_transition_length(0);
+    call.set_publish(false);
+    call.set_save(false);
+    call.perform();
+    this->ddp_writing_ = false;
+    return;
+  }
+
+  auto call = this->night_light_->turn_on();
+  call.set_transition_length(0);
+  call.set_rgb(snap.r, snap.g, snap.b);
+  call.set_brightness(snap.brightness);
+  call.set_color_brightness(snap.color_brightness);
+  call.set_publish(false);
+  call.set_save(false);
+  call.perform();
+
+  if (!snap.effect_name.empty() && snap.effect_name != "None") {
+    auto fx = this->night_light_->make_call();
+    fx.set_effect(snap.effect_name);
+    fx.set_publish(false);
+    fx.set_save(false);
+    fx.perform();
+  }
+  this->ddp_writing_ = false;
+#else
+  this->ddp_snapshot_.valid = false;
+#endif
+}
+
+void LibreveeH7131::ddp_shutdown_() {
+  const bool had_snapshot = this->ddp_snapshot_.valid;
+  if (this->ddp_.active() || this->ddp_snapshot_.valid) {
+    this->ddp_end_stream_();
+  }
+  this->ddp_user_override_ = false;
+#ifdef USE_LIGHT
+  if (had_snapshot && this->night_light_ != nullptr) {
+    this->night_light_->loop();
+  }
+#else
+  (void) had_snapshot;
+#endif
+#ifdef USE_LIBRETINY
+  this->ddp_sock_.reset();
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,9 +1743,14 @@ void LibreveeH7131Climate::control(const climate::ClimateCall &call) {
   // Handle target temperature first so Auto mode starts with the requested setpoint
   if (call.get_target_temperature().has_value()) {
     const float tgt = *call.get_target_temperature();
+    const float prev = this->target_temperature;
     this->parent_->set_target_temp_c(tgt, true);
     this->target_temperature = this->parent_->get_target_temp_c();
-    this->target_dirty_ = true;
+    // set_target_temp_c() already published via sync_from_hub() when the value changed;
+    // only mark dirty if target didn't move so an explicit user call still confirms once.
+    if (!std::isnan(prev) && std::fabs(prev - this->target_temperature) < 0.05f) {
+      this->target_dirty_ = true;
+    }
   }
 
   // Handle horizontal oscillation / swing
@@ -1631,6 +1972,24 @@ void LibreveeH7131ShutdownTimerNumber::control(float value) {
 }
 
 #endif  // USE_NUMBER
+
+// ---------------------------------------------------------------------------
+// Flash backup button entity
+// ---------------------------------------------------------------------------
+
+#ifdef USE_BUTTON
+
+void LibreveeH7131FlashBackupButton::dump_config() {
+  LOG_BUTTON("", "Librevee H7131 Flash Backup", this);
+}
+
+void LibreveeH7131FlashBackupButton::press_action() {
+  if (this->parent_ != nullptr) {
+    this->parent_->start_flash_backup();
+  }
+}
+
+#endif  // USE_BUTTON
 
 }  // namespace librevee_h7131
 }  // namespace esphome

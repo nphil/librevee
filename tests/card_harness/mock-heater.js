@@ -33,6 +33,9 @@
     log: P.get("log") !== "0",
     admin: P.get("admin") !== "0",
     nl: (P.get("nl") || "").toLowerCase(),
+    nleff: P.get("nleff") || "",
+    slug: (P.get("slug") || "").replace(/[^a-z0-9_]/gi, "").toLowerCase(),
+    svcslug: (P.get("svcslug") || "").replace(/[^a-z0-9_]/gi, "").toLowerCase(),
     timer: P.get("timer") === null ? null : Number(P.get("timer")),
     stale: P.get("stale") === "1",
     limit: P.get("limit") || "",
@@ -101,7 +104,8 @@
 
   // ---------------------------------------------------------------- the demo heater
   const stock = Q.heater === "stock";
-  const ID = "demo_heater";
+  const ID = Q.slug || "demo_heater";
+  const SVC_ID = Q.svcslug || ID;
   const E = {
     climate: `climate.${ID}`,
     power: `switch.${ID}`,
@@ -110,6 +114,7 @@
     dsleep: `switch.${ID}_display_sleep`,
     autostop: `switch.${ID}_auto_stop`,
     nl: `light.${ID}_night_light`,
+    nlCustom: `sensor.${ID}_night_light_custom`,
     temp: `sensor.${ID}_temperature`,
     room: `sensor.${ID}_room_temperature`,
     timer: `number.${ID}_shutdown_timer`,
@@ -133,7 +138,8 @@
 
   const S = {
     hvac: "heat", level: Q.level, action: "heating", swing: false, lock: false,
-    nl: { on: Q.nl === "on", rgb: [249, 115, 22], bri: 153, effect: "None" },
+    nl: { on: Q.nl === "on", rgb: [249, 115, 22], bri: 153, effect: Q.nleff || "None" },
+    nlCustom: "blend|50|#f97316,#fb7185,#a78bfa",
     timer: Q.timer ?? 0, room: 65, target: 66, roomSensor: stock || Q.room === "none" ? null : E.bedroom,
     dsleep: false, autostop: true, online: true, unavailable: false,
     faults: { overheat: false, tip: false, sensorFault: false, guard: false, inhibited: false, sd24: false },
@@ -209,11 +215,19 @@
     if (Q.tiles >= 3) put(ua ? un(E.lock) : mk(E.lock, on(S.lock), { friendly_name: `${NAME} Child lock` }));
     if (!stock) put(ua ? un(E.dsleep) : mk(E.dsleep, on(S.dsleep), { friendly_name: `${NAME} Display sleep` }));
     if (stock) put(ua ? un(E.autostop) : mk(E.autostop, on(S.autostop), { friendly_name: `${NAME} Auto stop` }));
-    if (Q.tiles >= 2) put(ua ? un(E.nl) : mk(E.nl, on(S.nl.on), {
-      friendly_name: `${NAME} Night light`, supported_color_modes: ["rgb"], color_mode: "rgb",
-      rgb_color: S.nl.on ? S.nl.rgb : null, brightness: S.nl.on ? S.nl.bri : null,
-      effect_list: ["None", "Ember Glow", "Ocean", "Rainbow", "Breathing"], effect: S.nl.on ? S.nl.effect : null,
-    }));
+    if (Q.tiles >= 2) {
+      put(ua ? un(E.nl) : mk(E.nl, on(S.nl.on), {
+        friendly_name: `${NAME} Night light`, supported_color_modes: ["rgb"], color_mode: "rgb",
+        rgb_color: S.nl.on ? S.nl.rgb : null, brightness: S.nl.on ? S.nl.bri : null,
+        effect_list: stock
+          ? ["None", "Ember Glow", "Ocean", "Rainbow", "Breathing"]
+          : ["None", "Ember Glow", "Ocean", "Rainbow", "Breathing", "Heater Glow", "Custom"],
+        effect: S.nl.on ? S.nl.effect : null,
+      }));
+      if (!stock) {
+        put(ua ? un(E.nlCustom) : mk(E.nlCustom, S.nlCustom, { friendly_name: `${NAME} Night light custom` }));
+      }
+    }
     put(ua ? un(E.temp) : mk(E.temp, S.room, { friendly_name: `${NAME} Temperature`, device_class: "temperature", unit_of_measurement: "°F" }));
     if (S.roomSensor && !ua) {
       put(mk(E.room, S.roomSensor === E.hall ? S.room - 1 : S.room, { friendly_name: `${NAME} Room temperature`, device_class: "temperature", unit_of_measurement: "°F" }));
@@ -256,6 +270,17 @@
   const hass = {
     states,
     entities,
+    services: stock
+      ? { light: { turn_on: {}, turn_off: {} } }
+      : {
+          light: { turn_on: {}, turn_off: {} },
+          esphome: {
+            [`${SVC_ID}_set_night_light_custom`]: {
+              name: "Set night light custom",
+              fields: { motion: {}, speed: {}, colors: {} },
+            },
+          },
+        },
     devices: { "dev-heater": { id: "dev-heater", name: NAME } },
     themes: { darkMode: Q.theme !== "light" },
     locale: { language: "en", number_format: "language", time_format: "12", time_zone: "local", first_weekday: "language" },
@@ -309,6 +334,18 @@
   const PRESET = { Auto: "auto", Low: "low", Medium: "medium", High: "high" };
 
   function handleService(domain, service, data, target) {
+    if (!stock && domain === "esphome" && service === `${SVC_ID}_set_night_light_custom`) {
+      const motion = String(data.motion || "blend").toLowerCase();
+      const speed = clamp(Math.round(Number(data.speed ?? 50)), 1, 100);
+      const colors = String(data.colors || "#f97316")
+        .split(",")
+        .map((c) => c.trim().toLowerCase())
+        .filter((c) => /^#[0-9a-f]{6}$/.test(c))
+        .slice(0, 8);
+      S.nlCustom = `${motion}|${speed}|${colors.length ? colors.join(",") : "#f97316"}`;
+      scheduleCommit();
+      return;
+    }
     const ids = idsOf(data, target);
     const one = ids[0] || "";
     switch (`${domain}.${service}`) {

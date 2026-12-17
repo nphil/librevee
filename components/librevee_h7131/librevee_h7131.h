@@ -5,6 +5,9 @@
 #include "esphome/core/hal.h"
 #include "esphome/components/uart/uart.h"
 
+#include "night_light_core.h"
+#include "flash_backup.h"
+
 #ifdef USE_CLIMATE
 #include "esphome/components/climate/climate.h"
 #endif
@@ -26,9 +29,19 @@
 #ifdef USE_EVENT
 #include "esphome/components/event/event.h"
 #endif
+#ifdef USE_BUTTON
+#include "esphome/components/button/button.h"
+#endif
+#ifdef USE_LIGHT
+#include "esphome/components/light/light_state.h"
+#endif
+#ifdef USE_LIBRETINY
+#include "esphome/components/socket/socket.h"
+#endif
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace esphome {
@@ -213,6 +226,19 @@ class LibreveeH7131Event : public event::Event, public Component {
 };
 #endif
 
+#ifdef USE_BUTTON
+class LibreveeH7131FlashBackupButton : public button::Button, public Component {
+ public:
+  void set_parent(LibreveeH7131 *parent) { this->parent_ = parent; }
+  void dump_config() override;
+
+ protected:
+  void press_action() override;
+
+  LibreveeH7131 *parent_{nullptr};
+};
+#endif
+
 class LibreveeH7131 : public Component, public uart::UARTDevice {
  public:
   void setup() override;
@@ -230,6 +256,14 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   void set_auto_response_profile(AutoResponseProfile profile) { this->auto_profile_ = profile; }
   void set_auto_hysteresis_c(float hysteresis) { this->auto_hysteresis_c_ = hysteresis; }
   void set_auto_stage_hold_ms(uint32_t ms) { this->auto_stage_hold_ms_ = ms; }
+#ifdef USE_LIGHT
+  void set_night_light(light::LightState *light) { this->night_light_ = light; }
+#endif
+  void set_ddp_enabled(bool enabled) { this->ddp_enabled_ = enabled; }
+  void set_ddp_port(uint16_t port) { this->ddp_port_ = port; }
+  void set_ddp_lease_ms(uint32_t ms) { this->ddp_.set_lease_ms(ms); }
+  void configure_flash_backup(const std::string &token, uint16_t port, uint32_t window_ms);
+  void start_flash_backup();
 
   // Entity registration
 #ifdef USE_CLIMATE
@@ -279,6 +313,12 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   void set_mcu_firmware_version_text_sensor(text_sensor::TextSensor *ts) {
     this->mcu_fw_version_ts_ = ts;
   }
+  void set_flash_backup_status_text_sensor(text_sensor::TextSensor *ts) {
+    this->flash_backup_status_ts_ = ts;
+  }
+  void set_night_light_custom_text_sensor(text_sensor::TextSensor *ts) {
+    this->night_light_custom_ts_ = ts;
+  }
 #endif
 #ifdef USE_EVENT
   void set_panel_interaction_event(LibreveeH7131Event *ev) { this->panel_interaction_event_ = ev; }
@@ -294,6 +334,12 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   bool set_display_sleep(bool on);
   bool set_target_temp_c(float temp_c, bool send_to_mcu = true);
   void set_restored_target_temp_c(float temp_c);
+
+  // Night light custom effect engine & heater glow (independent of MCU UART)
+  bool set_night_light_custom(const std::string &motion, int speed, const std::string &colors);
+  const std::string &get_night_light_custom_spec() const { return this->night_light_custom_.spec_string(); }
+  void apply_night_light_custom(uint32_t now_ms);
+  void apply_heater_glow(uint32_t now_ms);
 
   // State getters
   bool is_mcu_connected() const { return this->mcu_connected_; }
@@ -361,6 +407,16 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   void publish_climate_();
   void publish_switches_();
   void publish_warnings_(uint8_t raw_flags);
+  void apply_night_light_rgb_(float r, float g, float b, float bri_scale);
+  void ddp_loop_(uint32_t now);
+  void ddp_handle_push_();
+  void ddp_end_stream_();
+  void ddp_shutdown_();
+  void on_night_light_user_update_();
+#ifdef USE_LIBRETINY
+  bool ddp_open_socket_();
+  void ddp_service_(uint32_t now);
+#endif
 
   // Configuration
   uint32_t status_interval_ms_{5000};
@@ -473,10 +529,54 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
 #endif
 #ifdef USE_TEXT_SENSOR
   text_sensor::TextSensor *mcu_fw_version_ts_{nullptr};
+  text_sensor::TextSensor *flash_backup_status_ts_{nullptr};
+  text_sensor::TextSensor *night_light_custom_ts_{nullptr};
 #endif
 #ifdef USE_EVENT
   LibreveeH7131Event *panel_interaction_event_{nullptr};
   LibreveeH7131Event *light_button_event_{nullptr};
+#endif
+#ifdef USE_LIGHT
+  light::LightState *night_light_{nullptr};
+#endif
+
+  // Night light custom engine & DDP receiver (never touches MCU UART)
+  NightLightCustomEngine night_light_custom_;
+  bool ddp_enabled_{false};
+  uint16_t ddp_port_{DDP_PORT_DEFAULT};
+  NightLightDdpReceiver ddp_;
+  struct DdpLightSnapshot {
+    bool valid{false};
+    bool was_on{false};
+    float r{1.0f};
+    float g{1.0f};
+    float b{1.0f};
+    float brightness{1.0f};
+    float color_brightness{1.0f};
+    std::string effect_name;
+  } ddp_snapshot_;
+  bool ddp_writing_{false};
+  bool ddp_user_override_{false};
+#ifdef USE_LIGHT
+  class DdpLightListener : public light::LightRemoteValuesListener {
+   public:
+    explicit DdpLightListener(LibreveeH7131 *parent) : parent_(parent) {}
+    void on_light_remote_values_update() override { this->parent_->on_night_light_user_update_(); }
+
+   private:
+    LibreveeH7131 *parent_;
+  };
+  DdpLightListener ddp_light_listener_{this};
+  bool ddp_listener_registered_{false};
+#endif
+#ifdef USE_LIBRETINY
+  static constexpr size_t DDP_RX_BUF_SIZE = 512;
+  std::unique_ptr<socket::Socket> ddp_sock_;
+  uint32_t ddp_retry_ms_{0};
+  uint8_t ddp_buf_[DDP_RX_BUF_SIZE]{};
+#endif
+#if defined(USE_LIBRETINY) && defined(USE_LIBREVEE_H7131_FLASH_BACKUP)
+  FlashBackupServer flash_backup_;
 #endif
 };
 

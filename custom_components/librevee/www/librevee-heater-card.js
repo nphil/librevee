@@ -10,7 +10,7 @@
  * "On today", toggle tiles (swing, night light, child lock, timer) and one settings sheet.
  */
 
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.1.0";
 
 // [domain, suffix]: the entity is `<domain>.<heater>_<suffix>`. Suffix "$" means the entity that
 // carries the heater's own name (`climate.space_heater`, `switch.govee_h7131`). Names come from
@@ -23,6 +23,7 @@ const ROLE_CANDIDATES = {
   displaySleep: [["switch", "display_sleep"]],
   autoStop: [["switch", "auto_stop"]],
   nightLight: [["light", "night_light"]],
+  nightLightCustom: [["sensor", "night_light_custom"]],
   temperature: [["sensor", "temperature"]],
   roomTemperature: [["sensor", "room_temperature"]],
   mode: [["sensor", "mode"]],
@@ -53,6 +54,40 @@ const NIGHT_LIGHT_PRESETS = [
   { name: "Ocean", hex: "#38bdf8", rgb: [56, 189, 248] },
   { name: "Lavender", hex: "#a78bfa", rgb: [167, 139, 250] },
 ];
+
+const CUSTOM_NIGHT_LIGHT_MOTIONS = [
+  { key: "blend", label: "Blend" },
+  { key: "breathe", label: "Breathe" },
+  { key: "pulse", label: "Pulse" },
+  { key: "flicker", label: "Flicker" },
+  { key: "step", label: "Step" },
+];
+
+const CUSTOM_NIGHT_LIGHT_PALETTES = [
+  { name: "Ember", colors: ["#ea580c", "#f97316", "#fbbf24"] },
+  { name: "Sunset", colors: ["#f97316", "#fb7185", "#a78bfa"] },
+  { name: "Aurora", colors: ["#34d399", "#38bdf8", "#818cf8"] },
+  { name: "Ocean", colors: ["#0284c7", "#06b6d4", "#38bdf8"] },
+  { name: "Forest", colors: ["#16a34a", "#34d399", "#84cc16"] },
+  { name: "Neon", colors: ["#ec4899", "#a855f7", "#06b6d4"] },
+];
+
+const CUSTOM_NIGHT_LIGHT_ADD_POOL = [
+  "#f97316",
+  "#fb7185",
+  "#a78bfa",
+  "#38bdf8",
+  "#34d399",
+  "#fbbf24",
+  "#ec4899",
+  "#22d3ee",
+];
+
+const CUSTOM_NIGHT_LIGHT_DEFAULT = {
+  motion: "blend",
+  speed: 50,
+  colors: ["#f97316", "#fb7185", "#a78bfa"],
+};
 
 const MODE_OPTIONS = [
   { key: "auto", label: "Auto" },
@@ -106,6 +141,86 @@ function hexToRgb(hex) {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
+function normalizeHexColor(raw) {
+  const clean = String(raw || "").trim().replace(/^#/, "");
+  return /^[0-9a-f]{6}$/i.test(clean) ? `#${clean.toLowerCase()}` : null;
+}
+
+function parseCustomNightLight(raw, fallback = CUSTOM_NIGHT_LIGHT_DEFAULT) {
+  const base = fallback || CUSTOM_NIGHT_LIGHT_DEFAULT;
+  if (typeof raw !== "string" || !raw.trim()) {
+    return { motion: base.motion, speed: base.speed, colors: [...base.colors] };
+  }
+  const [rawMotion, rawSpeed, rawColors] = raw.split("|");
+  const m = String(rawMotion || "").trim().toLowerCase();
+  const motion = CUSTOM_NIGHT_LIGHT_MOTIONS.some((x) => x.key === m) ? m : base.motion;
+  const spd = toNum(rawSpeed);
+  const speed = spd !== null ? clamp(Math.round(spd), 1, 100) : base.speed;
+  const colors = String(rawColors || "")
+    .split(",")
+    .map(normalizeHexColor)
+    .filter(Boolean)
+    .slice(0, 8);
+  return {
+    motion,
+    speed,
+    colors: colors.length ? colors : [...base.colors],
+  };
+}
+
+function encodeCustomNightLight(spec) {
+  const motion = CUSTOM_NIGHT_LIGHT_MOTIONS.some((x) => x.key === spec?.motion) ? spec.motion : "blend";
+  const speed = clamp(Math.round(Number(spec?.speed) || 50), 1, 100);
+  const colors = (Array.isArray(spec?.colors) ? spec.colors : [])
+    .map(normalizeHexColor)
+    .filter(Boolean)
+    .slice(0, 8);
+  return `${motion}|${speed}|${(colors.length ? colors : CUSTOM_NIGHT_LIGHT_DEFAULT.colors).join(",")}`;
+}
+
+function customPreviewGradient(colors, stepped = false) {
+  const list = colors.length ? colors : CUSTOM_NIGHT_LIGHT_DEFAULT.colors;
+  if (list.length === 1) return list[0];
+  if (stepped) {
+    const n = list.length;
+    const half = 50 / n;
+    const stops = [];
+    for (let rep = 0; rep < 2; rep++) {
+      const off = rep * 50;
+      for (let i = 0; i < n; i++) {
+        const a = (off + i * half).toFixed(2);
+        const b = (off + (i + 1) * half).toFixed(2);
+        stops.push(`${list[i]} ${a}% ${b}%`);
+      }
+    }
+    return `linear-gradient(90deg, ${stops.join(", ")})`;
+  }
+  const n = list.length;
+  const stops = [];
+  for (let rep = 0; rep < 2; rep++) {
+    const off = rep * 50;
+    for (let i = 0; i < n; i++) {
+      const pos = (off + (i * 50) / n).toFixed(2);
+      stops.push(`${list[i]} ${pos}%`);
+    }
+  }
+  stops.push(`${list[0]} 100%`);
+  return `linear-gradient(90deg, ${stops.join(", ")})`;
+}
+
+function customDurationSec(motion, speed) {
+  const t = (clamp(speed, 1, 100) - 1) / 99;
+  const ranges = {
+    blend: [9.5, 1.4],
+    breathe: [5.5, 1.0],
+    pulse: [3.0, 0.55],
+    flicker: [2.4, 0.48],
+    step: [6.0, 0.9],
+  };
+  const [slow, fast] = ranges[motion] || ranges.blend;
+  return (slow + (fast - slow) * t).toFixed(2);
+}
+
 function isUsableState(st) {
   if (!st) return false;
   const s = String(st.state ?? "").toLowerCase();
@@ -132,6 +247,7 @@ const OVERRIDE_ALIASES = {
   displaySleep: ["display_sleep", "displaySleep"],
   autoStop: ["auto_stop", "autoStop"],
   nightLight: ["night_light", "nightLight"],
+  nightLightCustom: ["night_light_custom", "nightLightCustom"],
   temperature: ["temperature"],
   roomTemperature: ["room_temperature", "roomTemperature"],
   mode: ["mode"],
@@ -227,6 +343,74 @@ function resolveHeaterEntities(hass, config, primary) {
     }
   }
   return map;
+}
+
+function slugifyName(name) {
+  return String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function resolveCustomNightLightService(hass, map) {
+  const esphomeSvcs = hass?.services?.esphome;
+  const servicesLoaded = Boolean(hass?.services && Object.keys(hass.services).length > 0);
+  const esphomeLoaded = Boolean(esphomeSvcs && Object.keys(esphomeSvcs).length > 0);
+  const nlEid = map?.nightLight || "";
+  const nlCustomEid = map?.nightLightCustom || "";
+  const primaryEid = map?.primary || "";
+
+  const slugs = [];
+  const pushSlug = (s) => {
+    if (s && !slugs.includes(s)) slugs.push(s);
+  };
+  if (nlEid) {
+    const nlObj = objectId(nlEid);
+    if (nlObj.endsWith("_night_light")) pushSlug(nlObj.slice(0, -"_night_light".length));
+  }
+  if (nlCustomEid) {
+    const cObj = objectId(nlCustomEid);
+    if (cObj.endsWith("_night_light_custom")) pushSlug(cObj.slice(0, -"_night_light_custom".length));
+  }
+  if (primaryEid) pushSlug(objectId(primaryEid));
+  const devId = map?.deviceId || hass?.entities?.[nlEid || primaryEid]?.device_id || "";
+  const dev = devId ? hass?.devices?.[devId] : null;
+  if (dev?.name) pushSlug(slugifyName(dev.name));
+  if (dev?.name_by_user) pushSlug(slugifyName(dev.name_by_user));
+
+  let service = "";
+  if (esphomeSvcs) {
+    for (const slug of slugs) {
+      const cand = `${slug}_set_night_light_custom`;
+      if (esphomeSvcs[cand]) {
+        service = cand;
+        break;
+      }
+    }
+    if (!service) {
+      const nlState = nlEid ? hass?.states?.[nlEid] : null;
+      const nlEffects = Array.isArray(nlState?.attributes?.effect_list) ? nlState.attributes.effect_list.map(String) : [];
+      const hasCustomEffect = nlEffects.some((x) => x.toLowerCase() === "custom");
+      const isEsphome =
+        hass?.entities?.[nlEid]?.platform === "esphome" ||
+        hass?.entities?.[primaryEid]?.platform === "esphome" ||
+        Boolean(nlCustomEid) ||
+        hasCustomEffect;
+      if (isEsphome) {
+        const matches = Object.keys(esphomeSvcs).filter((k) => k.endsWith("_set_night_light_custom"));
+        if (matches.length === 1) service = matches[0];
+      }
+    }
+  }
+
+  return {
+    service,
+    hasService: Boolean(service),
+    servicesLoaded,
+    esphomeLoaded,
+    key: `${service}|${servicesLoaded ? 1 : 0}|${esphomeLoaded ? 1 : 0}`,
+  };
 }
 
 function matchOption(list, patterns) {
@@ -1325,6 +1509,187 @@ dialog.lv-sheet[data-closing="true"]::backdrop {
   font-size: 22px;
 }
 
+/* custom night-light effect builder (inside the Night light sheet only) */
+.lv-custom-toggle {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 10px 14px;
+  text-align: left;
+  min-width: 0;
+  transition: background var(--lu-motion-card) var(--lu-ease);
+}
+.lv-custom-toggle:hover:not(:disabled) { background: var(--lu-tile-hover); }
+.lv-custom-toggle:focus-visible { outline-offset: -2px; border-radius: var(--lu-radius-row); }
+.lv-custom-toggle:disabled { opacity: 0.5; }
+.lv-custom-pill {
+  width: 28px;
+  height: 18px;
+  flex: none;
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-text-color) 45%, transparent);
+}
+.lv-custom-chev {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--lu-ink-2);
+  transition: transform var(--lu-motion-card) var(--lu-ease);
+}
+.lv-custom-toggle[aria-expanded="true"] .lv-custom-chev {
+  transform: rotate(90deg);
+}
+.lv-custom-body {
+  display: grid;
+  gap: 14px;
+  padding: 12px 14px 14px;
+  min-width: 0;
+}
+.lv-custom-body[hidden] { display: none; }
+.lv-custom-sec {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.lv-custom-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.lv-custom-sub-lbl {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--lu-ink-2);
+}
+.lv-custom-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--lu-ink-2);
+}
+.lv-custom-preview {
+  position: relative;
+  height: 28px;
+  width: 100%;
+  border-radius: 999px;
+  border: 1px solid var(--lu-line);
+  background: var(--lu-well);
+  overflow: hidden;
+}
+.lv-custom-preview-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-repeat: no-repeat;
+  background-size: 100% 100%;
+  background-position: 0% 50%;
+}
+.lv-custom-preview[data-multi="true"][data-motion="blend"] .lv-custom-preview-fill {
+  background-size: 200% 100%;
+  animation: lv-custom-pan var(--lv-custom-dur, 5s) linear infinite;
+}
+.lv-custom-preview[data-motion="breathe"] .lv-custom-preview-fill {
+  animation: lv-custom-breathe var(--lv-custom-dur, 3.2s) ease-in-out infinite;
+}
+.lv-custom-preview[data-multi="true"][data-motion="breathe"] .lv-custom-preview-fill {
+  background-size: 200% 100%;
+  animation:
+    lv-custom-pan calc(var(--lv-custom-dur, 3.2s) * 2.4) linear infinite,
+    lv-custom-breathe var(--lv-custom-dur, 3.2s) ease-in-out infinite;
+}
+.lv-custom-preview[data-motion="pulse"] .lv-custom-preview-fill {
+  animation: lv-custom-pulse var(--lv-custom-dur, 1.8s) ease-in-out infinite;
+}
+.lv-custom-preview[data-multi="true"][data-motion="pulse"] .lv-custom-preview-fill {
+  background-size: 200% 100%;
+  animation:
+    lv-custom-pan calc(var(--lv-custom-dur, 1.8s) * 3) linear infinite,
+    lv-custom-pulse var(--lv-custom-dur, 1.8s) ease-in-out infinite;
+}
+.lv-custom-preview[data-motion="flicker"] .lv-custom-preview-fill {
+  animation: lv-custom-flicker var(--lv-custom-dur, 1.4s) ease-in-out infinite;
+}
+.lv-custom-preview[data-multi="true"][data-motion="flicker"] .lv-custom-preview-fill {
+  background-size: 200% 100%;
+  animation:
+    lv-custom-pan calc(var(--lv-custom-dur, 1.4s) * 4) linear infinite,
+    lv-custom-flicker var(--lv-custom-dur, 1.4s) ease-in-out infinite;
+}
+.lv-custom-preview[data-multi="true"][data-motion="step"] .lv-custom-preview-fill {
+  background-size: 200% 100%;
+  animation: lv-custom-pan var(--lv-custom-dur, 3.2s) steps(var(--lv-custom-steps, 3), end) infinite;
+}
+@keyframes lv-custom-pan {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
+}
+@keyframes lv-custom-breathe {
+  0%, 100% { opacity: 0.36; }
+  50% { opacity: 1; }
+}
+@keyframes lv-custom-pulse {
+  0%, 100% { opacity: 0.22; }
+  45% { opacity: 1; }
+  70% { opacity: 0.3; }
+}
+@keyframes lv-custom-flicker {
+  0%, 100% { opacity: 0.94; }
+  15% { opacity: 0.62; }
+  30% { opacity: 1; }
+  48% { opacity: 0.74; }
+  64% { opacity: 0.96; }
+  80% { opacity: 0.58; }
+  92% { opacity: 1; }
+}
+.lv-pal-dot {
+  width: 18px;
+  height: 12px;
+  flex: none;
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-text-color) 45%, transparent);
+}
+.lv-stops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.lv-stops-list {
+  display: contents;
+}
+.lv-stop-act {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lu-tile-hover);
+  border: 1px solid var(--lu-edge-control);
+  color: var(--lu-ink);
+  transition: background var(--lu-motion-card) var(--lu-ease), transform var(--lu-motion-press) var(--lu-ease-press), opacity var(--lu-motion-card) var(--lu-ease);
+}
+.lv-stop-act::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+.lv-stop-act:hover:not(:disabled) { background: var(--lu-tile-press); }
+.lv-stop-act:active:not(:disabled) { transform: scale(var(--lu-scale-pressed)); }
+.lv-stop-act:disabled { opacity: 0.4; }
+.lv-speed-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--lu-ink-2);
+  margin-top: -6px;
+}
+
 /* ---------------------------------------------------------------- SVG live animations (heater drawing) */
 /* SVG Live Animations */
 .lv-core-group,
@@ -2182,9 +2547,15 @@ class LibreveeHeaterCard extends HTMLElement {
     this._pendingTimer = null;
     this._tempCommitTimer = null;
     this._briCommitTimer = null;
+    this._customCommitTimer = null;
+    this._pendingCustomPayload = null;
     this._powerLockUntil = 0;
     this._lastHeatMode = "";
     this._nlHexMemo = "#f97316";
+    this._nlCustomMemo = { ...CUSTOM_NIGHT_LIGHT_DEFAULT, colors: [...CUSTOM_NIGHT_LIGHT_DEFAULT.colors] };
+    this._customSvcKey = "";
+    this._customExpanded = false;
+    this._customSelectedIdx = 0;
     this._sheet = null;
     this._sheetOpener = null;
     this._dragging = false;
@@ -2255,6 +2626,7 @@ class LibreveeHeaterCard extends HTMLElement {
     // Do not lose the user's last tap: send what is waiting, then stop every timer.
     if (this._tempCommitTimer) this._commitTemp();
     if (this._briCommitTimer) this._commitBrightness();
+    if (this._customCommitTimer) this._commitCustomNightLight();
     window.clearTimeout(this._pendingTimer);
     this._pendingTimer = null;
     this._stopRepeat?.();
@@ -2789,6 +3161,20 @@ class LibreveeHeaterCard extends HTMLElement {
       this._clearPending("nlEffect");
     }
     const nlEffect = this._getPending("nlEffect") ?? effAttr;
+    const nlCustomSensor = st("nightLightCustom");
+    const customSvc = resolveCustomNightLightService(this._hass, this._map);
+    const nlCustomSvc = customSvc.service;
+    const hasCustomSvc = customSvc.hasService;
+    const hasCustomEffect = Boolean(this._matchEffect(nlEffectList, "custom"));
+    const hasNlCustom = Boolean(hasNightLight && (hasCustomSvc || (!customSvc.servicesLoaded && hasCustomEffect)));
+    const liveCustomRaw = isUsableState(nlCustomSensor) ? String(nlCustomSensor.state).trim() : "";
+    if (liveCustomRaw) this._nlCustomMemo = parseCustomNightLight(liveCustomRaw, this._nlCustomMemo);
+    const pendCustom = this._getPending("nlCustom");
+    if (pendCustom !== null && liveCustomRaw && pendCustom.toLowerCase() === liveCustomRaw.toLowerCase()) {
+      this._clearPending("nlCustom");
+    }
+    const nlCustomRaw = this._getPending("nlCustom") ?? (liveCustomRaw || encodeCustomNightLight(this._nlCustomMemo));
+    const nlCustom = parseCustomNightLight(nlCustomRaw, this._nlCustomMemo);
 
     // Shutdown timer: remaining minutes, whatever unit the entity uses.
     let timer = null;
@@ -2865,6 +3251,10 @@ class LibreveeHeaterCard extends HTMLElement {
       nlBriPct,
       nlEffect,
       nlEffectList,
+      nlCustomSvc,
+      hasCustomSvc,
+      hasNlCustom,
+      nlCustom,
       displayLit,
       displayValue,
       faults,
@@ -3187,6 +3577,45 @@ class LibreveeHeaterCard extends HTMLElement {
     }
   }
 
+  _applyCustomNightLight(spec, { immediate = false } = {}) {
+    const m = this._lastModel;
+    if (!this._hass || !m?.nl || !m.hasNlCustom) return;
+    const encoded = encodeCustomNightLight(spec);
+    const clean = parseCustomNightLight(encoded, this._nlCustomMemo);
+    this._nlCustomMemo = clean;
+    this._setPending("nlCustom", encoded, 4000);
+    const customEff = this._matchEffect(m.nlEffectList, "custom") || "Custom";
+    this._setPending("nlEffect", customEff, 4000);
+    this._render(true);
+    window.clearTimeout(this._customCommitTimer);
+    this._customCommitTimer = null;
+    this._pendingCustomPayload = {
+      motion: clean.motion,
+      speed: clean.speed,
+      colors: clean.colors.join(","),
+    };
+    if (immediate) this._commitCustomNightLight();
+    else this._customCommitTimer = window.setTimeout(() => this._commitCustomNightLight(), 150);
+  }
+
+  _commitCustomNightLight() {
+    window.clearTimeout(this._customCommitTimer);
+    this._customCommitTimer = null;
+    const payload = this._pendingCustomPayload;
+    this._pendingCustomPayload = null;
+    const m = this._lastModel;
+    if (!this._hass || !m || !payload) return;
+    if (m.hasCustomSvc && m.nlCustomSvc) {
+      this._call("esphome", m.nlCustomSvc, payload);
+      const customEff = this._matchEffect(m.nlEffectList, "custom") || "Custom";
+      const liveOn = isUsableState(m.nl) && m.nl.state === "on";
+      const liveEff = String(m.nl?.attributes?.effect || "").toLowerCase();
+      if (m.nl && (!liveOn || liveEff !== customEff.toLowerCase())) {
+        this._call("light", "turn_on", { entity_id: m.nl.entity_id, effect: customEff });
+      }
+    }
+  }
+
   _toggleChildLock() {
     const m = this._lastModel;
     if (!this._hass || !m?.lockSw || !m.online) return;
@@ -3276,7 +3705,7 @@ class LibreveeHeaterCard extends HTMLElement {
   // Which optional parts a sheet has. When this changes the sheet is rebuilt; otherwise it is updated in place.
   _sheetSig(kind, m) {
     if (kind === "night") {
-      return [m.hasNightLight, m.nlEffectList.join(",")].join("|");
+      return [m.hasNightLight, m.nlEffectList.join(","), m.hasNlCustom ? 1 : 0].join("|");
     }
     if (kind === "timer") {
       return [Boolean(m.timer), m.timer?.min, m.timer?.max, m.timer?.step].join("|");
@@ -3352,9 +3781,19 @@ class LibreveeHeaterCard extends HTMLElement {
       scene,
       el: h("button", { type: "button", class: "lv-chip", "aria-pressed": "false", onclick: () => this._applyNightLightScene(scene), text: scene.name }),
     }));
+    let expandCustom = null;
     const effBtns = m.nlEffectList.map((eff) => ({
       eff,
-      el: h("button", { type: "button", class: "lv-chip", "aria-pressed": "false", onclick: () => this._setNightLightEffect(eff), text: sentenceCase(eff) }),
+      el: h("button", {
+        type: "button",
+        class: "lv-chip",
+        "aria-pressed": "false",
+        onclick: () => {
+          this._setNightLightEffect(eff);
+          if (eff.toLowerCase() === "custom" && expandCustom) expandCustom(true);
+        },
+        text: sentenceCase(eff),
+      }),
     }));
     const swBtns = NIGHT_LIGHT_PRESETS.map((p) => ({
       p,
@@ -3378,6 +3817,259 @@ class LibreveeHeaterCard extends HTMLElement {
     if (effBtns.length) nodes.push(this._group("Effect", h("div", { class: "lv-chips" }, effBtns.map((s) => s.el))));
     nodes.push(this._group("Colour", h("div", { class: "lv-swatches" }, swBtns.map((s) => s.el), h("span", { class: "lv-picker", title: "Custom colour" }, picker))));
     const all = [row.sw, slider, picker, ...sceneBtns.map((s) => s.el), ...effBtns.map((s) => s.el), ...swBtns.map((s) => s.el)];
+
+    let updateCustom = null;
+    if (m.hasNlCustom) {
+      this._customExpanded = (m.nlEffect || "").toLowerCase() === "custom";
+      this._customSelectedIdx = clamp(this._customSelectedIdx, 0, Math.max(0, m.nlCustom.colors.length - 1));
+      const curSpec = () => this._lastModel?.nlCustom || CUSTOM_NIGHT_LIGHT_DEFAULT;
+
+      const togglePill = h("span", { class: "lv-custom-pill", "aria-hidden": "true" });
+      const toggleSub = h("span", { class: "lv-srow-sub", text: "" });
+      const toggleChev = h("span", { class: "lv-custom-chev", "aria-hidden": "true", html: icon("chevron", 18) });
+      const toggleBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "lv-custom-toggle",
+          "aria-expanded": String(this._customExpanded),
+          "aria-controls": "lv-custom-panel",
+        },
+        togglePill,
+        h("span", { class: "lv-srow-text" }, h("span", { class: "lv-srow-name", text: "Custom effect" }), toggleSub),
+        toggleChev
+      );
+      const body = h("div", { class: "lv-custom-body", id: "lv-custom-panel" });
+      body.hidden = !this._customExpanded;
+      expandCustom = (open) => {
+        this._customExpanded = Boolean(open);
+        body.hidden = !this._customExpanded;
+        setAttr(toggleBtn, "aria-expanded", this._customExpanded);
+        if (this._customExpanded && typeof toggleBtn.scrollIntoView === "function") {
+          toggleBtn.scrollIntoView({ block: "nearest" });
+        }
+      };
+      toggleBtn.addEventListener("click", () => expandCustom(!this._customExpanded));
+
+      const previewFill = h("div", { class: "lv-custom-preview-fill" });
+      const preview = h("div", { class: "lv-custom-preview", role: "img", "aria-label": "Custom effect preview" }, previewFill);
+
+      const palBtns = CUSTOM_NIGHT_LIGHT_PALETTES.map((pal) => ({
+        pal,
+        key: pal.colors.join(","),
+        el: h(
+          "button",
+          {
+            type: "button",
+            class: "lv-chip lv-custom-pal",
+            "aria-pressed": "false",
+            "data-custom-palette": pal.name.toLowerCase(),
+            onclick: () => {
+              const cur = curSpec();
+              this._customSelectedIdx = 0;
+              this._applyCustomNightLight({ motion: cur.motion, speed: cur.speed, colors: [...pal.colors] }, { immediate: true });
+            },
+          },
+          h("span", {
+            class: "lv-pal-dot",
+            "aria-hidden": "true",
+            style: `background:linear-gradient(90deg, ${pal.colors.join(", ")})`,
+          }),
+          h("span", { text: pal.name })
+        ),
+      }));
+
+      const stopsCount = h("span", { class: "lv-custom-count", text: "3 / 8" });
+      const stopsList = h("div", { class: "lv-stops-list" });
+      const stopPicker = h("input", { type: "color", "aria-label": "Edit selected colour" });
+      const applyStopColor = (hex, immediate) => {
+        const norm = normalizeHexColor(hex);
+        if (!norm) return;
+        const cur = curSpec();
+        const idx = clamp(this._customSelectedIdx, 0, cur.colors.length - 1);
+        const colors = [...cur.colors];
+        colors[idx] = norm;
+        this._applyCustomNightLight({ motion: cur.motion, speed: cur.speed, colors }, { immediate });
+      };
+      stopPicker.addEventListener("input", () => applyStopColor(stopPicker.value, false));
+      stopPicker.addEventListener("change", () => applyStopColor(stopPicker.value, true));
+
+      const addStopBtn = h("button", {
+        type: "button",
+        class: "lv-stop-act lv-stop-add",
+        "aria-label": "Add colour stop",
+        title: "Add colour",
+        html: icon("plus", 18),
+        onclick: () => {
+          const cur = curSpec();
+          if (cur.colors.length >= 8) return;
+          const used = new Set(cur.colors.map((c) => c.toLowerCase()));
+          const nextColor =
+            CUSTOM_NIGHT_LIGHT_ADD_POOL.find((c) => !used.has(c)) ||
+            CUSTOM_NIGHT_LIGHT_ADD_POOL[cur.colors.length % CUSTOM_NIGHT_LIGHT_ADD_POOL.length];
+          const colors = [...cur.colors, nextColor];
+          this._customSelectedIdx = colors.length - 1;
+          this._applyCustomNightLight({ motion: cur.motion, speed: cur.speed, colors }, { immediate: true });
+        },
+      });
+      const remStopBtn = h("button", {
+        type: "button",
+        class: "lv-stop-act lv-stop-rem",
+        "aria-label": "Remove selected colour",
+        title: "Remove colour",
+        html: icon("minus", 18),
+        onclick: () => {
+          const cur = curSpec();
+          if (cur.colors.length <= 1) return;
+          const idx = clamp(this._customSelectedIdx, 0, cur.colors.length - 1);
+          const colors = cur.colors.filter((_, i) => i !== idx);
+          this._customSelectedIdx = clamp(idx, 0, colors.length - 1);
+          this._applyCustomNightLight({ motion: cur.motion, speed: cur.speed, colors }, { immediate: true });
+        },
+      });
+
+      const motionBtns = CUSTOM_NIGHT_LIGHT_MOTIONS.map((mo) => ({
+        mo,
+        el: h("button", {
+          type: "button",
+          class: "lv-chip lv-custom-motion",
+          "aria-pressed": "false",
+          "data-custom-motion": mo.key,
+          text: mo.label,
+          onclick: () => {
+            const cur = curSpec();
+            this._applyCustomNightLight({ motion: mo.key, speed: cur.speed, colors: [...cur.colors] }, { immediate: true });
+          },
+        }),
+      }));
+
+      const speedSlider = h("input", {
+        class: "lv-slider lv-custom-speed",
+        type: "range",
+        min: 1,
+        max: 100,
+        step: 1,
+        "aria-label": "Custom effect speed",
+      });
+      const speedVal = h("strong", { text: "50%" });
+      const speedFill = () => speedSlider.style.setProperty("--fill", `${((Number(speedSlider.value) - 1) / 99) * 100}%`);
+      speedSlider.addEventListener("pointerdown", dragStart);
+      ["pointerup", "pointercancel", "blur", "change"].forEach((t) => speedSlider.addEventListener(t, dragEnd));
+      speedSlider.addEventListener("input", () => {
+        speedFill();
+        const spd = clamp(Math.round(Number(speedSlider.value)), 1, 100);
+        speedVal.textContent = `${spd}%`;
+        const cur = curSpec();
+        this._applyCustomNightLight({ motion: cur.motion, speed: spd, colors: [...cur.colors] }, { immediate: false });
+      });
+      speedSlider.addEventListener("change", () => {
+        speedFill();
+        const spd = clamp(Math.round(Number(speedSlider.value)), 1, 100);
+        speedVal.textContent = `${spd}%`;
+        const cur = curSpec();
+        this._applyCustomNightLight({ motion: cur.motion, speed: spd, colors: [...cur.colors] }, { immediate: true });
+      });
+
+      body.append(
+        preview,
+        h("div", { class: "lv-custom-sec" }, h("span", { class: "lv-custom-sub-lbl", text: "Palettes" }), h("div", { class: "lv-chips" }, palBtns.map((p) => p.el))),
+        h(
+          "div",
+          { class: "lv-custom-sec" },
+          h("div", { class: "lv-custom-sec-head" }, h("span", { class: "lv-custom-sub-lbl", text: "Colours" }), stopsCount),
+          h(
+            "div",
+            { class: "lv-stops" },
+            stopsList,
+            h("span", { class: "lv-picker lv-stop-picker", title: "Edit selected colour" }, stopPicker),
+            addStopBtn,
+            remStopBtn
+          )
+        ),
+        h("div", { class: "lv-custom-sec" }, h("span", { class: "lv-custom-sub-lbl", text: "Motion" }), h("div", { class: "lv-chips" }, motionBtns.map((x) => x.el))),
+        h(
+          "div",
+          { class: "lv-custom-sec" },
+          h("div", { class: "lv-slider-head" }, h("span", { text: "Speed" }), speedVal),
+          speedSlider,
+          h("div", { class: "lv-speed-scale", "aria-hidden": "true" }, h("span", { text: "Slow" }), h("span", { text: "Fast" }))
+        )
+      );
+
+      nodes.push(this._group("", h("div", { class: "lv-group-card lv-custom-card" }, toggleBtn, body)));
+      const customCtrls = [
+        toggleBtn,
+        stopPicker,
+        speedSlider,
+        ...palBtns.map((p) => p.el),
+        ...motionBtns.map((x) => x.el),
+      ];
+      all.push(...customCtrls);
+
+      let stopBtns = [];
+      updateCustom = (mm, usable) => {
+        const spec = mm.nlCustom;
+        const colors = spec.colors;
+        const idx = clamp(this._customSelectedIdx, 0, colors.length - 1);
+        this._customSelectedIdx = idx;
+
+        const motionLabel = CUSTOM_NIGHT_LIGHT_MOTIONS.find((x) => x.key === spec.motion)?.label || "Blend";
+        const countLabel = `${colors.length} ${colors.length === 1 ? "colour" : "colours"}`;
+        setText(toggleSub, `${motionLabel} · ${countLabel}`);
+        togglePill.style.background = colors.length > 1 ? `linear-gradient(90deg, ${colors.join(", ")})` : colors[0];
+
+        preview.dataset.motion = spec.motion;
+        preview.dataset.multi = String(colors.length > 1);
+        preview.style.setProperty("--lv-custom-dur", `${customDurationSec(spec.motion, spec.speed)}s`);
+        preview.style.setProperty("--lv-custom-steps", String(Math.max(2, colors.length)));
+        previewFill.style.backgroundImage = colors.length > 1 ? customPreviewGradient(colors, spec.motion === "step") : "none";
+        previewFill.style.backgroundColor = colors.length === 1 ? colors[0] : "transparent";
+        setAttr(preview, "aria-label", `Custom effect preview: ${motionLabel}, ${countLabel}`);
+
+        const colorsKey = colors.join(",");
+        palBtns.forEach(({ key, el }) => setAttr(el, "aria-pressed", key === colorsKey));
+        motionBtns.forEach(({ mo, el }) => setAttr(el, "aria-pressed", mo.key === spec.motion));
+
+        setText(stopsCount, `${colors.length} / 8`);
+        if (stopBtns.length !== colors.length) {
+          stopBtns = colors.map((_, i) =>
+            h("button", {
+              type: "button",
+              class: "lv-swatch-btn lv-stop-btn",
+              "aria-pressed": "false",
+              "data-stop-index": String(i),
+              onclick: () => {
+                if (this._customSelectedIdx === i) {
+                  stopPicker.click();
+                } else {
+                  this._customSelectedIdx = i;
+                  const cur = this._lastModel || mm;
+                  updateCustom(cur, cur.online && cur.nlUsable);
+                }
+              },
+            })
+          );
+          stopsList.replaceChildren(...stopBtns);
+        }
+        stopBtns.forEach((btn, i) => {
+          const hex = colors[i];
+          btn.style.background = hex;
+          btn.disabled = !usable;
+          setAttr(btn, "aria-pressed", i === idx);
+          setAttr(btn, "aria-label", `Colour stop ${i + 1} (${hex})`);
+          btn.title = i === idx ? `Selected (${hex}) — tap to edit` : `Select colour ${i + 1} (${hex})`;
+        });
+        if (this.shadowRoot.activeElement !== stopPicker) stopPicker.value = colors[idx];
+        addStopBtn.disabled = !usable || colors.length >= 8;
+        remStopBtn.disabled = !usable || colors.length <= 1;
+
+        if (!this._dragging) {
+          speedSlider.value = String(spec.speed);
+          speedFill();
+          speedVal.textContent = `${spec.speed}%`;
+        }
+      };
+    }
 
     return {
       title: "Night light",
@@ -3404,6 +4096,7 @@ class LibreveeHeaterCard extends HTMLElement {
         effBtns.forEach(({ eff, el }) => setAttr(el, "aria-pressed", mm.nlOn && cur === eff.toLowerCase()));
         swBtns.forEach(({ p, el }) => setAttr(el, "aria-pressed", Boolean(mm.nlOn && steady && p.hex.toLowerCase() === mm.nlHex.toLowerCase())));
         if (this.shadowRoot.activeElement !== picker) picker.value = mm.nlHex.length === 7 ? mm.nlHex : "#f97316";
+        if (updateCustom) updateCustom(mm, usable);
       },
     };
   }
@@ -3632,12 +4325,14 @@ class LibreveeHeaterCard extends HTMLElement {
     const dark = Boolean(hass.themes?.darkMode);
     const unit = hass.config?.unit_system?.temperature || "";
     const eidKey = eids.join("|");
+    const customSvcKey = resolveCustomNightLightService(hass, this._map).key;
     if (
       !force &&
       this._refs &&
       this._refEids === eidKey &&
       this._dark === dark &&
       this._unit === unit &&
+      this._customSvcKey === customSvcKey &&
       this._refs.length === refs.length &&
       refs.every((r, i) => r === this._refs[i])
     ) {
@@ -3647,6 +4342,7 @@ class LibreveeHeaterCard extends HTMLElement {
     this._refEids = eidKey;
     this._dark = dark;
     this._unit = unit;
+    this._customSvcKey = customSvcKey;
 
     const m = this._collectModel();
     this._lastModel = m;
