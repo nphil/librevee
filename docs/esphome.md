@@ -95,7 +95,7 @@ Home Assistant auto-discovers the ESPHome device within seconds:
 
 1. Go to **Settings -> Devices & services -> Discovered -> ESPHome -> Configure**.
 2. Assign the device to its room/area.
-3. Add or point `custom:librevee-heater-card` at `climate.<your_heater>` — every ESPHome entity is auto-discovered automatically.
+3. Add or point `custom:librevee-heater-card` at `climate.<your_heater>` — every ESPHome entity is auto-discovered automatically. The card (`1.0.0`) is one screen: heater drawing and room temperature, status line, run mode or power row, a "Keep room at" stepper, heat level, an "On today" bar and tiles for Swing, Night light, Child lock and Timer; the gear opens one settings sheet (heater, safety checks, room sensor, connection). An optional `thermostat:` block links an `input_select` (Auto / On / Off) and an `input_number` (target) that your own room-thermostat automation uses; see the README. Layout checks: `tests/card_harness/heater.html` with `node tests/card_harness/qa-heater.mjs`.
 
 ---
 

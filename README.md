@@ -125,8 +125,8 @@ The Librevee integration automatically registers `/librevee/librevee-heater-card
 
 1. Open any dashboard -> **Edit -> Add card -> Search "Librevee Heater Card"**.
 2. Pick your heater's **Climate** entity (works identically for **Option A Patched Stock** and **Option B ESPHome**!).
-3. The card auto-discovers all sibling entities (temperature, oscillation, child lock, display sleep, RGB night light, shutdown timer, 24h cutoff, and safety fault alerts) and offers a visual editor for finish (`white` / `black`) and custom entity overrides. On an ESPHome heater the editor also has **Room temperature sensor**: pick any Home Assistant temperature sensor and Auto mode regulates to it instead of the heater's own sensor (which reads warm while heating). It is a heater setting, so it applies right away on every dashboard; see [`docs/esphome.md`](docs/esphome.md#room-temperature-sensor).
-4. The picture is the real H7131: the panel shows the live temperature and mode, the grille glows with the heat level, and the LED ring at the foot mirrors the night light's colour, brightness and effect. The settings sheet has one-tap night-light presets and, on ESPHome, an effect picker.
+3. The card auto-discovers all sibling entities (temperature, oscillation, child lock, display sleep, RGB night light, shutdown timer, 24h cutoff, and safety fault alerts) and offers a visual editor for finish (`white` / `black`), custom entity overrides and an optional **Thermostat** section (below). On an ESPHome heater the settings sheet also has **Room temperature sensor**: pick any Home Assistant temperature sensor and Auto mode regulates to it instead of the heater's own sensor (which reads warm while heating). It is a heater setting, so it applies right away on every dashboard; see [`docs/esphome.md`](docs/esphome.md#room-temperature-sensor).
+4. The card (version `1.0.0`) is one screen, top to bottom: the real H7131 drawing with the room temperature and any fault, notice or offline banner; the name, a plain status line ("Heating on Low", "Cooling down", "Daily limit reached, off until midnight") and a gear button; the run mode (below) or, without a thermostat link, a power row; a **Keep room at** stepper (hold to repeat, one send); the heat level (Auto, Low, Med, High, Fan); an "On today" bar; and tiles for Swing, Night light, Child lock and Timer (a tile for an entity the heater does not have is hidden). The night light and the timer open their own sheets, with one-tap night-light presets and, on ESPHome, an effect picker. There is no "More" button: the gear opens one settings sheet (heater, thermostat limits, safety checks, connection). A card at least about 620 px wide uses two columns.
 
 Or paste minimal YAML:
 
@@ -136,6 +136,26 @@ entity: climate.space_heater
 name: Space Heater
 finish: white
 ```
+
+### Optional: use the card as the face of your own room thermostat
+
+The card can show and drive a room-thermostat automation that **you** keep in Home Assistant. Create an `input_select` with the options `Auto`, `On` and `Off` (the run mode), an `input_number` holding the one temperature to keep, and optionally a sensor (or `input_number`) counting the hours the heater was on today. Your automation does the regulating: it starts the heater below the target, stops a little above it, and applies your limits. The card only switches the mode, sets the target and shows what happens next, for example "Off, back to Auto at 5:30 AM". With the link, the card shows an Auto / On / Off row instead of the plain power row; On also powers the heater on, Off powers it off only if it is running, and both are refused while a fault is active or the heater is offline.
+
+```yaml
+type: custom:librevee-heater-card
+entity: climate.space_heater
+name: Space Heater
+thermostat:
+  mode: input_select.heater_mode          # options: Auto, On, Off
+  target: input_number.heater_target      # the temperature to keep
+  on_today: sensor.heater_hours_today     # optional: hours on today
+  daily_limit_hours: 10                   # optional: shown as status text and in the settings sheet
+  max_run_hours: 3                        # optional: On stops after this long
+  hold_off_hours: 2                       # optional: Off returns to Auto after this long
+  band: 1                                 # optional: degrees above the target where Auto stops
+```
+
+Only `mode` and `target` are required; unknown keys are an error. The visual editor adds the block once both are set.
 
 ---
 

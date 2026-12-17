@@ -92,7 +92,7 @@ The integration has three kinds of config entry: the heater hub, one entry per l
 
 The Librevee integration registers `/librevee/librevee-heater-card.js` automatically in Home Assistant's Lovelace storage resources (version-busted with `?v=<manifest version>`).
 
-`custom:librevee-heater-card` only needs a single `entity: climate.<heater>` entry. At render time it inspects the Home Assistant entity registry / sibling entity IDs sharing the same device and automatically binds every available feature:
+`custom:librevee-heater-card` (version `1.0.0`, one-screen layout with the settings behind a gear; optional `thermostat:` block linking your own Auto/On/Off `input_select` and target `input_number`, see the README) only needs a single `entity: climate.<heater>` entry. Its layout and the thermostat link are checked with the harness in `tests/card_harness/` (`heater.html`, `qa-heater.mjs`). At render time it inspects the Home Assistant entity registry / sibling entity IDs sharing the same device and automatically binds every available feature:
 
 | Role | Option A (Patched Stock MQTT) | Option B (ESPHome `librevee_h7131`) |
 | --- | --- | --- |
