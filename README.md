@@ -32,7 +32,7 @@ Both options run **100% locally on your LAN**, work with the **same Librevee Hea
 | --- | --- | --- |
 | **Cloud dependency** | None (talks only to Home Assistant over local MQTT `:18883`) | None (native ESPHome encrypted API) |
 | **Time to set up** | ~5 minutes (pre-built binary included) | ~10 minutes (compile in ESPHome Device Builder + 1 wireless flash) |
-| **Controls** | Power, Low/Med/High/Auto/Fan, Target Temp, Auto Stop, Oscillation, Child Lock, RGB Night Light | Everything in Option A **plus** Display Sleep, Shutdown Timer (0–1440 min), 24h Cutoff Remaining, external HA room temperature sensor for Auto mode, night-light effects (Pulse, Random, Ember Glow, Candle, Rainbow, Ocean, Sunset), physical Light button & Panel Interaction events, live fault diagnostics |
+| **Controls** | Power, Low/Med/High/Auto/Fan, Target Temp, Auto Stop, Oscillation, Child Lock, RGB Night Light | Everything in Option A **plus** Display Sleep, Shutdown Timer (0–1440 min), 24h Cutoff Remaining, external HA room temperature sensor for Auto mode, 60 fps custom multi-colour night-light effects (`Custom` + `Heater Glow` + built-in presets), direct `DDP :4048` low-latency night-light streaming, optional read-only 2 MiB flash backup, physical Light button & Panel Interaction events, live fault diagnostics |
 | **Future updates** | Local `/ota` endpoint in Librevee | Automatic Wi-Fi updates in **ESPHome Device Builder** |
 | **Rollback to stock `1.00.29`** | Supported wirelessly | Supported (keep stock slot or re-flash) |
 

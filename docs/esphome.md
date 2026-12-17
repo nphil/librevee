@@ -181,7 +181,7 @@ What happens between a tap in Home Assistant and the heater, with the delays tha
 - Home Assistant's command arrives on the API socket and wakes the main loop at once (ESPHome's fast socket select on LibreTiny); the heater component sees it within one loop pass (at most 16 ms, about 8 ms on average).
 - An idle TX queue sends the first frame in that same pass, as long as 150 ms have passed since the last frame. Power-on is the exception on purpose: `09 00` first, then `01 01` 150 ms later, then (see below) the mode 300 ms after the ON.
 - Commands go ahead of queued heartbeat and poll frames, so a tap waits at most one 150 ms slot, not behind a poll cycle.
-- An `F2` push from the MCU (panel button, mode change) is parsed and published in the same loop pass; it does not wait for the 5 s poll. A command is not followed by an extra poll: the MCU echoes `01`, `02` and `09` and pushes its new state itself. A new target (`15`) gets no echo, so it is published to Home Assistant straight away.
+- An `F2` push from the MCU (panel button, mode change) is parsed and published in the same loop pass; it does not wait for the 5 s poll. A command is not followed by an extra poll: the MCU echoes `01`, `02` and `09` and pushes its new state itself. A new target is held on the Wi-Fi module (stock `1.00.29` never sends `0x15` and the MCU ignores it) and published to Home Assistant straight away.
 - `publish_state` runs once per real change, never on a timer. At `logger: level: INFO` the per-frame log calls are compiled out, so logging costs nothing; `VERBOSE` for tracing costs time on a 9600 baud link, go back to `INFO` afterwards.
 - `wifi: power_save_mode: none` is set explicitly (it is already the default on this chip; the lamps set it too, and it protects against a future default change).
 
@@ -191,7 +191,7 @@ Measured in the host simulation (`sim_h7131 latency`, median [worst case] over 3
 | --- | --- | --- |
 | Power on + mode | 310 [720] → 460 [600] for the mode frame, which now lands the first time | 1220 [1630] → 570 [750] |
 | Fan / mode change | 10 [420] → 10 [150] | 120 [530] → 120 [320] |
-| Target temperature | 10 [420] → 10 [150] | never until something else changed → 0 |
+| Target temperature | n/a (`0x15` no longer sent) | never until something else changed → 0 |
 | Off | 10 [150] → 10 [150] (unchanged) | 120 [320] → 120 [320] (unchanged) |
 
 ### All Entities Exposed by `librevee-h7131.yaml`
@@ -218,6 +218,9 @@ Measured in the host simulation (`sim_h7131 latency`, median [worst case] over 3
 | `binary_sensor` | `Safety Guard Flag` | `F2[13] bit 4` (`0x10`, inhibits heating) |
 | `binary_sensor` | `Control Inhibited` | Derived safety interlock `(F2[13] & 0x1D) != 0` |
 | `text_sensor` | `MCU Firmware Version` | Queried via `CMD 0xF7` (`0x01`) |
+| `text_sensor` | `Night Light Custom` *(diagnostic)* | Active custom night-light spec (`<motion>\|<speed>\|#rrggbb,...`) published by `set_night_light_custom` |
+| `text_sensor` | `Flash Backup Status` *(optional diagnostic)* | Status/SHA-256 of the read-only HTTP 2 MiB flash backup (enabled when `flash_backup:` is uncommented) |
+| `button` | `Start Flash Backup` *(optional diagnostic)* | Opens the token-gated read-only HTTP flash backup window (`GET /flash.bin?token=...`, default port `8099`, 10 min) |
 | `event` | `Panel Interaction` | Fires `"pressed"` on `F2[13] bit 7` (`0x80`) |
 | `event` | `Light Button` | Fires `"pressed"` on `F2[4] != 0`; locally toggles `Night Light` |
-| `light` | `Night Light` | The RGB LED ring at the foot of the tower: 25 kHz RGB PWM (`PA2`/`PA11`/`PA3`) with `Pulse`, `Random`, `Ember Glow`, `Candle`, `Rainbow`, `Ocean` and `Sunset` effects (the last three only change the colour, so your brightness is kept) |
+| `light` | `Night Light` | Single-zone 25 kHz RGB PWM (`PA2`/`PA11`/`PA3`) with 60 fps `Custom` (1–8 colour stops, 5 motions: `blend`/`breathe`/`pulse`/`flicker`/`step`, speed `1..100` via encrypted `set_night_light_custom` action) and `Heater Glow` (heat-level / fan / idle / fault status glow), 50 fps `Ember Glow`, `Rainbow`, `Ocean`, `Sunset`, plus `Pulse`, `Random`, `Candle`. Supports direct low-latency `DDP` streaming (`UDP :4048`, 1 RGB pixel, `0xFA`/`0xFB` JSON discovery, LwIP fast-select wake, 2.5 s idle lease, automatic hand-back on user light changes and synchronous restore on OTA/shutdown — never touches the heater MCU UART). |

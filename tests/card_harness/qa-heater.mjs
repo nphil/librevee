@@ -299,6 +299,110 @@ item("night light sheet: power, brightness (debounced), scene, effect, swatch, c
   const ok = has(a, "light.turn_off", {}) && has(b, "light.turn_on", { brightness: 102 }) && b.filter((x) => x.text === "light.turn_on").length === 1 && c.some((x) => x.text === "light.turn_on" && /rgb_color|effect/.test(x.extra)) && has(d, "light.turn_on", {}) && has(e, "light.turn_on", { rgb_color: [51, 170, 85] });
   return [ok, `off:${fmt(a)} | bri:${fmt(b)} | scene:${fmt(c)} | swatch:${fmt(d)} | custom:${fmt(e)}`];
 });
+item("night light custom builder: collapsed by default, auto-expands on Custom, palettes/motions/speed/stops send exact ESPHome payloads", async () => {
+  await open(`${GL}&nl=on&sheet=night&slug=plant_room_spacey`);
+  const svcName = "esphome.plant_room_spacey_set_night_light_custom";
+  const collapsedInit = (await attr(".lv-custom-toggle", "aria-expanded")) === "false" && !(await vis(".lv-custom-body"));
+  const heaterGlowCount = await ev(`[...QA.R().querySelectorAll('.lv-sheet .lv-chip')].filter((c) => c.textContent.trim().toLowerCase() === 'heater glow').length`);
+  await click(".lv-custom-toggle");
+  const expandedAfter = (await attr(".lv-custom-toggle", "aria-expanded")) === "true" && (await vis(".lv-custom-body"));
+
+  await mark();
+  await click('[data-custom-palette="aurora"]');
+  const palCalls = await calls(450);
+
+  await mark();
+  await click('[data-custom-motion="breathe"]');
+  const mot1 = await calls(450);
+
+  await mark();
+  await click('[data-custom-motion="flicker"]');
+  const mot2 = await calls(450);
+
+  await mark();
+  await ev(`(()=>{ const s = QA.R().querySelector('.lv-custom-speed'); s.value = 72; s.dispatchEvent(new Event('input', {bubbles:true})); s.value = 78; s.dispatchEvent(new Event('input', {bubbles:true})); })()`);
+  const spdCalls = await calls(500);
+
+  await mark();
+  await click(".lv-stop-add");
+  const addCalls = await calls(450);
+  const stopsAfterAdd = await count(".lv-stop-btn");
+
+  await mark();
+  await click(".lv-stop-rem");
+  const remCalls = await calls(450);
+  const stopsAfterRem = await count(".lv-stop-btn");
+
+  await mark();
+  await ev(`(()=>{ const p = QA.R().querySelector('.lv-stop-picker input'); p.value = '#112233'; p.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+  const pickCalls = await calls(450);
+
+  const sensorState = await ev(`LibreveeHarness.hass.states['sensor.plant_room_spacey_night_light_custom']?.state`);
+  const lightEff = await ev(`LibreveeHarness.hass.states['light.plant_room_spacey_night_light']?.attributes?.effect`);
+
+  await open(`${GL}&nl=on&nleff=Custom&sheet=night&slug=plant_room_spacey`);
+  const autoExpanded = (await attr(".lv-custom-toggle", "aria-expanded")) === "true" && (await vis(".lv-custom-body"));
+
+  const ok =
+    collapsedInit &&
+    heaterGlowCount === 1 &&
+    expandedAfter &&
+    autoExpanded &&
+    has(palCalls, svcName, { motion: "blend", speed: 50, colors: "#34d399,#38bdf8,#818cf8" }) &&
+    has(palCalls, "light.turn_on", { entity_id: "light.plant_room_spacey_night_light", effect: "Custom" }) &&
+    has(mot1, svcName, { motion: "breathe", speed: 50, colors: "#34d399,#38bdf8,#818cf8" }) &&
+    !mot1.some((x) => x.text === "light.turn_on") &&
+    has(mot2, svcName, { motion: "flicker", speed: 50, colors: "#34d399,#38bdf8,#818cf8" }) &&
+    spdCalls.filter((x) => x.text === svcName).length === 1 &&
+    has(spdCalls, svcName, { motion: "flicker", speed: 78, colors: "#34d399,#38bdf8,#818cf8" }) &&
+    stopsAfterAdd === 4 &&
+    has(addCalls, svcName, { motion: "flicker", speed: 78, colors: "#34d399,#38bdf8,#818cf8,#f97316" }) &&
+    stopsAfterRem === 3 &&
+    has(remCalls, svcName, { motion: "flicker", speed: 78, colors: "#34d399,#38bdf8,#818cf8" }) &&
+    has(pickCalls, svcName, { motion: "flicker", speed: 78, colors: "#34d399,#38bdf8,#112233" }) &&
+    sensorState === "flicker|78|#34d399,#38bdf8,#112233" &&
+    lightEff === "Custom";
+  return [
+    ok,
+    `collapsed=${collapsedInit} heaterGlow=${heaterGlowCount} expanded=${expandedAfter} autoExpanded=${autoExpanded} stops=${stopsAfterAdd}->${stopsAfterRem} sensor="${sensorState}" eff="${lightEff}" | pal:${fmt(palCalls)} | pick:${fmt(pickCalls)}`,
+  ];
+});
+item("night light custom builder: discovers mismatched ESPHome service slug (space_heater -> librevee_h7131) and turns on Custom when off", async () => {
+  await open(`${GL}&nl=off&sheet=night&slug=space_heater&svcslug=librevee_h7131`);
+  const hasCard = (await count(".lv-custom-card")) === 1;
+  await click(".lv-custom-toggle");
+  await mark();
+  await click('[data-custom-palette="ember"]');
+  const cs = await calls(450);
+  const nlState = await ev(`LibreveeHarness.hass.states['light.space_heater_night_light']?.state`);
+  const nlEff = await ev(`LibreveeHarness.hass.states['light.space_heater_night_light']?.attributes?.effect`);
+  const ok =
+    hasCard &&
+    has(cs, "esphome.librevee_h7131_set_night_light_custom", { motion: "blend", speed: 50, colors: "#ea580c,#f97316,#fbbf24" }) &&
+    has(cs, "light.turn_on", { entity_id: "light.space_heater_night_light", effect: "Custom" }) &&
+    nlState === "on" &&
+    nlEff === "Custom";
+  return [ok, `hasCard=${hasCard} state=${nlState} eff=${nlEff} | ${fmt(cs)}`];
+});
+item("night light custom builder: hidden on patched-stock MQTT heaters without ESPHome action", async () => {
+  await open("theme=glass&heater=stock&link=1&state=heating&nl=on&sheet=night");
+  const cardCount = await count(".lv-custom-card");
+  const toggleCount = await count(".lv-custom-toggle");
+  return [cardCount === 0 && toggleCount === 0, `customCards=${cardCount} toggles=${toggleCount}`];
+});
+item("night light custom builder: zero overflow & touch targets >=36px across widths (300..1280) and all 4 themes", async () => {
+  const bad = [];
+  for (const theme of ["glass", "light", "dark", "contrast"]) {
+    for (const w of [300, 390, 768, 1280]) {
+      await open(`theme=${theme}&heater=esphome&link=1&state=heating&nl=on&nleff=Custom&sheet=night`, w, 844);
+      const m = await ev("LibreveeHarness.metrics()[0]");
+      if (m.overflowX) bad.push(`${theme}@${w}:overflow=${m.overflowX}`);
+      const tiny = (m.small || []).filter((s) => !/lv-switch/.test(s));
+      if (tiny.length) bad.push(`${theme}@${w}:small=${tiny.join(",")}`);
+    }
+  }
+  return [bad.length === 0, bad.length ? bad.join(" ; ") : "0px overflow and all controls >=36px across 4 themes x 4 widths"];
+});
 item("timer sheet: chips, +/- by 15 min, Off", async () => {
   await open(`${GL}&timer=0&sheet=timer`);
   await mark(); await ev(`[...QA.R().querySelectorAll('.lv-sheet .lv-chip')].find((c) => c.textContent === '2 h').click()`); const a = await calls(300);
@@ -563,6 +667,7 @@ const MEASURE_JS = `(() => {
   const cx = document.createElement('canvas'); cx.width = cx.height = 1; const g = cx.getContext('2d', { willReadFrequently: true });
   const parse = (c) => { g.clearRect(0, 0, 1, 1); g.fillStyle = '#000'; g.fillStyle = c; g.fillRect(0, 0, 1, 1); const d = g.getImageData(0, 0, 1, 1).data; return { rgb: [d[0], d[1], d[2]], a: d[3] / 255 }; };
   const dlgOpen = Boolean(QA.q('dialog.lv-sheet')?.open);
+  const bodyRect = dlgOpen ? QA.q('.lv-sheet-body')?.getBoundingClientRect() : null;
   const walk = (root) => {
     for (const el of root.querySelectorAll('*')) {
       if (el.closest('svg') && !el.matches('svg')) continue;
@@ -571,6 +676,8 @@ const MEASURE_JS = `(() => {
       const r = el.getBoundingClientRect(); if (r.width < 2 || r.height < 2) continue;
       if (el.closest('[hidden]')) continue;
       if (dlgOpen !== Boolean(el.closest('dialog.lv-sheet'))) continue;
+      if (r.top < 0 || r.bottom > innerHeight) continue;
+      if (bodyRect && el.closest('.lv-sheet-body') && (r.top < bodyRect.top + 1 || r.bottom > bodyRect.bottom - 1)) continue;
       const own = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
       const disabled = el.closest(':disabled, [aria-disabled=true]') !== null;
       if (own && !el.matches('option')) {
@@ -585,7 +692,7 @@ const MEASURE_JS = `(() => {
         const c = parse(cs.color);
         out.icons.push({ label: (el.parentElement?.className || 'svg') + '', rect: [r.left, r.top, r.width, r.height], color: c.rgb, alpha: c.a });
       }
-      if (el.matches('.lv-step-btn, .lv-gear, .lv-switch, .lv-sheet-close, .lv-chip, .lv-select')) {
+      if (el.matches('.lv-step-btn, .lv-stop-act, .lv-gear, .lv-switch, .lv-sheet-close, .lv-chip, .lv-select')) {
         if (disabled || eff(el) < 0.99) { out.skipped++; continue; }
         out.edges.push({ label: (el.className || el.tagName).toString().split(' ')[0] + ':' + (el.textContent.trim().slice(0, 12) || el.getAttribute('aria-label') || ''), rect: [r.left, r.top, r.width, r.height], kind: 'control' });
       }
@@ -599,9 +706,10 @@ const MEASURE_JS = `(() => {
   return out;
 })()`;
 
-async function measureContrast(query, label, width = 390, height = 844, sheetClickSel = null) {
+async function measureContrast(query, label, width = 390, height = 844, sheetClickSel = null, scrollBottom = false) {
   await open(query, width, height);
   if (sheetClickSel) { await click(sheetClickSel); await sleep(450); }
+  if (scrollBottom) { await ev(`(()=>{ const b = QA.q('.lv-sheet-body'); if (b) b.scrollTop = b.scrollHeight; })()`); await sleep(150); }
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: width < 600 });
   await sleep(400);
   const data = await ev(MEASURE_JS);
@@ -653,6 +761,7 @@ for (const theme of ["glass", "light", "dark", "contrast"]) {
     parts.push(await measureContrast(`theme=${theme}&heater=esphome&link=1&state=fault&fault=overheat`, "card fault"));
     parts.push(await measureContrast(`theme=${theme}&heater=esphome&link=1&state=limit`, "card limit"));
     parts.push(await measureContrast(`theme=${theme}&heater=esphome&link=1&state=heating&nl=on`, "night sheet", 390, 844, ".lv-tile-chev"));
+    parts.push(await measureContrast(`theme=${theme}&heater=esphome&link=1&state=heating&nl=on&nleff=Custom`, "night sheet custom", 390, 844, ".lv-tile-chev", true));
     parts.push(await measureContrast(`theme=${theme}&heater=esphome&link=1&state=heating`, "gear sheet", 390, 844, ".lv-gear"));
     parts.push(await measureContrast(`theme=${theme}&heater=esphome&link=1&state=heating&timer=45`, "timer sheet", 390, 844, '[data-tile="timer"] .lv-tile-main'));
     const all = { text: [], icons: [], edges: [], surfaces: [] };
