@@ -8,8 +8,8 @@ This document records the hardware pinout, RTL8720CF flash geometry, AmebaZ2 OTA
 
 The Govee H7131 uses a split two-processor architecture:
 
-- **Wi-Fi / BLE Module:** Realtek **RTL8720CF** (AmebaZ2, ARM Cortex-M33, 2 MiB flash). Handles Wi-Fi, OTA updates, RGB night light PWM, and communicates with the main control MCU over UART.
-- **Control MCU:** Directly drives the PTC heating elements, blower fan, oscillation stepper motor, top-panel touch buttons/LEDs, onboard NTC thermistor, tip-over switch, thermal cutoff, and 24-hour hardware auto-shutdown timer.
+- **Wi-Fi / BLE Module:** Realtek **RTL8720CF** (AmebaZ2, ARM Cortex-M33, 2 MiB flash). Handles **both** Wi-Fi and Bluetooth LE (unlike the H6072/H60B0 floor lamps, there is no separate BLE chip — the stock `1.00.29` binary runs the full Realtek BLE peripheral stack `rtl8720cf_ble_app_init`, exposing only GAP `0x1800`, GATT `0x1801`, and Govee's single control service `00010203-0405-0607-0809-0a0b0c0d1910`, with no BLE OTA service), Wi-Fi OTA updates, RGB night light PWM, and communicates with the main control MCU over 2-wire UART0 (`PA14`/`PA13` only; no reset or programming lines, and no direct wiring to the fan motor or heating elements). Under ESPHome `2026.12`, LibreTiny `rtl87xx` has no BLE tracker or `bluetooth_proxy` backend (and `ble_device_base` disallows out-of-tree BLE hubs), so the RTL8720CF's BT radio stays unused in ESPHome builds.
+- **Control MCU:** Directly drives the PTC heating elements, blower fan, oscillation stepper motor, top-panel touch buttons/LEDs, onboard NTC thermistor, tip-over switch, thermal cutoff, and 24-hour hardware auto-shutdown timer. Has **no** wireless update path (no BLE radio of its own, no UART bootloader/read/write commands, and no MCU-flashing code in the stock Wi-Fi firmware).
 
 ### RTL8720CF Pin Map
 
@@ -161,22 +161,30 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 
 ### Command Table
 
+All 20 entries from the `.rodata` table at file offset `0xB36CC` (`0x9B80F6CC`, 6 bytes each: `uint16 cmd, uint16 tx_len, uint16 rx_len`):
+
 | Cmd | Name | TX Len | RX Len | Payload & Notes |
 | --- | --- | --- | --- | --- |
-| `0xF0` | Heartbeat | `1` | `1` | TX every 1 s (`0x00` first boot handshake, then rolling `1..255`). The MCU echoes the payload it received. |
-| `0xF1` | Status Poll | `0` | `14` | TX every 5 s. The MCU answers with an **`F2`** frame carrying the 14-byte status payload (it never answers with `F1`). |
-| `0xF2` | Status Push | — | `14` | 14-byte MCU state, sent in answer to `F1` and unsolicited on changes. **Never send `F2` to the MCU:** a zero-length `F2` is not an acknowledgement, it switches the heater off. The MCU does not repeat a push that is not answered. |
-| `0xF3` | Wi-Fi LED | `1` | `0` | `0x00`=off, `0x01`=fast blink (AP/pairing), `0x02`=slow blink (connecting), `0x03`=solid ON (connected). |
-| `0xF7` | MCU Version | `1` | `4` | TX `0x01` (SW ver) or `0x02` (HW ver). RX `[subcmd, major, minor, patch]` -> `"%d.%02d.%02d"` (`"%02d.%02d.%02d"` if `major > 9`). |
-| `0x01` | Power | `1` | `1` | `0x00`=OFF, `0x01`=ON. **Never echo `01 00` when already OFF** (restarts fan cooldown). |
-| `0x02` | Mode | `1` | `1` | `1`=Low, `2`=Medium, `3`=High, `4`=Fan Only, `5`=Auto. |
-| `0x03` | Oscillation | `1` | `1` | `0x00`=off, `0x01`=on. |
-| `0x04` | Shutdown Timer | `2` | `2` | BE16 minutes `0..1440` (`0x0000`=off). |
-| `0x05` | Child Lock | `1` | `1` | `0x00`=off, `0x01`=on. |
-| `0x07` | Display Sleep | `1` | `1` | `0x00`=awake, `0x01`=sleep. |
-| `0x09` | Auto Output Gear | `1` | `1` | `0`=idle/fan, `1`=Low, `2`=Medium, `3`=High (used in Mode `5` Auto). |
-| `0x15` | Target Temp | `2` | `0` | BE16 centi-°F (`°F × 100`, `4100..8600` = 41–86°F / 5–30°C). Ignore `0` on MCU boot. The MCU sends no echo and the value does not appear in the status payload. |
-| `0x16` | NTC Temp Poll | `0` | `2` | TX every 5 s. RX BE16 centi-°F; valid range `1400..11300` (ignore `0xFFFF`). `°C = (raw / 100 - 32) / 1.8`. |
+| `0xF0` | Heartbeat (`DEV_CMD_HEART`) | `1` | `1` | TX every 1 s (`0x00` first boot handshake, then rolling `1..255`). The MCU echoes the payload it received. |
+| `0xF1` | Status Poll (`DEV_CMD_CHK_SEND`) | `0` | `14` | TX every 5 s. The MCU answers with an **`F2`** frame carrying the 14-byte status payload (it never answers with `F1`). |
+| `0xF2` | Status Push (`DEV_CMD_CHK_REC`) | — | `14` | 14-byte MCU state, sent in answer to `F1` and unsolicited on changes. **Never send `F2` to the MCU:** a zero-length `F2` is not an acknowledgement, it switches the heater off. The MCU does not repeat a push that is not answered. |
+| `0xF3` | Wi-Fi LED (`DEV_CMD_CHK_WIFI`) | `1` | `0` | `0x00`=off, `0x01`=fast blink (AP/pairing), `0x02`=slow blink (connecting), `0x03`=solid ON (connected). |
+| `0xF4` | Bind Indicator (`DEV_CMD_BAND`) | `1` | `0` | Pairing/bind indicator (`0`/`1`; `device_uart_protocol_bind_handle`). |
+| `0xF5` | Factory Test (`DEV_CMD_TEST_FACTORY`) | `1` | `0` | Factory test command (`0..4` or `0x10..0x13`; `device_uart_protocol_factory_test_handle`). |
+| `0xF6` | Factory Reset (`DEV_CMD_REST_FACTORY`) | `0` | `0` | MCU -> Wi-Fi notification triggering a Wi-Fi module factory reset. |
+| `0xF7` | MCU Version (`DEV_CMD_MCU_VER`) | `1` | `4` | TX `0x01` (SW ver) or `0x02` (HW ver). RX `[subcmd, major, minor, patch]` -> `"%d.%02d.%02d"` (`"%02d.%02d.%02d"` if `major > 9`). |
+| `0xF8` | PCBA Test (`DEV_CMD_TEST_PCBA`) | `1` | `1` | MCU -> Wi-Fi board test trigger (`1..4`). |
+| `0x01` | Power (`DEV_CMD_ONOFF`) | `1` | `1` | `0x00`=OFF, `0x01`=ON. **Never echo `01 00` when already OFF** (restarts fan cooldown). |
+| `0x02` | Mode (`DEV_CMD_SHIFT`) | `1` | `1` | `1`=Low, `2`=Medium, `3`=High, `4`=Fan Only, `5`=Auto. |
+| `0x03` | Oscillation (`DEV_CMD_SHAKE`) | `1` | `1` | `0x00`=off, `0x01`=on. |
+| `0x04` | Shutdown Timer (`DEV_CMD_SHUTDOWN_DELAY`) | `2` | `2` | BE16 minutes `0..1440` (`0x0000`=off). |
+| `0x05` | Child Lock (`DEV_CMD_CHILD_LOCK`) | `1` | `1` | `0x00`=off, `0x01`=on. |
+| `0x06` | *(Unused table slot)* | `1` | `1` | Present in the `.rodata` table (index 14), but **never sent** by any caller in `1.00.29` and absent from `device_cmd_rsp_handle` (logs `unknown dev cmd`). MCU-side behaviour is unknown; do not probe on a live heater. |
+| `0x07` | Display Sleep (`DEV_CMD_DISPLAY`) | `1` | `1` | `0x00`=awake, `0x01`=sleep. |
+| `0x09` | Auto Output Gear (`DEV_CMD_ECO_SET`) | `1` | `1` | `0`=idle/fan, `1`=Low, `2`=Medium, `3`=High (used in Mode `5` Auto). |
+| `0x15` | Target Temp (`DEV_CMD_ECO_TAR`) | `2` | `0` | BE16 centi-°F (`°F × 100`, `4100..8600` = 41–86°F / 5–30°C). Ignore `0` on MCU boot. The MCU sends no echo and the value does not appear in the status payload. |
+| `0x16` | NTC Temp Poll (`DEV_CMD_ECO_NTC`) | `0` | `2` | TX every 5 s. RX BE16 centi-°F; valid range `1400..11300` (ignore `0xFFFF`). `°C = (raw / 100 - 32) / 1.8`. |
+| `0x17` | Link Num (`DEV_CMD_LINK_NUM`) | `3` | `3` | 3-byte link counter (`device_cmd_rsp_handle` at `0x9B02AC08`). |
 
 ### 14-Byte Status Payload (`F1` Response / `F2` Push)
 
@@ -218,7 +226,7 @@ Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame
 - A mode frame that arrives while the MCU is still handling a power-on (about 0.2 s) can be ignored: the echo then reports the old mode. `librevee_h7131` holds the first mode frame back until 300 ms after the ON frame (`MODE_AFTER_ON_MS`), so it lands the first time; the 0.8 s retry stays as a backstop. The simulated MCU is deaf for 250 ms after an ON.
 - After a firmware update of the Wi-Fi module (heater running in Auto when it started), the heater was **off** once the new firmware had booted. Seen once; which side switches it off was not traced. Expect the heater to be off after an update.
 
-### What the Stock Wi-Fi Firmware Sends (`1.00.29`, disassembly, 2026-12-14)
+### What the Stock Wi-Fi Firmware Sends (`1.00.29`, disassembly, 2026-12-14 & 2026-12-16)
 
 - It **never acknowledges an `F2`** and never sends a zero-length `F2`. Its only `F2` is 14 bytes long: its cached copy of the heater state, sent only in answer to an `F1` that the MCU itself sends. A zero-length `F2` is therefore most likely read by the MCU as "state = all zeros", which is power off. `librevee_h7131` ignores an `F1` from the MCU and never answers it.
 - `F1` (empty) is sent after link-up and after a cloud power command, not on a timer. `librevee_h7131` polls every `status_interval`; the MCU answers every poll.
@@ -226,6 +234,8 @@ Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame
 - `16` (empty) every 5 s, as `librevee_h7131` does.
 - No call site sends `15` (target temperature), although the command table lists it. `librevee_h7131` sends it when the target changes; the MCU does not answer it and nothing in the status changes. It is a candidate for removal.
 - No retransmits and no acknowledgements in either direction; frames are at least about 95 ms apart.
+- **No independent fan-speed control (verified 2026-12-16):** Every call to `HAL_DeviceUart_Send` (`0x9B0398CC`) goes through `Govee_Uart_Protocol_Package` (`0x9B029B68`) and the 20-entry command table above. `Govee_DeviceClass_DeviceShift_Set` (`0x9B02DDD4`) accepts only shifts `1..4`, and `GOVEE_DEV_MODE_FAN` inside `Govee_DeviceClass_DeviceMode_Set` (`0x9B02DF98`) hardcodes shift `4` with no speed parameter. Cross-checked against the Govee Android app (`dex_006`/`dex_026`): the H7131 UI defines only five mode controls (`gear_1`, `gear_2`, `gear_3`, `fan`, `auto`). Modifying the Wi-Fi firmware cannot add separate fan-speed control because the RTL8720CF has no direct fan wiring.
+- **No Control MCU OTA path (verified 2026-12-16):** All OTA routines (`IOT_OTA_*`, `HAL_Ota_*`) write solely to the RTL8720CF's own `OTA1`/`OTA2` flash slots; `serial_init` (`0x9B01E5D8`) is called only for internal BT HCI (`0x80`/`0x81`) and UART0 (`PA14`/`PA13` at `9600` baud); the UART protocol has no flash read, write, or bootloader commands (only `0xF7` version query); and the RTL8720CF's BLE stack registers only GAP (`0x1800`), GATT (`0x1801`), and Govee control service `1910` (`server_add_service` `0x9B058478` has only two callers). Flashing the Control MCU is therefore not possible wirelessly.
 
 ---
 
