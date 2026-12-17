@@ -14,6 +14,9 @@ esphome:
     build_flags:
       - -DPIN_SERIAL0_TX=14u
       - -DPIN_SERIAL0_RX=13u
+      # LibreTiny ignores ESPHome's uart rx_buffer_size and defaults its RX ring (RingBufferN)
+      # to 256 B; 1024 B rides out a 1 s main-loop stall (flash write, Wi-Fi reconnect) at 9600 baud.
+      - -DLT_SERIAL_BUFFER_SIZE=1024
 
 rtl87xx:
   board: generic-rtl8720cf-2mb-896k
@@ -65,6 +68,9 @@ safe_mode:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  # Radio always awake: a sleeping radio answers Home Assistant commands late. This is
+  # already the default on this chip; stated so a future ESPHome default cannot change it.
+  power_save_mode: none
   # The fallback hotspot stays open on purpose: it is the emergency way back in when the
   # heater cannot reach your Wi-Fi.
   ap:
@@ -85,6 +91,9 @@ uart:
   data_bits: 8
   parity: NONE
   stop_bits: 1
+  # Matches -DLT_SERIAL_BUFFER_SIZE=1024 above (LibreTiny uses that macro for Serial0 RX).
+  # At 9600 baud the default 256 B ring holds only 270 ms of back-to-back traffic.
+  rx_buffer_size: 1024
 
 # Librevee H7131 MCU protocol hub
 librevee_h7131:

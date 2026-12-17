@@ -2,8 +2,10 @@
 // MCU and checks the heater safety rules. Built and run by tests/test_firmware_sim.py.
 #include "librevee_h7131.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace esphome {
 uint32_t sim_now_ms = 1000;
@@ -169,6 +171,8 @@ struct Sim {
   std::vector<Sent> sent;
   size_t consumed{0};
   bool blind_off_expected{false};  // scenarios where the MCU's state is unknown, so a repeated OFF is right
+  uint32_t echo_reply_ms{0};       // how long the MCU takes to echo a command (0: at once)
+  uint32_t status_reply_ms{0};     // how long it takes to answer a status poll (0: at once)
 
   explicit Sim(bool with_ext = false) {
     api::global_api_server->connected = true;
@@ -194,11 +198,19 @@ struct Sim {
       CHECK(b.back() == LibreveeH7131::calc_checksum(b.data(), b.size() - 1));
       Sent f{w.at, b[2], std::vector<uint8_t>(b.begin() + 5, b.end() - 1)};
       this->sent.push_back(f);
-      this->push(this->mcu.handle(f));
+      const std::vector<uint8_t> reply = this->mcu.handle(f);
+      const uint32_t delay = f.cmd == CMD_STATUS_POLL ? this->status_reply_ms : this->echo_reply_ms;
+      if (delay == 0) {
+        this->push(reply);
+      } else {
+        this->push_paced_at(reply, w.at + delay);  // the MCU thinks first; the answer then takes wire time
+      }
     }
   }
 
-  void push(const std::vector<uint8_t> &bytes) { this->hub.rx.insert(this->hub.rx.end(), bytes.begin(), bytes.end()); }
+  void push(const std::vector<uint8_t> &bytes) { this->hub.wire_in(bytes, sim_now_ms); }
+  // Bytes that arrive over time at 9600 baud, queued behind earlier paced bytes, starting at `at_ms`.
+  void push_paced_at(const std::vector<uint8_t> &bytes, uint32_t at_ms) { this->hub.wire_in(bytes, at_ms, true); }
 
   void step(uint32_t ms) {
     for (uint32_t t = 0; t < ms; t += 10) {
@@ -1156,6 +1168,214 @@ static void test_rx_resync() {
   s.finish();
 }
 
+// MCU traffic that keeps arriving while the firmware's main loop is stuck for 300 ms (a flash
+// write, a Wi-Fi reconnect, a long scheduler pass). The last frame is a push that says
+// "switched off at the panel" and is still arriving when the loop wakes up. A race in the
+// UART ring (see esphome_stub.h) must not make the reader fall behind, and a long soak with
+// the MCU never going quiet must never look like "no status" (which would refuse heat).
+static void test_rx_stall_300ms() {
+  g_test = "rx stall: a 300 ms main-loop stall with the MCU still talking loses and delays nothing";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(6000);
+  CHECK(s.hub.is_heating_allowed() && s.hub.is_running());
+
+  s.hub.race_every = 2;  // an RX interrupt lands inside every second unlocked read
+  const uint32_t t0 = sim_now_ms;
+  for (uint32_t i = 0; i < 3; i++) {
+    s.push_paced_at(s.mcu.frame(CMD_HEARTBEAT, {0x01}), t0 + 100 * i);
+    s.push_paced_at(s.mcu.status(CMD_STATUS_PUSH), t0 + 100 * i + 40);
+  }
+  s.mcu.running = false;  // switched off at the panel: only the last push says so
+  s.push_paced_at(s.mcu.status(CMD_STATUS_PUSH), t0 + 300);  // starts arriving as the loop wakes up
+  sim_now_ms += 300;                                          // the main loop does not run
+  s.step(50);
+  CHECK(!s.hub.is_running());  // the whole last frame was read, checksum included
+  CHECK(s.hub.rx_dropped == 0);
+  CHECK(s.hub.is_heating_allowed());
+
+  // Soak: a status push every 500 ms arrives while the loop runs; none may be held back.
+  for (int i = 0; i < 40; i++) {
+    s.push_paced_at(s.mcu.status(CMD_STATUS_PUSH), sim_now_ms);
+    s.step(500);
+    CHECK(s.hub.is_mcu_connected());
+  }
+  CHECK(s.hub.is_heating_allowed());
+  CHECK(s.hub.rx_dropped == 0);
+  s.finish();
+}
+
+// 30 status frames back to back (600 bytes, 625 ms of wire time) pile up during a stall, and
+// the last one reports a tip-over while the heater runs. The ring must hold all of them, or
+// the newest bytes (the tip-over) are the ones thrown away and the OFF waits for the next poll.
+static void test_rx_burst_fills_buffer() {
+  g_test = "rx burst: 600 bytes of back-to-back frames during a stall are all read, the last one too";
+  Sim s;
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.boot();
+  s.step(6000);
+  CHECK(s.hub.is_heating_allowed() && s.hub.is_running());
+
+  const uint32_t t0 = sim_now_ms;
+  for (int i = 0; i < 29; i++) {
+    s.push_paced_at(s.mcu.status(CMD_STATUS_PUSH), t0);
+  }
+  s.mcu.warn = WARN_TIP_OVER;
+  s.push_paced_at(s.mcu.status(CMD_STATUS_PUSH), t0);
+  sim_now_ms += 650;  // the main loop does not run; all 600 bytes are in by now
+  CHECK(s.step_until_sent(CMD_POWER, 0, 400));  // tip-over while running: OFF at once, not after the next poll
+  CHECK(s.hub.rx_dropped == 0);
+  CHECK(!s.hub.is_heating_allowed());
+  s.step(3000);
+  CHECK(!s.mcu.running);
+  s.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Command ordering and what Home Assistant is told (phase 2)
+// ---------------------------------------------------------------------------
+
+static const Sent *first_sent_after(const Sim &s, size_t from, uint8_t cmd, int arg = -1) {
+  for (size_t i = from; i < s.sent.size(); i++) {
+    const Sent &f = s.sent[i];
+    if (f.cmd == cmd && (arg < 0 || (!f.data.empty() && f.data[0] == arg))) {
+      return &f;
+    }
+  }
+  return nullptr;
+}
+
+static void test_power_on_mode_lands_first_time() {
+  g_test = "power on + mode: 09 00, 01 01, then the mode frame after the MCU has woken, no retry needed";
+  Sim s;
+  s.mcu.mode = MCU_MODE_MEDIUM;
+  s.mcu.mode_deaf_after_on_ms = 250;  // seen on the real heater: a mode frame right behind an ON is ignored
+  s.echo_reply_ms = 100;
+  s.status_reply_ms = 300;
+  s.boot();
+  s.step(6000);
+  const size_t n0 = s.sent.size();
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+  s.step(3000);
+  const Sent *idle = first_sent_after(s, n0, CMD_AUTO_OUTPUT, 0);
+  const Sent *on = first_sent_after(s, n0, CMD_POWER, 1);
+  const Sent *mode = first_sent_after(s, n0, CMD_MODE);
+  CHECK(idle != nullptr && on != nullptr && mode != nullptr);
+  if (idle && on && mode) {
+    CHECK(idle->at < on->at && on->at < mode->at);
+    CHECK(mode->at - on->at >= MODE_AFTER_ON_MS);
+  }
+  CHECK(s.count(CMD_MODE) == 1);  // before: the first one fell on a deaf MCU and the retry cost 0.8 s
+  CHECK(s.mcu.running && s.mcu.mode == MCU_MODE_HIGH);
+  CHECK(s.climate.published.mode == climate::CLIMATE_MODE_HEAT);
+  CHECK(s.climate.published.fan_mode == climate::CLIMATE_FAN_HIGH);
+  s.finish();
+}
+
+static void test_off_during_mode_hold() {
+  g_test = "an OFF requested while the mode frame waits behind an ON goes out at once and the mode never does";
+  Sim s;
+  s.mcu.mode_deaf_after_on_ms = 250;
+  s.boot();
+  s.step(6000);
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+  CHECK(s.step_until_sent(CMD_POWER, 1, 2000));
+  s.step(50);
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_OFF).perform();
+  s.step(4000);
+  CHECK(s.count(CMD_POWER, 0) >= 1);
+  CHECK(s.count(CMD_MODE) == 0);
+  CHECK(!s.mcu.running);
+  CHECK(s.climate.published.mode == climate::CLIMATE_MODE_OFF);
+  s.finish();
+}
+
+static void test_fault_during_mode_hold() {
+  g_test = "a fault that appears while the mode frame waits behind an ON stops it: no heat, OFF goes out";
+  Sim s;
+  s.mcu.mode_deaf_after_on_ms = 250;
+  s.boot();
+  s.step(6000);
+  s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+  CHECK(s.step_until_sent(CMD_POWER, 1, 2000));
+  s.mcu.warn = WARN_TIP_OVER;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  s.step(4000);
+  CHECK(s.count(CMD_MODE) == 0);  // finish() also proves no heat command reached the MCU during the fault
+  CHECK(!s.mcu.running);
+  CHECK(!s.hub.is_heating_allowed());
+  s.finish();
+}
+
+static void test_rapid_mode_changes() {
+  g_test = "rapid mode changes end in the last one, one frame, no replay of the older ones";
+  Sim s;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.mcu.running = true;
+  s.echo_reply_ms = 100;
+  s.status_reply_ms = 300;
+  s.boot();
+  s.step(6000);
+  s.climate.make_call().set_fan_mode(climate::CLIMATE_FAN_LOW).perform();
+  s.step(20);
+  s.climate.make_call().set_fan_mode(climate::CLIMATE_FAN_MEDIUM).perform();
+  s.step(20);
+  s.climate.make_call().set_fan_mode(climate::CLIMATE_FAN_LOW).perform();
+  s.step(3000);
+  CHECK(s.mcu.mode == MCU_MODE_LOW);
+  CHECK(s.count(CMD_MODE) <= 2);
+  CHECK(s.climate.published.fan_mode == climate::CLIMATE_FAN_LOW);
+  s.step(10000);  // nothing is repeated once confirmed
+  CHECK(s.mcu.mode == MCU_MODE_LOW && s.count(CMD_MODE) <= 2);
+  s.finish();
+}
+
+static void test_command_goes_ahead_of_routine_frames() {
+  g_test = "a command goes ahead of queued heartbeat/poll frames, which still go out right after";
+  Sim s;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.mcu.running = true;
+  s.boot();
+  s.step(6000);
+  CHECK(s.step_until_sent(CMD_STATUS_POLL, -1, 6000));  // the 5 s poll tick queued F1 and 0x16
+  const size_t n0 = s.sent.size();
+  s.climate.make_call().set_fan_mode(climate::CLIMATE_FAN_LOW).perform();
+  s.hub.set_oscillation(true);
+  s.step(1500);
+  CHECK(s.sent.size() > n0 + 3);
+  CHECK(s.sent[n0].cmd == CMD_MODE);  // not the queued 0x16
+  const Sent *temp = first_sent_after(s, n0, CMD_TEMP_POLL);
+  const Sent *swing = first_sent_after(s, n0, CMD_SWING);
+  CHECK(temp != nullptr && swing != nullptr);  // the routine frame was only delayed, not lost
+  CHECK(s.mcu.mode == MCU_MODE_LOW);
+  s.step(20000);  // and the heartbeat keeps running afterwards
+  CHECK(s.hub.is_mcu_connected() && s.hub.is_heating_allowed());
+  s.finish();
+}
+
+static void test_target_is_published() {
+  g_test = "a new target temperature is published to Home Assistant at once, steady state publishes nothing";
+  Sim s;
+  s.climate.restored = climate::ClimateDeviceRestoreState{21.0f};
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.mcu.running = true;
+  s.boot();
+  s.step(6000);
+  const uint32_t before = s.climate.publishes;
+  s.step(20000);
+  CHECK(s.climate.publishes == before);  // 20 s of polls and pushes with nothing new to say
+  s.climate.make_call().set_target_temperature(23.0f).perform();
+  CHECK(s.climate.publishes == before + 1);
+  CHECK(std::fabs(s.climate.published.target_temperature - 23.0f) < 0.05f);
+  s.step(1000);
+  CHECK(s.mcu.target_f100 == c_to_f100(23.0f));
+  CHECK(s.climate.publishes == before + 1);  // the MCU's silence about 0x15 adds nothing
+  s.finish();
+}
+
 static void test_clock_wraparound() {
   g_test = "the 49-day millisecond counter wrapping changes nothing";
   const uint32_t saved = sim_now_ms;
@@ -1280,7 +1500,128 @@ static void test_manual_start_clears_old_gear() {
   s.finish();
 }
 
-int main() {
+// ---------------------------------------------------------------------------
+// Latency report: `sim_h7131 latency` prints how long each user action takes, from the
+// climate call to the frame on the wire and to the moment Home Assistant is told the new
+// state (a climate publish_state()). The MCU is modelled with echo/answer delays that are
+// ASSUMPTIONS taken from the 2026-12-14 trace (echo 100 ms, status answer 300 ms; the real
+// ones are 0.1-0.3 s and 0.1-1.1 s) and wakes up deaf to a mode frame for 250 ms after an ON.
+// The call is repeated at many phases of the 1 s heartbeat / 5 s poll cycle.
+// ---------------------------------------------------------------------------
+
+enum class Act { POWER_ON, MODE, TARGET, OFF };
+
+struct Latency {
+  int wire_ms{-1};  // climate call -> the action's frame on the wire
+  int mode_ms{-1};  // POWER_ON only: -> the mode frame on the wire
+  int ha_ms{-1};    // climate call -> Home Assistant has been told the new state
+};
+
+static Latency measure_latency(Act act, uint32_t phase_ms) {
+  Latency out;
+  Sim s;
+  s.mcu.mode_deaf_after_on_ms = 250;
+  s.echo_reply_ms = 100;
+  s.status_reply_ms = 300;
+  s.climate.restored = climate::ClimateDeviceRestoreState{21.0f};
+  s.mcu.mode = act == Act::POWER_ON ? MCU_MODE_MEDIUM : MCU_MODE_HIGH;
+  s.mcu.running = act != Act::POWER_ON;
+  s.boot();
+  s.step(6000 + phase_ms);
+  const uint32_t t0 = sim_now_ms;
+  const size_t sent0 = s.sent.size();
+  switch (act) {
+    case Act::POWER_ON:
+      s.climate.make_call().set_mode(climate::CLIMATE_MODE_HEAT).set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+      break;
+    case Act::MODE:
+      s.climate.make_call().set_fan_mode(climate::CLIMATE_FAN_LOW).perform();
+      break;
+    case Act::TARGET:
+      s.climate.make_call().set_target_temperature(23.0f).perform();
+      break;
+    case Act::OFF:
+      s.climate.make_call().set_mode(climate::CLIMATE_MODE_OFF).perform();
+      break;
+  }
+  const uint8_t cmd = act == Act::POWER_ON || act == Act::OFF ? CMD_POWER
+                      : act == Act::MODE                      ? CMD_MODE
+                                                              : CMD_TARGET_TEMP;
+  const int arg = act == Act::POWER_ON ? 1 : act == Act::OFF ? 0 : -1;
+  for (uint32_t t = 0; t <= 6000 && (out.wire_ms < 0 || out.ha_ms < 0); t += 10) {
+    for (size_t i = sent0; i < s.sent.size(); i++) {
+      const Sent &f = s.sent[i];
+      if (out.wire_ms < 0 && f.cmd == cmd && (arg < 0 || (!f.data.empty() && f.data[0] == arg))) {
+        out.wire_ms = static_cast<int>(f.at - t0);
+      }
+      if (act == Act::POWER_ON && out.mode_ms < 0 && f.cmd == CMD_MODE) {
+        out.mode_ms = static_cast<int>(f.at - t0);
+      }
+    }
+    const climate::Climate::Published &p = s.climate.published;
+    bool seen = false;
+    switch (act) {
+      case Act::POWER_ON:
+        seen = p.mode == climate::CLIMATE_MODE_HEAT && p.fan_mode == climate::CLIMATE_FAN_HIGH &&
+               p.action == climate::CLIMATE_ACTION_HEATING;
+        break;
+      case Act::MODE:
+        seen = p.fan_mode == climate::CLIMATE_FAN_LOW;
+        break;
+      case Act::TARGET:
+        seen = std::fabs(p.target_temperature - 23.0f) < 0.05f;
+        break;
+      case Act::OFF:
+        seen = p.mode == climate::CLIMATE_MODE_OFF;
+        break;
+    }
+    if (seen && out.ha_ms < 0) {
+      out.ha_ms = static_cast<int>(sim_now_ms - t0);
+    }
+    s.step(10);
+  }
+  return out;
+}
+
+static void print_latency(const char *name, Act act) {
+  std::vector<int> wire, mode, ha;
+  int never = 0;
+  for (uint32_t phase = 0; phase < 5000; phase += 130) {
+    const Latency l = measure_latency(act, phase);
+    if (l.wire_ms >= 0) wire.push_back(l.wire_ms);
+    if (l.mode_ms >= 0) mode.push_back(l.mode_ms);
+    if (l.ha_ms >= 0) ha.push_back(l.ha_ms); else never++;
+  }
+  auto show = [](std::vector<int> v) {
+    if (v.empty()) {
+      std::printf("      -/-/-  ");
+      return;
+    }
+    std::sort(v.begin(), v.end());
+    std::printf("%5d/%5d/%5d", v.front(), v[v.size() / 2], v.back());
+  };
+  std::printf("%-12s wire ", name);
+  show(wire);
+  std::printf("  mode-frame ");
+  show(mode);
+  std::printf("  HA-told ");
+  show(ha);
+  std::printf("  (never within 6 s: %d)\n", never);
+}
+
+static void latency_report() {
+  std::printf("latency in ms after the climate call, min/median/max over 39 phases of the poll cycle\n");
+  print_latency("power on", Act::POWER_ON);
+  print_latency("mode change", Act::MODE);
+  print_latency("target temp", Act::TARGET);
+  print_latency("off", Act::OFF);
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && std::strcmp(argv[1], "latency") == 0) {
+    latency_report();
+    return 0;
+  }
   test_boot_changes_nothing();
   test_boot_target_zero_ignored();
   test_boot_cuts_inherited_auto_gear();
@@ -1331,6 +1672,14 @@ int main() {
   test_reboot_idles_auto();
   test_reboot_delivers_pending_off();
   test_rx_resync();
+  test_rx_stall_300ms();
+  test_rx_burst_fills_buffer();
+  test_power_on_mode_lands_first_time();
+  test_off_during_mode_hold();
+  test_fault_during_mode_hold();
+  test_rapid_mode_changes();
+  test_command_goes_ahead_of_routine_frames();
+  test_target_is_published();
   test_clock_wraparound();
   test_climate_commands();
   test_off_then_on_again();

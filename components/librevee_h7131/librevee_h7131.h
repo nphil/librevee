@@ -57,6 +57,10 @@ static constexpr uint8_t OFF_MAX_TRIES = 6;
 static constexpr uint32_t MODE_SETTLE_MS = 150;
 static constexpr uint32_t MODE_CONFIRM_MS = 800;
 static constexpr uint8_t MODE_RETRIES = 3;
+// The MCU ignores a mode frame that reaches it while it is still handling a power-on
+// (about 0.2 s on the real heater), and the retry costs MODE_CONFIRM_MS. A mode frame is
+// therefore held back until this long after the ON frame went out.
+static constexpr uint32_t MODE_AFTER_ON_MS = 300;
 static constexpr uint32_t AUTO_REQUEST_WINDOW_MS = 5000;  // an Auto request this recent may have taken effect
 
 // UART command IDs
@@ -164,6 +168,7 @@ class LibreveeH7131Climate : public climate::Climate, public Component {
   mutable bool ext_frozen_{false};  // ignored until it publishes a new value
 #endif
   uint8_t last_manual_heat_mode_{MCU_MODE_MEDIUM};
+  bool target_dirty_{false};  // control() changed the target: tell Home Assistant even if nothing else moved
 };
 #endif
 
@@ -328,10 +333,15 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
 
   void enqueue_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len, bool dedupe = true);
   void flush_tx_queue_(uint32_t now);
+  // Which queued frame goes next: the first command that may go now, else the first routine
+  // frame (heartbeat, polls, version, Wi-Fi LED). Returns false when nothing may go yet.
+  bool tx_pick_(uint32_t now, uint8_t *pos) const;
+  TxFrame tx_take_(uint8_t pos);
   void write_frame_(uint8_t cmd, const uint8_t *payload, uint8_t len);
   void drop_queued_(uint8_t cmd);
   uint32_t mcu_timeout_ms_() const;
   void poll_rx_(uint32_t now);
+  bool read_rx_byte_(uint8_t *byte);
   void reset_rx_();
   void dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_t len, uint32_t now);
   void parse_status_14_(const uint8_t *p, uint32_t now);
@@ -386,6 +396,7 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   uint32_t off_ref_ms_{0};         // time of the request, then of the last OFF frame
   bool power_on_unconfirmed_{false};
   uint32_t power_on_sent_ms_{0};
+  bool power_on_ever_sent_{false};  // power_on_sent_ms_ is the time of a real ON frame
   bool idle_tx_due_{false};        // send 09 00 in the next TX slot, ahead of the queue
   bool poll_tx_due_{false};        // send a verification status poll right after those
   uint8_t gear_cmd_{0};            // Auto heat gear the controller wants (auto_output_ = MCU-reported)

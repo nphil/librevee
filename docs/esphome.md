@@ -115,6 +115,8 @@ Once ESPHome is running on the H7131, you **never** need `prepare_esphome_ota.py
 
 - `esphome/librevee-h7131.yaml` loads `librevee_h7131` via `external_components` from `https://github.com/nphil/librevee` (`ref: main`, `refresh: 1d`). For a heater in daily use, pin `ref:` to a heater release tag (for example `heater-fw-2026.12.16`) instead: the heater then only runs firmware that was released on purpose, and changing the tag forces a fresh download (with `ref: main` a rebuild within a day can silently reuse the cached older component).
 - `api: reboot_timeout: 0s`: ESPHome's default restarts the device every 15 minutes while no Home Assistant client is connected. On the heater each such restart pauses Auto heat for about a minute (the Auto gear is cut at shutdown and at boot); manual modes are not changed. With `0s` the heater keeps running on its own sensor during a Home Assistant or router outage. The `Uptime` diagnostic sensor shows any unexpected restart.
+- Serial receive hardening: the heater YAML sets `rx_buffer_size: 1024` under `uart:` **and** the build flag `-DLT_SERIAL_BUFFER_SIZE=1024` (both are needed: the first sizes ESPHome's ring, the second the LibreTiny serial ring that the hardware interrupt fills), and the component reads the ring under an `InterruptLock`. Keep all of them in your own Device Builder copy, otherwise a main-loop stall of ~270 ms can drop heater frames, including a fault report.
+- `wifi: power_save_mode: none` is explicit in the YAML; keep it in your copy.
 - Native `ota: - platform: esphome` writes updates directly to the inactive RTL8720CF slot (`OTA1` ↔ `OTA2`) over Wi-Fi.
 - Click **Update -> Wirelessly** in **ESPHome Device Builder** whenever a new ESPHome or Librevee release arrives, with the heater off.
 - Heaters running ESPHome do not use the Librevee hub's local MQTT broker or `/ota` route: leave both switched off in the Librevee hub options (they are off by default).
@@ -164,12 +166,33 @@ The control MCU keeps its own hardware protections (thermal cutoff, tip-over swi
 | Requested mode not shown by a status frame that arrived after the mode frame | The mode frame is re-sent up to 3 times within a few seconds; a repeat is dropped as soon as a key is pressed at the panel or the status goes stale. Fan-only can always be selected on a running heater, also during a fault. |
 | Reboot or firmware update (OTA, restart, safe mode) | Before a firmware transfer starts (`ota.on_begin` in the YAML) and again before the reboot, a power OFF that is not confirmed yet is delivered; otherwise an Auto heat gear is set to `0` and re-established afterwards. After an unexpected reset, a leftover Auto gear is cut until the controller is back in charge. On the real heater the update ended with the heater switched off (seen once, cause not traced): check it after an update. |
 | Power-on, in any mode | `09 00` goes out before `01 01`, because the MCU keeps its last Auto heat gear while off and wakes up in the mode it was last used in. No Auto heat gear is given while another mode is requested but not confirmed. |
+| Mode requested together with a power-on | The mode frame is held until 300 ms after the `01 01` frame, because the MCU ignores a mode frame that arrives while it is still starting. An OFF or a fault during the wait still goes out at once and the held mode frame is then dropped like any heat frame. |
 
 `status_interval` is limited to `1s–30s` and `tx_spacing` to `150ms–300ms`, because fault detection, temperature freshness and the delivery of safety frames depend on them.
 
 These rules are exercised by a host simulation of the real component source against a fake MCU (`tests/firmware/`, run by `pytest tests/test_firmware_sim.py`). The fake MCU behaves the way the real one was traced on 2026-12-14 ([`protocol.md`](protocol.md#observed-on-the-real-heater-mcu-10002-2026-12-14)); on that heater, power on/off, quick on-then-off, Low/High, fan-only, Auto start/stop/resume and OFF during Auto were also run by hand.
 
 **Tracing the heater link:** set `logger: level: VERBOSE` and every UART frame is logged with its payload (`UART TX cmd=0x01 len=1 [01]`). Go back to `INFO` afterwards.
+
+### Responsiveness
+
+What happens between a tap in Home Assistant and the heater, with the delays that are not ours:
+
+- Home Assistant's command arrives on the API socket and wakes the main loop at once (ESPHome's fast socket select on LibreTiny); the heater component sees it within one loop pass (at most 16 ms, about 8 ms on average).
+- An idle TX queue sends the first frame in that same pass, as long as 150 ms have passed since the last frame. Power-on is the exception on purpose: `09 00` first, then `01 01` 150 ms later, then (see below) the mode 300 ms after the ON.
+- Commands go ahead of queued heartbeat and poll frames, so a tap waits at most one 150 ms slot, not behind a poll cycle.
+- An `F2` push from the MCU (panel button, mode change) is parsed and published in the same loop pass; it does not wait for the 5 s poll. A command is not followed by an extra poll: the MCU echoes `01`, `02` and `09` and pushes its new state itself. A new target (`15`) gets no echo, so it is published to Home Assistant straight away.
+- `publish_state` runs once per real change, never on a timer. At `logger: level: INFO` the per-frame log calls are compiled out, so logging costs nothing; `VERBOSE` for tracing costs time on a 9600 baud link, go back to `INFO` afterwards.
+- `wifi: power_save_mode: none` is set explicitly (it is already the default on this chip; the lamps set it too, and it protects against a future default change).
+
+Measured in the host simulation (`sim_h7131 latency`, median [worst case] over 39 positions in the poll cycle, ms after the call). The simulated MCU delays (echo 100 ms, status 300 ms, deaf 250 ms after an ON) are assumptions based on the 2026-12-14 trace, so read these as relative, not as stopwatch values:
+
+| Action | Heater told (before → after) | Home Assistant told (before → after) |
+| --- | --- | --- |
+| Power on + mode | 310 [720] → 460 [600] for the mode frame, which now lands the first time | 1220 [1630] → 570 [750] |
+| Fan / mode change | 10 [420] → 10 [150] | 120 [530] → 120 [320] |
+| Target temperature | 10 [420] → 10 [150] | never until something else changed → 0 |
+| Off | 10 [150] → 10 [150] (unchanged) | 120 [320] → 120 [320] (unchanged) |
 
 ### All Entities Exposed by `librevee-h7131.yaml`
 

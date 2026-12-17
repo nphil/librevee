@@ -60,26 +60,188 @@ struct Written {
   std::vector<uint8_t> bytes;
 };
 
+#ifndef LT_SERIAL_BUFFER_SIZE
+#define LT_SERIAL_BUFFER_SIZE 256  // LibreTiny's default (lt_config.h); the YAML build flag raises it
+#endif
+
+class UARTDevice;
+inline std::vector<UARTDevice *> sim_uarts;  // every UART, so a lock release can let a pending RX interrupt run
+inline int sim_irq_mask_depth = 0;           // > 0: interrupts are masked (an InterruptLock is held)
+inline uint32_t sim_interrupt_locks = 0;     // how many InterruptLocks were taken
+
+// The RX side of LibreTiny's Serial0, as the real driver does it: an RX interrupt stores
+// bytes into a RingBufferN (Arduino API) that the main loop drains with available() and
+// read_byte(). The ring's element count is a plain volatile int that the interrupt
+// increments and the reader decrements without any lock, exactly like RingBufferN:
+// read_char() does `_numElems--` (load, subtract, store) and an interrupt that lands
+// between the load and the store loses its increment.
 class UARTDevice {
  public:
-  std::deque<uint8_t> rx;        // bytes waiting to be read (sent by the MCU)
   std::vector<Written> written;  // every write_array() call, with its time
+  uint32_t rx_dropped{0};        // bytes the interrupt had to throw away because the ring was full
+  uint32_t rx_races{0};          // times an RX interrupt landed inside an unlocked read
+  uint32_t race_every{0};        // test hook: every Nth read has an RX interrupt land inside its window
 
-  size_t available() { return this->rx.size(); }
+  UARTDevice() { sim_uarts.push_back(this); }
+  UARTDevice(const UARTDevice &) = delete;
+  UARTDevice &operator=(const UARTDevice &) = delete;
+  virtual ~UARTDevice() {
+    for (size_t i = 0; i < sim_uarts.size(); i++) {
+      if (sim_uarts[i] == this) {
+        sim_uarts.erase(sim_uarts.begin() + static_cast<long>(i));
+        break;
+      }
+    }
+  }
+
+  // The MCU puts bytes on the wire. `start_ms` is when the first one starts; with `paced`
+  // they follow each other at 9600 baud (10 bits per byte), queued behind earlier bytes.
+  // Unpaced bytes (the default for most scenarios) arrive all at once at `start_ms`.
+  void wire_in(const std::vector<uint8_t> &bytes, uint32_t start_ms, bool paced = false) {
+    WireTime at{start_ms, 0};
+    if (paced && this->wire_end_valid_ && this->wire_end_.after(at)) {
+      at = this->wire_end_;
+    }
+    for (uint8_t b : bytes) {
+      this->wire_.push_back({at, b});
+      if (paced) {
+        at.add_us(1042);
+      }
+    }
+    if (paced) {
+      this->wire_end_ = at;
+      this->wire_end_valid_ = true;
+    }
+  }
+
+  // The RX interrupt: every byte whose time has come goes into the ring (or is lost if full).
+  void deliver_due() {
+    const WireTime now{sim_now_ms, 0};
+    while (!this->wire_.empty() && !this->wire_.front().at.after(now)) {
+      this->store_char_(this->wire_.front().b);
+      this->wire_.pop_front();
+    }
+  }
+
+  size_t available() {
+    this->deliver_due_unmasked_();
+    return static_cast<size_t>(this->num_);
+  }
   bool read_byte(uint8_t *data) {
-    if (this->rx.empty()) {
+    this->deliver_due_unmasked_();
+    if (this->num_ == 0) {
       return false;
     }
-    *data = this->rx.front();
-    this->rx.pop_front();
+    const uint8_t value = this->ring_[this->tail_];
+    this->tail_ = (this->tail_ + 1) % LT_SERIAL_BUFFER_SIZE;
+    const int n = this->num_;  // _numElems-- : load ...
+    this->irq_window_();       // ... an RX interrupt may land here ...
+    this->num_ = n - 1;        // ... store
+    *data = value;
     return true;
   }
   void write_array(const uint8_t *data, size_t len) {
     this->written.push_back({sim_now_ms, std::vector<uint8_t>(data, data + len)});
   }
   void flush() {}
+
+  size_t wire_bytes_pending() const { return this->wire_.size(); }
+  // Run the interrupt work that was held back while an InterruptLock was held.
+  void run_deferred_irq() {
+    if (this->irq_deferred_) {
+      this->irq_deferred_ = false;
+      this->take_one_from_wire_();
+    }
+  }
+
+ protected:
+  // Millisecond clock plus microsecond remainder; compared modulo 2^32 ms like millis() itself.
+  struct WireTime {
+    uint32_t ms;
+    uint32_t us;  // 0..999
+    bool after(const WireTime &o) const {
+      return static_cast<int32_t>(this->ms - o.ms) > 0 || (this->ms == o.ms && this->us > o.us);
+    }
+    void add_us(uint32_t d) {
+      this->us += d;
+      this->ms += this->us / 1000;
+      this->us %= 1000;
+    }
+  };
+  struct WireByte {
+    WireTime at;
+    uint8_t b;
+  };
+  void deliver_due_unmasked_() {
+    if (sim_irq_mask_depth == 0) {
+      this->deliver_due();
+    }
+  }
+  void store_char_(uint8_t c) {
+    if (this->num_ == LT_SERIAL_BUFFER_SIZE) {
+      this->rx_dropped++;  // RingBufferN::store_char drops the NEW byte when full
+      return;
+    }
+    this->ring_[this->head_] = c;
+    this->head_ = (this->head_ + 1) % LT_SERIAL_BUFFER_SIZE;
+    const int n = this->num_;  // _numElems++ (atomic only because the interrupt cannot be interrupted)
+    this->num_ = n + 1;
+  }
+  void take_one_from_wire_() {
+    if (!this->wire_.empty()) {
+      this->store_char_(this->wire_.front().b);
+      this->wire_.pop_front();
+    }
+  }
+  void irq_window_() {
+    if (this->race_every == 0 || ++this->reads_ % this->race_every != 0 || this->wire_.empty()) {
+      return;
+    }
+    if (sim_irq_mask_depth > 0) {
+      this->irq_deferred_ = true;  // masked: the interrupt stays pending until the lock is released
+    } else {
+      this->rx_races++;
+      this->take_one_from_wire_();
+    }
+  }
+
+  uint8_t ring_[LT_SERIAL_BUFFER_SIZE]{};
+  int head_{0};
+  int tail_{0};
+  volatile int num_{0};
+  std::deque<WireByte> wire_;
+  WireTime wire_end_{0, 0};
+  bool wire_end_valid_{false};
+  uint32_t reads_{0};
+  bool irq_deferred_{false};
 };
 }  // namespace uart
+
+// esphome/core/helpers.h: masks interrupts while held. Without it (SIM_IGNORE_INTERRUPT_LOCK,
+// used by the test that proves the scenarios have teeth) it does nothing.
+class InterruptLock {
+ public:
+  InterruptLock() {
+#ifndef SIM_IGNORE_INTERRUPT_LOCK
+    for (uart::UARTDevice *u : uart::sim_uarts) {
+      u->deliver_due();  // whatever came in before the lock was taken has been stored already
+    }
+    uart::sim_irq_mask_depth++;
+    uart::sim_interrupt_locks++;
+#endif
+  }
+  ~InterruptLock() {
+#ifndef SIM_IGNORE_INTERRUPT_LOCK
+    if (--uart::sim_irq_mask_depth == 0) {
+      for (uart::UARTDevice *u : uart::sim_uarts) {
+        u->run_deferred_irq();
+      }
+    }
+#endif
+  }
+  InterruptLock(const InterruptLock &) = delete;
+  InterruptLock &operator=(const InterruptLock &) = delete;
+};
 
 namespace sensor {
 class Sensor {
@@ -236,7 +398,20 @@ class Climate {
   float target_temperature{NAN};
 
   optional<ClimateDeviceRestoreState> restored;  // what restore_state_() returns
-  void publish_state() {}
+  // What Home Assistant has been told: a copy of the state taken at every publish_state().
+  // Like ESPHome, ClimateCall::perform() publishes nothing by itself; control() must.
+  struct Published {
+    ClimateMode mode{CLIMATE_MODE_OFF};
+    ClimateAction action{CLIMATE_ACTION_OFF};
+    optional<ClimateFanMode> fan_mode;
+    float current_temperature{NAN};
+    float target_temperature{NAN};
+  } published;
+  uint32_t publishes{0};
+  void publish_state() {
+    this->publishes++;
+    this->published = {this->mode, this->action, this->fan_mode, this->current_temperature, this->target_temperature};
+  }
   ClimateCall make_call() { return ClimateCall(this); }
 
  protected:
