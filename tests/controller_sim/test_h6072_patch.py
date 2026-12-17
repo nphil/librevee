@@ -1050,12 +1050,12 @@ def render_led_codes(rom: bytes, stock: bytes, image: bytes, pixel: tuple[int, i
     return gains[0], tuple(next(iter(leds)))
 
 
-def test_scene_and_music_brightness_floor_lowered_to_1_percent(h6072_stock, h6072_rom, h6072_patched):
+def test_scene_and_music_brightness_floor_lowered_to_2_percent(h6072_stock, h6072_rom, h6072_patched):
     patched, _ = h6072_patched
     rgb_buf = 0x20007400
 
     # (image, floor): effective gain = floor + (100 - floor) * bri // 100
-    for label, image, floor in (("stock", h6072_stock, 30), ("patched", patched, 1)):
+    for label, image, floor in (("stock", h6072_stock, 30), ("patched", patched, 2)):
         flash = make_dual_bank_flash(h6072_stock, image)
         sim = H6072Sim(h6072_rom, flash, bank="B")
         for mode in (0x04, 0x0F):  # scene (0x04) and classic music (0x0F)
@@ -1074,23 +1074,26 @@ def test_scene_and_music_brightness_floor_lowered_to_1_percent(h6072_stock, h607
             assert sim.brightness_calls == [expected], f"{label} mode=0x15 bri={bri}"
 
 
-def test_real_renderer_led_codes_at_the_1_percent_floor(h6072_stock, h6072_rom, h6072_patched):
+def test_real_renderer_led_codes_at_the_2_percent_floor(h6072_stock, h6072_rom, h6072_patched):
     """What actually reaches the WS2812 strip at the floor, from the real stock gain loop.
-    The stock renderer clamps tiny G (1..2 -> 3) and B (1..3 -> 4) codes, so a full-white pixel at
-    1% is R2 G3 B4 (not off, slightly cool), and any channel below ~100 of 255 rounds to 0."""
+    At 2% a full-white pixel is a clean (5,5,5) and pure R/G/B are 5 (a 1% floor would hit the stock
+    renderer's G 1..2 -> 3 / B 1..3 -> 4 clamps and give R2 G3 B4). Dim mid-greys still shift hue
+    (the clamps apply to small non-zero codes) and channels below ~50 of 255 round to 0."""
     patched, _ = h6072_patched
 
     def render(image, pixel, bri, mode=0x04):
         return render_led_codes(h6072_rom, h6072_stock, image, pixel, bri, mode)
 
-    for bri in (0, 1):  # both give the 1% floor
-        assert render(patched, (255, 255, 255), bri) == (1, (2, 3, 4))
-        assert render(patched, (255, 0, 0), bri) == (1, (2, 0, 0))
-        assert render(patched, (0, 255, 0), bri) == (1, (0, 3, 0))
-        assert render(patched, (0, 0, 255), bri) == (1, (0, 0, 4))
-        assert render(patched, (255, 120, 0), bri) == (1, (2, 3, 0))
-    assert render(patched, (255, 255, 255), 0, mode=0x0F) == (1, (2, 3, 4))  # music mode too
-    assert render(patched, (255, 255, 255), 2) == (2, (5, 5, 5))
+    for bri in (0, 1):  # both give the 2% floor
+        assert render(patched, (255, 255, 255), bri) == (2, (5, 5, 5))
+        assert render(patched, (255, 0, 0), bri) == (2, (5, 0, 0))
+        assert render(patched, (0, 255, 0), bri) == (2, (0, 5, 0))
+        assert render(patched, (0, 0, 255), bri) == (2, (0, 0, 5))
+        assert render(patched, (255, 120, 0), bri) == (2, (5, 3, 0))
+        assert render(patched, (200, 200, 200), bri) == (2, (4, 4, 4))
+        assert render(patched, (30, 30, 30), bri) == (2, (0, 0, 0))
+    assert render(patched, (255, 255, 255), 0, mode=0x0F) == (2, (5, 5, 5))  # music mode too
+    assert render(patched, (255, 255, 255), 2) == (3, (7, 7, 7))
     # Stock floor was 30% -> 76/255
     assert render(h6072_stock, (255, 255, 255), 0) == (30, (76, 76, 76))
     # Full brightness is bit-exact in both images

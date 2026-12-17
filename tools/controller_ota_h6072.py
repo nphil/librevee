@@ -97,8 +97,8 @@ FW_VERSION_OFFSET = 0x18
 STOCK_SIZE = 0x35694
 STOCK_CRC = 0x7C94E3FE
 PATCH2_BRIGHTNESS_OFF = 0x00E32A
-# `movne r4, #3` (v7: 3 % floor) or `movne r4, #1` (v3: 1 % floor); stock is `#0x1e`
-PATCH2_BRIGHTNESS_BYTES = (b"\x03\x24", b"\x01\x24")
+# `movne r4, #3` (v7: 3 % floor) or `movne r4, #2` (v3: 2 % floor); stock is `#0x1e`
+PATCH2_BRIGHTNESS_BYTES = (b"\x03\x24", b"\x02\x24")
 PATCH2_UART_RX_OFF = 0x00B400
 PATCH2_UART_RX_STOCK = bytes.fromhex("302c2860ab80ac71")
 PATCH2_E3_SIGNATURE = bytes([2, 3, 0x1F, 0xE8, 0x03, 132])

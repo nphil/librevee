@@ -44,9 +44,10 @@ What this patch does (100% offline; stock header 0x04..0xFF untouched):
      ROM 0x0001C670, switches via ROM uart_init(0x50050000, idx), auto-reverts to 115200 after
      2,000 ms without a valid UART frame).
    - E5 RF remote key event push (hooked at 0x0100FC0E; emits E5 [key] and keeps stock handling).
-   - Real 1% brightness floor for scenes/music at 0x0100E32A (30 -> 1, giving 1 + 99*bri/100).
-     Stock mode 0x15 keeps its own 3% floor. The stock RGB renderer still clamps the smallest
-     output codes (G 1..2 -> 3, B 1..3 -> 4), so at 1% a full-white pixel is R2 G3 B4.
+   - 2% brightness floor for scenes/music at 0x0100E32A (30 -> 2, giving 2 + 98*bri/100).
+     Stock mode 0x15 keeps its own 3% floor. The stock RGB renderer clamps the smallest output
+     codes (G 1..2 -> 3, B 1..3 -> 4), which a 1% floor would hit (full white R2 G3 B4); at 2%
+     a full-white pixel is a clean (5, 5, 5).
 
 Needs: keystone-engine
 """
@@ -123,9 +124,9 @@ UART_RX_DONE = 0x0100B3C6
 HOOK_MAIN_TICK = 0x01001F52              # 4 B: bl 0x0100E2E0
 HOOK_MAIN_TICK_TARGET = 0x0100E2E0
 
-HOOK_BRIGHTNESS_FLOOR = 0x0100E32A       # 2 B: movne r4, #0x1e -> movne r4, #1
+HOOK_BRIGHTNESS_FLOOR = 0x0100E32A       # 2 B: movne r4, #0x1e -> movne r4, #2
 HOOK_BRIGHTNESS_STOCK_BYTES = bytes.fromhex("1e24")
-HOOK_BRIGHTNESS_PATCH_BYTES = bytes.fromhex("0124")
+HOOK_BRIGHTNESS_PATCH_BYTES = bytes.fromhex("0224")
 
 HOOK_RF_POLL = 0x0100FC0E                # 4 B: bl 0x0100FA70
 HOOK_RF_POLL_TARGET = 0x0100FA70
