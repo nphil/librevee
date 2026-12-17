@@ -415,6 +415,15 @@ class TestImageValidation:
         assert info.header_crc == info.computed_crc
         assert info.kind == "BootGuard + Patch 2"
 
+        # The live v7 image (3 % floor) is still recognised; an image with the stock floor is not.
+        off = ota.PATCH2_BRIGHTNESS_OFF
+        v7 = bytearray(patched)
+        v7[off : off + 2] = b"\x03\x24"
+        assert ota.classify_image(bytes(v7), info.header_crc) == "BootGuard + Patch 2"
+        stock_floor = bytearray(patched)
+        stock_floor[off : off + 2] = b"\x1e\x24"
+        assert ota.classify_image(bytes(stock_floor), info.header_crc) == "custom H6072 image"
+
     def test_accepts_exact_bootguard_boundary_0x39000(self) -> None:
         img = make_synthetic_image(size=0x39000)
         info = ota.validate_image(img)

@@ -190,6 +190,8 @@ class H6072Sim:
         self.ws2812_idx_at_fifo: list[int] = []
         self.ws2812_busy_at_fifo: list[int] = []
         self.ws2812_auto_clear_on_fifo = True
+        self.stub_brightness_target = True
+        self.audio_reads = 0
         self.millis_step_while_busy = 0
         self.ws2812_clear_at_ms: int | None = None
         self.restore_calls: list[str] = []
@@ -481,7 +483,10 @@ class H6072Sim:
                 self._skip(-1)
             return
 
-        if addr == BRIGHTNESS_TARGET_FN:
+        if addr in (patcher.MIC_SAMPLE_COUNT, patcher.MIC_DRAIN):
+            self.audio_reads += 1  # observed only; the real stock code still runs
+
+        if addr == BRIGHTNESS_TARGET_FN and self.stub_brightness_target:
             self.brightness_calls.append(uc.reg_read(UC_ARM_REG_R0))
             self._skip(0)
             return
@@ -883,10 +888,11 @@ def test_e0_lease_expiry_zero_release_and_mutating_stock_cmd(h6072_stock, h6072_
     assert sim.restore_calls == ["on"]
     assert sim.stock_tick_calls == 1
 
-    # When lamp is OFF, lease_ms == 0 restores via 0x01001F9C
+    # C-06: E0 frames are ignored while the lamp is OFF. A lease started while ON and followed by
+    # power-off still restores via 0x01001F9C on lease_ms == 0.
+    sim.feed_uart(0xE0, make_e0_payload(lease_ms=500, ww=100))
     sim.uc.mem_write(LAMP_STATE_ADDR + 4, b"\x00")
     sim.restore_calls.clear()
-    sim.feed_uart(0xE0, make_e0_payload(lease_ms=500, ww=100))
     sim.feed_uart(0xE0, make_e0_payload(lease_ms=0))
     assert sim.u8(patcher.PATCH_STATE_BASE + patcher.OFF_E0_ACTIVE) == 0
     assert sim.u8(patcher.MODE_PAUSE_FLAG) == 0
@@ -1008,32 +1014,88 @@ def test_e5_rf_remote_key_push_and_lease_release(h6072_stock, h6072_rom, h6072_p
     assert sim.u8(patcher.MODE_PAUSE_FLAG) == 0
 
 
+GAIN_TABLE_CURRENT = 0x20005DA0   # 8 per-block gains read by the RGB renderer (ramped by 0x0100DE78)
+GAIN_TABLE_TARGET = 0x20005DBC    # 8-byte gain table that 0x0100DCE0 fills
+WHITE_GAIN_TARGET = 0x20005DA9    # white-PWM gain target: NOT written by BRIGHTNESS_APPLY (r1 = 0xF2)
+RGB_RENDER = 0x0100DED4           # stock RGB renderer (smooth -> gain loop -> bit-banged output)
+RGB_RENDER_GAIN_LOOP_DONE = 0x0100DFAE  # first insn after the 132-pixel gain loop; codes at sp+0x60
+
+
+def render_led_codes(rom: bytes, stock: bytes, image: bytes, pixel: tuple[int, int, int], bri: int, mode: int = 0x04):
+    """Run the REAL stock brightness chain (0x0100E2F4 -> 0x0100DCE0 gain table) and the REAL stock
+    RGB gain loop of 0x0100DED4 on a scene frame of 132 identical `pixel`s; return the (R,G,B) codes
+    that would be shifted out to the LEDs. The gain ramp (0x0100DE78) is modelled as settled."""
+    sim = H6072Sim(rom, make_dual_bank_flash(stock, image), bank="B")
+    sim.stub_brightness_target = False
+    sim.now_ms = 100_000
+    uc = sim.uc
+    uc.mem_write(LAMP_STATE_ADDR + 0x0C, bytes([mode]))
+    uc.mem_write(LAMP_STATE_ADDR + 0x06, bytes([bri]))
+    white_before = sim.u8(WHITE_GAIN_TARGET)
+    sim.call(BRIGHTNESS_APPLY, 0x20007400, patcher.RGB_BYTES, 0xF1, 0)
+    assert sim.u8(WHITE_GAIN_TARGET) == white_before  # white PWM gain is untouched by the floor
+    gains = bytes(uc.mem_read(GAIN_TABLE_TARGET, 8))
+    assert len(set(gains)) == 1
+    uc.mem_write(GAIN_TABLE_CURRENT, gains)
+    frame = bytes(pixel) * patcher.NUM_PIXELS
+    uc.mem_write(patcher.RGB_SMOOTH_BUF, frame)
+    uc.mem_write(patcher.RGB_TARGET_BUF, frame)
+    uc.reg_write(UC_ARM_REG_SP, STACK_TOP)
+    uc.reg_write(UC_ARM_REG_LR, SENTINEL | 1)
+    uc.emu_start(RGB_RENDER | 1, RGB_RENDER_GAIN_LOOP_DONE, count=2_000_000)
+    assert uc.reg_read(UC_ARM_REG_PC) == RGB_RENDER_GAIN_LOOP_DONE
+    out = bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_SP) + 0x60, patcher.RGB_BYTES))
+    leds = {out[i : i + 3] for i in range(0, patcher.RGB_BYTES, 3)}
+    assert len(leds) == 1
+    return gains[0], tuple(next(iter(leds)))
+
+
 def test_scene_and_music_brightness_floor_lowered_to_1_percent(h6072_stock, h6072_rom, h6072_patched):
     patched, _ = h6072_patched
     rgb_buf = 0x20007400
 
-    for label, image, expected_at_1 in (
-        ("stock", h6072_stock, 30),    # 30 + 70*1//100 = 30
-        ("patched", patched, 3),       # 3 + 97*1//100 = 3
-    ):
+    # (image, floor): effective gain = floor + (100 - floor) * bri // 100
+    for label, image, floor in (("stock", h6072_stock, 30), ("patched", patched, 1)):
         flash = make_dual_bank_flash(h6072_stock, image)
         sim = H6072Sim(h6072_rom, flash, bank="B")
         for mode in (0x04, 0x0F):  # scene (0x04) and classic music (0x0F)
+            for bri in (0, 1, 2, 50, 100):
+                sim.brightness_calls.clear()
+                sim.uc.mem_write(LAMP_STATE_ADDR + 0x0C, bytes([mode]))
+                sim.uc.mem_write(LAMP_STATE_ADDR + 0x06, bytes([bri]))
+                sim.call(BRIGHTNESS_APPLY, rgb_buf, patcher.RGB_BYTES, 0xF1, 0)
+                assert sim.brightness_calls == [floor + (100 - floor) * bri // 100], f"{label} mode={mode:#x} bri={bri}"
+        # Mode 0x15 keeps its own stock 3% floor in both images
+        for bri, expected in ((0, 3), (100, 100)):
             sim.brightness_calls.clear()
-            sim.uc.mem_write(LAMP_STATE_ADDR + 0x0C, bytes([mode]))
-            sim.uc.mem_write(LAMP_STATE_ADDR + 0x06, bytes([0]))  # 0% brightness stays at 3% floor
+            sim.uc.mem_write(LAMP_STATE_ADDR + 0x0C, bytes([0x15]))
+            sim.uc.mem_write(LAMP_STATE_ADDR + 0x06, bytes([bri]))
             sim.call(BRIGHTNESS_APPLY, rgb_buf, patcher.RGB_BYTES, 0xF1, 0)
-            assert sim.brightness_calls == [expected_at_1], f"{label} mode={mode:#x} bri=0"
+            assert sim.brightness_calls == [expected], f"{label} mode=0x15 bri={bri}"
 
-            sim.brightness_calls.clear()
-            sim.uc.mem_write(LAMP_STATE_ADDR + 0x06, bytes([1]))  # 1% brightness
-            sim.call(BRIGHTNESS_APPLY, rgb_buf, patcher.RGB_BYTES, 0xF1, 0)
-            assert sim.brightness_calls == [expected_at_1], f"{label} mode={mode:#x} bri=1"
 
-            sim.brightness_calls.clear()
-            sim.uc.mem_write(LAMP_STATE_ADDR + 0x06, bytes([100]))  # 100% brightness
-            sim.call(BRIGHTNESS_APPLY, rgb_buf, patcher.RGB_BYTES, 0xF1, 0)
-            assert sim.brightness_calls == [100], f"{label} mode={mode:#x} bri=100"
+def test_real_renderer_led_codes_at_the_1_percent_floor(h6072_stock, h6072_rom, h6072_patched):
+    """What actually reaches the WS2812 strip at the floor, from the real stock gain loop.
+    The stock renderer clamps tiny G (1..2 -> 3) and B (1..3 -> 4) codes, so a full-white pixel at
+    1% is R2 G3 B4 (not off, slightly cool), and any channel below ~100 of 255 rounds to 0."""
+    patched, _ = h6072_patched
+
+    def render(image, pixel, bri, mode=0x04):
+        return render_led_codes(h6072_rom, h6072_stock, image, pixel, bri, mode)
+
+    for bri in (0, 1):  # both give the 1% floor
+        assert render(patched, (255, 255, 255), bri) == (1, (2, 3, 4))
+        assert render(patched, (255, 0, 0), bri) == (1, (2, 0, 0))
+        assert render(patched, (0, 255, 0), bri) == (1, (0, 3, 0))
+        assert render(patched, (0, 0, 255), bri) == (1, (0, 0, 4))
+        assert render(patched, (255, 120, 0), bri) == (1, (2, 3, 0))
+    assert render(patched, (255, 255, 255), 0, mode=0x0F) == (1, (2, 3, 4))  # music mode too
+    assert render(patched, (255, 255, 255), 2) == (2, (5, 5, 5))
+    # Stock floor was 30% -> 76/255
+    assert render(h6072_stock, (255, 255, 255), 0) == (30, (76, 76, 76))
+    # Full brightness is bit-exact in both images
+    for image in (h6072_stock, patched):
+        assert render(image, (255, 120, 0), 100) == (100, (255, 120, 0))
 
 
 def test_hook_sites_branch_and_return_cleanly(h6072_stock, h6072_rom, h6072_patched):
@@ -1115,8 +1177,11 @@ def test_e0_release_zeros_all_white_pwm_on_on_and_off_restore(h6072_stock, h6072
     sim = H6072Sim(h6072_rom, flash, bank="B")
 
     for power_byte, expected_restore in ((1, "on"), (0, "off")):
-        sim.uc.mem_write(LAMP_STATE_ADDR + 4, bytes([power_byte]))
+        # E0 frames are only accepted while the lamp is on; power the lamp off afterwards so the
+        # lease-0 release exercises the stock OFF restore path.
+        sim.uc.mem_write(LAMP_STATE_ADDR + 4, b"\x01")
         sim.feed_uart(0xE0, make_e0_payload(lease_ms=500, ww=900, cw=700))
+        sim.uc.mem_write(LAMP_STATE_ADDR + 4, bytes([power_byte]))
         assert sim.u16(patcher.PWM_WW_CURR) == 900 and sim.u16(patcher.PWM_WW_TGT) == 900
         assert sim.u16(patcher.PWM_CW_CURR) == 700 and sim.u16(patcher.PWM_CW_TGT) == 700
 
@@ -1422,3 +1487,199 @@ def test_bootguard_sector_wrap_preserves_failure_count_across_erase(h6072_stock,
     sel_after = RomBoot(h6072_rom, bytes(flash)).locate_image()
     assert sel_after.bank == "A"
     assert sel_after.header == patcher.IMAGE_BASE
+
+
+def _bl_callers(img: bytes, target: int, limit: int = 0x0103224C) -> list[int]:
+    """Addresses of every Thumb-2 `bl target` in the XIP code part of an image (below the SRAM scatter data)."""
+    out = []
+    for off in range(0, limit - patcher.IMAGE_BASE - 3, 2):
+        hw1, hw2 = struct.unpack_from("<HH", img, off)
+        if (hw1 & 0xF800) != 0xF000 or (hw2 & 0xD000) != 0xD000:
+            continue
+        s = (hw1 >> 10) & 1
+        i1 = (~(((hw2 >> 13) & 1) ^ s)) & 1
+        i2 = (~(((hw2 >> 11) & 1) ^ s)) & 1
+        imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | ((hw2 & 0x7FF) << 1)
+        if s:
+            imm -= 1 << 25
+        if patcher.IMAGE_BASE + off + 4 + imm == target:
+            out.append(patcher.IMAGE_BASE + off)
+    return out
+
+
+def test_stock_starts_the_audio_chain_once_at_boot_and_has_no_stop_path(h6072_stock, h6072_patched):
+    """C-05 evidence. The H6072 stock app start-up (0x01001DB4, called from 0x010001D0) is the ONLY
+    caller of AUDIO_INIT (codec + I2S + IRQ 9 + ring buffer), and the stock code area contains no
+    other IRQ-9 enable. So the running audio chain IS the stock idle state and there is no stock
+    teardown to call; the patch must never add one (E2 [0] only stops reports and draining)."""
+    patched, addrs = h6072_patched
+    assert _bl_callers(h6072_stock, 0x01001DB4) == [0x010001D0]
+    assert _bl_callers(h6072_stock, patcher.AUDIO_INIT) == [0x01001DB6]
+    # The patch adds exactly one more caller (the null-ringbuf guard in the E2 [1] handler)
+    callers = _bl_callers(patched, patcher.AUDIO_INIT, limit=patcher.IMAGE_BASE + len(patched))
+    assert callers[0] == 0x01001DB6 and len(callers) == 2
+    assert addrs["uart_rx"] <= callers[1] < addrs["main_tick"]
+    # ...and none from the tick (nothing in the tick can start or stop audio hardware)
+    assert not any(addrs["main_tick"] <= c < addrs["rf_poll"] for c in callers)
+
+
+def test_e2_off_touches_no_audio_hardware_and_on_off_on_cycles_restart_cleanly(h6072_stock, h6072_rom, h6072_patched):
+    patched, addrs = h6072_patched
+    flash = make_dual_bank_flash(h6072_stock, patched)
+    sim = H6072Sim(h6072_rom, flash, bank="B")
+    st = patcher.PATCH_STATE_BASE
+
+    # Stock already ran AUDIO_INIT at boot: ring buffer exists, the ISR keeps filling it.
+    sim.setup_mic_ringbuf([])
+    loud = [24000 if (i & 1) == 0 else -24000 for i in range(250)]
+    quiet = [320 if (i & 1) == 0 else -320 for i in range(160)]
+
+    for cycle in range(3):
+        # ISR keeps queueing stale loud PCM while reporting is off (stock idle behaviour)
+        sim.push_mic_samples(loud)
+        sim.now_ms += 1000
+        sim.uart_sent.clear()
+        sim.feed_uart(0xE2, b"\x01")
+        assert sim.uart_sent[-1] == (0xE2, bytes([1, 10]))
+        assert sim.u8(st + patcher.OFF_MIC_FLUSH) == 1
+
+        # first tick: stale flush (4x128 drain), no E1
+        sim.now_ms += 20
+        reads = sim.audio_reads
+        sim.uart_sent.clear()
+        sim.call(addrs["main_tick"])
+        assert sim.audio_reads > reads
+        assert sim.uart_sent == []
+        assert sim.u8(st + patcher.OFF_MIC_FLUSH) == 0
+        assert sim.call(patcher.MIC_SAMPLE_COUNT) == 0
+
+        # live quiet audio -> exactly one E1 with the quiet level (no stale-loud leakage)
+        assert sim.push_mic_samples(quiet) == 160
+        sim.now_ms += 20
+        sim.call(addrs["main_tick"])
+        assert [c for c, _ in sim.uart_sent] == [0xE1]
+        assert sim.uart_sent[0][1][0] == (320 >> patcher.MIC_LEVEL_SHIFT)
+
+        # E2 [0]: reports stop, per-session state cleared, and from now on the patch makes NO audio
+        # access of any kind (no sample count, no drain, no AUDIO_INIT) -> stock idle behaviour.
+        sim.uart_sent.clear()
+        sim.feed_uart(0xE2, b"\x00")
+        assert sim.uart_sent == [(0xE2, bytes([0, 10]))]
+        assert sim.u8(st + patcher.OFF_MIC_EN) == 0
+        assert sim.u8(st + patcher.OFF_MIC_SENT) == 0
+        assert sim.u8(st + patcher.OFF_MIC_FLUSH) == 0
+        sim.push_mic_samples(loud[:100])
+        reads = sim.audio_reads
+        sim.uart_sent.clear()
+        for _ in range(10):
+            sim.now_ms += 20
+            sim.call(addrs["main_tick"])
+        assert sim.audio_reads == reads
+        assert sim.uart_sent == []
+        assert sim.audio_init_calls == 0  # never re-initialised: the stock chain stays up
+        assert sim.u32(patcher.MIC_RINGBUF_PTR) != 0
+
+
+def test_e0_ignored_while_lamp_off_but_lease_zero_still_released(h6072_stock, h6072_rom, h6072_patched):
+    """C-06: the stock OFF state stays dark and unchanged; lease_ms == 0 is still accepted."""
+    patched, addrs = h6072_patched
+    flash = make_dual_bank_flash(h6072_stock, patched)
+    sim = H6072Sim(h6072_rom, flash, bank="B")
+    st = patcher.PATCH_STATE_BASE
+    frame = make_e0_payload(seq=9, lease_ms=1000, ww=2399, cw=2399, pixels=[(255, 255, 255)] * patcher.NUM_PIXELS)
+
+    def snapshot():
+        return (
+            bytes(sim.uc.mem_read(patcher.RGB_TARGET_BUF, patcher.RGB_BYTES)),
+            bytes(sim.uc.mem_read(patcher.RGB_SMOOTH_BUF, patcher.RGB_BYTES)),
+            bytes(sim.uc.mem_read(patcher.WS2812_GRB_BUF, patcher.RGB_BYTES)),
+            bytes(sim.uc.mem_read(patcher.PWM_WW_CURR, 2)),
+            bytes(sim.uc.mem_read(patcher.PWM_WW_TGT, 2)),
+            bytes(sim.uc.mem_read(patcher.PWM_CW_CURR, 2)),
+            bytes(sim.uc.mem_read(patcher.PWM_CW_TGT, 2)),
+            sim.u8(patcher.MODE_PAUSE_FLAG),
+            sim.u8(st + patcher.OFF_E0_ACTIVE),
+            sim.u32(st + patcher.OFF_E0_DEADLINE),
+        )
+
+    # 1. Lamp OFF: frames with a lease change nothing at all
+    sim.uc.mem_write(LAMP_STATE_ADDR + 4, b"\x00")
+    before = snapshot()
+    sim.now_ms = 1000
+    for _ in range(3):
+        sim.feed_uart(0xE0, frame)
+    assert snapshot() == before
+    assert sim.pwm_calls == [] and sim.ssp_fifo_calls == [] and sim.restore_calls == []
+    sim.call(addrs["main_tick"])
+    assert sim.stock_tick_calls == 1  # stock keeps running its own (dark) off state
+
+    # 2. Lamp ON: accepted as before
+    sim.uc.mem_write(LAMP_STATE_ADDR + 4, b"\x01")
+    sim.feed_uart(0xE0, frame)
+    assert sim.u8(st + patcher.OFF_E0_ACTIVE) == 1 and len(sim.pwm_calls) == 2
+    deadline = sim.u32(st + patcher.OFF_E0_DEADLINE)
+
+    # 3. Lamp switched OFF mid-lease: further frames are dropped (lease is not extended, no new output)
+    sim.uc.mem_write(LAMP_STATE_ADDR + 4, b"\x00")
+    sim.now_ms = 1500
+    sim.pwm_calls.clear()
+    n_fifo = len(sim.ssp_fifo_calls)
+    sim.feed_uart(0xE0, frame)
+    assert sim.pwm_calls == [] and len(sim.ssp_fifo_calls) == n_fifo
+    assert sim.u32(st + patcher.OFF_E0_DEADLINE) == deadline
+
+    # 4. lease_ms == 0 is still accepted while off and restores the stock OFF state
+    sim.restore_calls.clear()
+    sim.feed_uart(0xE0, make_e0_payload(lease_ms=0))
+    assert sim.u8(st + patcher.OFF_E0_ACTIVE) == 0 and sim.u8(patcher.MODE_PAUSE_FLAG) == 0
+    assert sim.restore_calls == ["off"]
+
+
+def test_e0_psu_scaled_frame_never_exceeds_the_cap_exactly(h6072_stock, h6072_rom, h6072_patched):
+    """C-09: the old floor-rounded denominator let ww=cw=781 + RGB sum 32398 reach 1.00186 of the
+    1024-unit cap. The denominator is now rounded up, so the OUTPUT frame is <= cap in exact
+    arithmetic (not just in the integer-floored units)."""
+    from fractions import Fraction
+    import random
+
+    patched, _ = h6072_patched
+    flash = make_dual_bank_flash(h6072_stock, patched)
+    sim = H6072Sim(h6072_rom, flash, bank="B")
+
+    def exact_load(ww_in: int, cw_in: int, pixels: list[tuple[int, int, int]]) -> Fraction:
+        sim.pwm_calls.clear()
+        sim.now_ms += 10
+        sim.feed_uart(0xE0, make_e0_payload(lease_ms=400, ww=ww_in, cw=cw_in, pixels=pixels))
+        (_, _, ww_out), (_, _, cw_out) = sim.pwm_calls
+        rgb = bytes(sim.uc.mem_read(patcher.RGB_TARGET_BUF, patcher.RGB_BYTES))
+        assert all(sum(rgb[i : i + 3]) <= patcher.RGB_PIXEL_CAP for i in range(0, patcher.RGB_BYTES, 3))
+        assert ww_out <= patcher.WHITE_CH_CAP and cw_out <= patcher.WHITE_CH_CAP
+        assert ww_out + cw_out <= patcher.WHITE_SUM_CAP
+        return Fraction(sum(rgb), patcher.RGB_TOTAL_MAX) + Fraction(ww_out + cw_out, patcher.WHITE_SUM_CAP)
+
+    # The audited worst case: floors give 512 + 512 = 1024 (so the old code did not scale at all)
+    # while the exact load was 1025.9 / 1024.
+    pixels = [(82, 82, 82)] * 131 + [(57, 57, 58)]
+    assert sum(map(sum, pixels)) == 32398
+    assert (32398 << 10) // 64680 + (1562 << 10) // 3118 == 1024
+    assert Fraction(32398, 64680) + Fraction(1562, 3118) > 1
+    load = exact_load(781, 781, pixels)
+    assert Fraction(99, 100) < load <= 1
+
+    # Edge frames around the cap, plus a seeded sweep of near-cap frames
+    rng = random.Random(6072)
+    worst = load
+    for _ in range(120):
+        white_total = rng.randrange(1200, 1900)
+        ww_in = rng.randrange(max(0, white_total - patcher.WHITE_CH_CAP), min(white_total, patcher.WHITE_CH_CAP) + 1)
+        cw_in = white_total - ww_in
+        rgb_sum = int((1 - Fraction(white_total, patcher.WHITE_SUM_CAP)) * patcher.RGB_TOTAL_MAX) + rng.randrange(-60, 61)
+        rgb_sum = max(0, min(rgb_sum, patcher.RGB_TOTAL_MAX))
+        px = []
+        for i in range(patcher.NUM_PIXELS):
+            s = rgb_sum // patcher.NUM_PIXELS + (1 if i < rgb_sum % patcher.NUM_PIXELS else 0)
+            px.append((s - 2 * (s // 3), s // 3, s // 3))
+        load = exact_load(ww_in, cw_in, px)
+        assert load <= 1, (ww_in, cw_in, rgb_sum, float(load))
+        worst = max(worst, load)
+    assert worst <= 1

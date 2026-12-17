@@ -32,16 +32,21 @@ What this patch does (100% offline; stock header 0x04..0xFF untouched):
      for WS2812_BUSY_FLAG == 0 before writing WS2812_GRB_BUF and clears WS2812_IDX_REG = 0 before
      arming SSP0; drives PWM ch2/ch3 (20 kHz); zeroes all 4 PWM halfwords + hardware PWM ch2/ch3
      and restores stock cleanly on lease expiry, lease_ms == 0, RF key press, or any mutating stock
-     UART command (0x83/86/87/88/30).
+     UART command (0x83/86/87/88/30). Frames with lease_ms != 0 are ignored while the lamp is off
+     (stock off state stays dark); the PSU load is rounded UP so the scaled frame is <= the cap.
    - E2 / E1 microphone control & reports (opt-in, default OFF; cold-inits codec via 0x01019058
      if needed, flushes stale ring-buffer backlog on enable, drains up to 4x128 = 512 8 kHz PCM
      samples/tick via 0x01019024 / 0x01018FF0, emits E1 [level, beat, peak] at <= 10 Hz inside
-     the 0x01001F52 tick hook whether the lamp is ON or OFF).
+     the 0x01001F52 tick hook whether the lamp is ON or OFF). E2 [0] stops the reports and the
+     drain only: stock itself runs 0x01019058 once at boot (user_init) and has no audio stop
+     code, so the codec/IRQ 9 chain staying up IS the stock idle state (nothing to restore).
    - E4 optional UART0 baud switch (idx 8..11 = 115200..921600; ACKs at old baud, flushes via
      ROM 0x0001C670, switches via ROM uart_init(0x50050000, idx), auto-reverts to 115200 after
      2,000 ms without a valid UART frame).
    - E5 RF remote key event push (hooked at 0x0100FC0E; emits E5 [key] and keeps stock handling).
-   - 1% night-light brightness floor for scenes/music at 0x0100E32A (30 -> 3, giving 3 + 97*bri/100).
+   - Real 1% brightness floor for scenes/music at 0x0100E32A (30 -> 1, giving 1 + 99*bri/100).
+     Stock mode 0x15 keeps its own 3% floor. The stock RGB renderer still clamps the smallest
+     output codes (G 1..2 -> 3, B 1..3 -> 4), so at 1% a full-white pixel is R2 G3 B4.
 
 Needs: keystone-engine
 """
@@ -118,9 +123,9 @@ UART_RX_DONE = 0x0100B3C6
 HOOK_MAIN_TICK = 0x01001F52              # 4 B: bl 0x0100E2E0
 HOOK_MAIN_TICK_TARGET = 0x0100E2E0
 
-HOOK_BRIGHTNESS_FLOOR = 0x0100E32A       # 2 B: movne r4, #0x1e -> movne r4, #3
+HOOK_BRIGHTNESS_FLOOR = 0x0100E32A       # 2 B: movne r4, #0x1e -> movne r4, #1
 HOOK_BRIGHTNESS_STOCK_BYTES = bytes.fromhex("1e24")
-HOOK_BRIGHTNESS_PATCH_BYTES = bytes.fromhex("0324")
+HOOK_BRIGHTNESS_PATCH_BYTES = bytes.fromhex("0124")
 
 HOOK_RF_POLL = 0x0100FC0E                # 4 B: bl 0x0100FA70
 HOOK_RF_POLL_TARGET = 0x0100FA70
@@ -627,6 +632,9 @@ Lcmd_e0:
     b Lret_handled
 
 Le0_have_lease:
+    bl {LAMP_IS_ON:#x}
+    cmp r0, #0
+    beq.w Lret_handled
     movw r0, #{MAX_LEASE_MS}
     cmp r9, r0
     it hi
@@ -688,10 +696,14 @@ Le0_pix_ok:
     ldr r0, [sp, #64]
     lsls r0, r0, #10
     movw r1, #{RGB_TOTAL_MAX}
+    adds r0, r0, r1
+    subs r0, r0, #1
     udiv r0, r0, r1
     add r1, r10, r11
     lsls r1, r1, #10
     movw r2, #{WHITE_SUM_CAP}
+    adds r1, r1, r2
+    subs r1, r1, #1
     udiv r1, r1, r2
     adds r6, r0, r1
     cmp r6, #{PSU_CAP_UNITS}
