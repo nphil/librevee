@@ -50,3 +50,15 @@ Card shots are as tall as the page (capped at 6000 px); workspace shots keep a f
     node tests/card_harness/qa.mjs [--only regex] [--json out.json]
 
 It covers: power, brightness bar (keyboard), zone chips and their toast, white and colour swatches, Adjust, scenes rail and All scenes, the dock, Escape / Back / Done closing a workspace and returning focus, scene Play and Preview, the preview bar (workspace, card, above a sheet), toasts on every surface, My looks (play, preview, edit, replace, rename, delete), palettes (try, save), Create draft (save, try another, undo), Uplighter layers and ring zoom (enter, exit, browser Back), segment colours, the Lyra gradient bar (add, drag, remove stop), motion, sync rooms (start, stop), Music (toggle, style, hardware mic), Settings (wake, sleep, eye care, power budget, remote and about), a rejected service call and a rejected WebSocket command (toast and rollback), and keyboard-only use (Tab order, Space / Enter, focus inside the dialog). The exit code is 1 when an item fails.
+
+## Heater card
+
+`heater.html` + `mock-heater.js` mount `librevee-heater-card` against a mock Space heater (loopback only, no real device). Query parameters:
+
+- `heater=esphome|stock` firmware flavour, `link=1|0` thermostat link (`input_select` mode, `input_number` target, "on today" sensor), `runmode=Auto|On|Off`, `level=low|medium|high|auto`, `room=none` (start with no room sensor)
+- `state=heating|idle|off|fan|cooldown|fault|unavailable|limit`, `fault=overheat|tip|sensor|guard|inhibited|shutdown24|offline`, `limit=<hours>`
+- `theme=glass|light|dark|contrast`, `finish=white|black`, `w=<card px>`, `long=1` (long names), `tiles=1..4`, `rm=1`, `stale=1`
+- `sheet=night|timer|gear` opens a sheet, `nl=on|off`, `timer=<min>`, `fail=svc|ws|both`, `log=0`, `editor=1` (also mounts the visual editor)
+
+    node tests/card_harness/capture.mjs --out captures/card-review/<name> --review --card heater   # the heater matrix (states, widths, themes, sheets)
+    node tests/card_harness/qa-heater.mjs [--only regex] [--json out.json]                          # drives every control; also measures heights, overflow, reduced motion and contrast from real pixels (QA_DEBUG=1 prints failing edges)
