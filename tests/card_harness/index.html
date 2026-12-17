@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Librevee light card harness</title>
+<style>
+  /* Home Assistant default dark theme values (2026.x) for every variable the card reads. */
+  :root {
+    color-scheme: dark;
+    --primary-color: #03a9f4;
+    --accent-color: #ff9800;
+    --primary-text-color: #e1e1e1;
+    --secondary-text-color: #9b9b9b;
+    --text-primary-color: #ffffff;
+    --primary-background-color: #111111;
+    --secondary-background-color: #202020;
+    --card-background-color: #1c1c1c;
+    --ha-card-background: var(--card-background-color);
+    --ha-card-border-radius: 12px;
+    --ha-card-border-width: 1px;
+    --ha-card-border-color: var(--divider-color);
+    --ha-card-box-shadow: none;
+    --divider-color: rgba(225, 225, 225, 0.12);
+    --warning-color: #ffa600;
+    --error-color: #db4437;
+    --success-color: #43a047;
+    --ha-dialog-surface-background: var(--card-background-color);
+    --header-height: 0px;
+    --ha-font-family-body: Roboto, Noto, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --ha-font-family-code: "Roboto Mono", ui-monospace, Menlo, Consolas, monospace;
+    --paper-font-body1_-_font-family: var(--ha-font-family-body);
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --primary-text-color: #212121;
+    --secondary-text-color: #727272;
+    --primary-background-color: #fafafa;
+    --secondary-background-color: #e5e5e5;
+    --card-background-color: #ffffff;
+    --divider-color: rgba(0, 0, 0, 0.12);
+    --ha-dialog-surface-background: var(--card-background-color);
+  }
+  html, body { margin: 0; background: var(--primary-background-color); color: var(--primary-text-color); font-family: var(--ha-font-family-body); }
+  /* A sections-dashboard column: cards at most 500 px wide, 2 columns from 900 px, 8 px page padding on phones. */
+  .view { box-sizing: border-box; padding: 8px; display: grid; gap: 8px; justify-content: center; grid-template-columns: minmax(0, 500px); align-items: start; }
+  @media (min-width: 600px) { .view { padding: 16px; gap: 16px; } }
+  @media (min-width: 900px) { .view { grid-template-columns: repeat(var(--cols, 2), minmax(0, 500px)); } }
+  /* Minimal ha-card: same box HA draws, no header/actions. */
+  ha-card {
+    display: block; position: relative; box-sizing: border-box;
+    background: var(--ha-card-background, var(--card-background-color, #fff));
+    border-radius: var(--ha-card-border-radius, 12px);
+    border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color));
+    box-shadow: var(--ha-card-box-shadow, none);
+    color: var(--primary-text-color);
+    transition: box-shadow .35s ease-in-out, border-color .35s ease-in-out;
+  }
+</style>
+</head>
+<body>
+<main class="view" id="view"></main>
+<script src="mock-hass.js"></script>
+<script src="../../custom_components/librevee/www/librevee-light-card.js"></script>
+<script>
+(async function () {
+  "use strict";
+  const H = window.LibreveeHarness;
+  const { Q, hass, cards } = H;
+  document.documentElement.dataset.theme = Q.theme;
+  if (!customElements.get("ha-card")) customElements.define("ha-card", class extends HTMLElement {});
+  H.mountLog();
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+  const settle = async (ms = 350) => { await frame(); await frame(); await sleep(ms); };
+
+  const view = document.getElementById("view");
+  if (Q.w) { const w = Math.max(280, Number(Q.w) || 500); view.style.gridTemplateColumns = `minmax(0, ${w}px)`; view.style.setProperty("--cols", "1"); view.dataset.w = String(w); const st = document.createElement("style"); st.textContent = `@media (min-width: 900px) { .view { grid-template-columns: repeat(var(--cols, 2), minmax(0, ${w}px)) !important; } }`; document.head.appendChild(st); }
+  const eids = H.shownEntities();
+  view.style.setProperty("--cols", String(Math.min(eids.length, 2)));
+  await customElements.whenDefined("librevee-light-card");
+  for (const entity of eids) {
+    const el = document.createElement("librevee-light-card");
+    el.setConfig({ type: "custom:librevee-light-card", entity });
+    el.hass = hass;
+    view.appendChild(el);
+    cards.push(el);
+  }
+  await settle();
+
+  // ---- drive the card through its own controls: Adjust, workspace, sub-tab, source, settings row
+  const click = (el, sel) => el.shadowRoot.querySelector(sel)?.click();
+  if (Q.adjust || Q.target) {
+    for (const el of cards) {
+      click(el, ".ll-cs-adj");
+      if (Q.target) click(el, `.ll-tsel [data-zone="${Q.target}"]`);
+    }
+    await settle(500);
+  }
+  const wsKey = ({ create: "studio" })[Q.ws] || Q.ws || Q.tab;
+  if (wsKey && wsKey !== "light") {
+    for (const el of cards) {
+      click(el, `.ll-dk[data-tab="${wsKey}"]`);
+      await settle(200);
+      if (Q.sub) click(el, `.ll-subtab[data-sub="${Q.sub}"]`);
+      if (Q.src) click(el, `.ll-src [data-src="${Q.src}"]`);
+      if (Q.chip) click(el, `.ll-chip[data-act="chip"][data-chip="${Q.chip}"]`);
+      if (Q.preview) click(el, `[data-act="tapmode"][data-v="preview"]`);
+      if (Q.row) click(el, `.ll-set[data-row="${Q.row}"] > summary`);
+    }
+    await settle(700);
+  }
+
+  // run=ws|card: start a preview from the first scene tile (needs ws=scenes&preview=1); "card" then closes the workspace so the bar sits on the card.
+  if (Q.run) {
+    for (const el of cards) {
+      click(el, ".ll-tile-hit[data-src]");
+      await settle(500);
+      if (Q.run === "card") { click(el, '[data-act="ws-close"]'); await settle(500); }
+    }
+  }
+
+  // ---- measurements for scripts: heights (always kept current) and a visible-controls count
+  const heights = () => {
+    const out = {};
+    cards.forEach((el, i) => { out[eids[i]] = Math.round(el.getBoundingClientRect().height * 10) / 10; });
+    return out;
+  };
+  const visible = (el) => el.checkVisibility({ checkVisibilityCSS: true, checkOpacity: false }) && el.getClientRects().length > 0;
+  H.metrics = () => cards.map((el, i) => {
+    const root = el.shadowRoot;
+    const all = (sel) => [...root.querySelectorAll(sel)].filter(visible);
+    return {
+      entity: eids[i],
+      height: Math.round(el.getBoundingClientRect().height * 10) / 10,
+      width: Math.round(el.getBoundingClientRect().width * 10) / 10,
+      controls: all("button, input, select, textarea, summary, [role=slider]").length,
+      sliders: all("input[type=range]").length,
+      sections: all(".ll-section, details").length,
+      headings: all("h1, h2, h3, h4, .ll-section-head").length,
+      overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth) + Math.max(0, (root.querySelector(".ll")?.scrollWidth || 0) - (root.querySelector(".ll")?.clientWidth || 0)) + Math.max(0, (root.querySelector(".ll-ws-body")?.scrollWidth || 0) - (root.querySelector(".ll-ws-body")?.clientWidth || 0)),
+      ws: (() => { const d = root.querySelector(".ll-ws"); if (!d?.open) return null; const b = d.querySelector(".ll-ws-win").getBoundingClientRect(); return { w: Math.round(b.width), h: Math.round(b.height) }; })(),
+      small: all("button, summary, input[type=range]").filter((b) => { const r = b.getBoundingClientRect(); return r.height < 36 || r.width < 36; }).map((b) => `${b.className || b.tagName}:${Math.round(b.getBoundingClientRect().width)}x${Math.round(b.getBoundingClientRect().height)}`).slice(0, 8),
+    };
+  });
+  const publish = () => {
+    document.body.dataset.cardHeights = JSON.stringify(heights());
+  };
+  publish();
+  new ResizeObserver(publish).observe(view);
+  for (const el of cards) new ResizeObserver(publish).observe(el);
+  document.body.dataset.errors = String(H.errors.length);
+  document.body.dataset.ready = "1";
+})();
+</script>
+</body>
+</html>
