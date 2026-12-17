@@ -146,7 +146,7 @@ text_sensor:
 
 **`api: reboot_timeout: 0s` (both YAMLs).** ESPHome's API component reboots the lamp after 15 minutes with no Home Assistant client, whatever the Wi-Fi state, and again every 15 minutes. With `require_wifi: true` each of those is an unconfirmed boot, so about 3 hours of Home Assistant or router outage (`max_failed_boots: 12`) would roll the lamp back to the stock firmware. `reboot_timeout: 0s` switches that reboot off. The trade: a build that boots but never joins Wi-Fi no longer reboots itself, so a `require_wifi` rollback is only triggered by power cycles; the fallback hotspot stays reachable meanwhile.
 
-**Fallback hotspot.** Both YAMLs start a WPA2 hotspot (`wifi: ap:` with `password: !secret fallback_ap_password`, plus the captive portal) after 90 s without a Wi-Fi link. It is password-protected because an open hotspot would let anyone in range join and open the portal whenever your router is down. Add `fallback_ap_password` to `secrets.yaml` before building.
+**Fallback hotspot.** Both YAMLs start an **open** hotspot (`wifi: ap:` without a password, plus the captive portal) after 90 s without a Wi-Fi link. This is the owner's choice, so the way back in never depends on a remembered password. The trade-off: while the hotspot is up, anyone in range can join it and reach the captive portal, which includes a firmware upload page. Add `password: !secret <name>` under `ap:` (and the secret to `secrets.yaml`) if you prefer a protected one.
 
 **Does not cover.** A crash before the guard runs (SDK/RTOS start, static constructors, `arch_init`); a bad header or hash (the bootloader's watchdog loop above, which no software can undo); power loss mid-erase during `lt_ota_image_revalidate()` (leaves the new target slot valid, just without A/B fallback until the next OTA); or a fallback slot that is valid but not actually bootable. Do not enable on H60B0 until its real partition table is read from a flash backup.
 
@@ -202,7 +202,7 @@ Needs owner approval to commission the lamp and to turn on `enable_test_net_dcl`
 
 | File | Purpose |
 |---|---|
-| [`esphome/librevee-h6072.yaml`](../../esphome/librevee-h6072.yaml) | Copy-paste ESPHome config like the heater's. `!secret` placeholders only: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `fallback_ap_password` (8–63 characters, the WPA2 password of the fallback hotspot; without it the build fails) and `h6072_backup_token` (16–64 characters of `A-Za-z0-9_-`). `api:` sets `reboot_timeout: 0s` (see [Boot guard](#boot-guard)). Board `generic-rtl8720cf-2mb-896k`, UART0 on PA14 TX / PA13 RX at 115200 8N1, `wifi: power_save_mode: none`, encrypted API and OTA, `logger: baud_rate: 0`, web server off. |
+| [`esphome/librevee-h6072.yaml`](../../esphome/librevee-h6072.yaml) | Copy-paste ESPHome config like the heater's. `!secret` placeholders only: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `h6072_backup_token` (16–64 characters of `A-Za-z0-9_-`). `api:` sets `reboot_timeout: 0s` (see [Boot guard](#boot-guard)). Board `generic-rtl8720cf-2mb-896k`, UART0 on PA14 TX / PA13 RX at 115200 8N1, `wifi: power_save_mode: none`, encrypted API and OTA, `logger: baud_rate: 0`, web server off. |
 | `components/librevee_lamp/lamp_core.h` | Portable core, no ESPHome dependency: frame codec and parser, `C0`/`C1`/`C2`/`C3`/`CF` decoders, base64, the strict LAN JSON reader, LAN-to-controller translation, the per-lamp profiles (H6072, H60B0), the zone decoder and rule, boot-order planner, and the patched-controller `E`-command gate (`E3`), H60B0 32-byte and H6072 404-byte (132-LED + dual-white) `E0` builders/planners, `E4` on-demand `BaudManager`, `E5` RF key decoder, and `E1`/`E2` microphone control. Host-tested. |
 | `components/librevee_lamp/librevee_lamp.{h,cpp}` | ESPHome adapter: UART link, boot handshake, replies, LAN sockets, diagnostics. |
 | `components/librevee_lamp/flash_backup.{h,cpp}` | Read-only flash backup over HTTP. |
@@ -220,7 +220,7 @@ Needs owner approval to commission the lamp and to turn on `enable_test_net_dcl`
 ### Build and package
 
 ```bash
-cp esphome/librevee-h6072.yaml /tmp/h6072/ && cd /tmp/h6072      # plus a secrets.yaml with the five keys above
+cp esphome/librevee-h6072.yaml /tmp/h6072/ && cd /tmp/h6072      # plus a secrets.yaml with the four keys above
 esphome compile librevee-h6072.yaml                              # ~2 min with a warm toolchain
 python3 tools/prepare_esphome_ota.py \
   .esphome/build/librevee-h6072/.pioenvs/librevee-h6072/image_firmware_is.0x00C000.bin \
@@ -373,7 +373,7 @@ As the [H6072 build](#what-stage-1-does-default) plus: switches `Ripple`, `Side 
 ### Build, size and packaging
 
 ```bash
-# secrets.yaml: wifi_ssid, wifi_password, api_encryption_key, fallback_ap_password (8-63 chars), h60b0_backup_token; local component checkout
+# secrets.yaml: wifi_ssid, wifi_password, api_encryption_key, h60b0_backup_token; local component checkout
 esphome compile esphome/librevee-h60b0.yaml
 python3 tools/prepare_esphome_ota.py .esphome/build/librevee-h60b0/.pioenvs/librevee-h60b0/image_firmware_is.0x00C000.bin \
   --out firmware/librevee-h60b0-esphome.ota.bin --serial 10800 --min-serial 10624 --slot-size 0x1D0000
@@ -416,7 +416,7 @@ python3 tools/prepare_esphome_ota.py .esphome/build/librevee-h60b0/.pioenvs/libr
 ### Rebuild and package
 
 ```bash
-# build (secrets.yaml needs wifi_ssid, wifi_password, api_encryption_key, fallback_ap_password, h60b0_backup_token)
+# build (secrets.yaml needs wifi_ssid, wifi_password, api_encryption_key, h60b0_backup_token)
 esphome compile esphome/librevee-h60b0.yaml
 B=.esphome/build/librevee-h60b0/.pioenvs/librevee-h60b0
 python3 tools/prepare_esphome_ota.py $B/image_firmware_is.0x00C000.bin \
@@ -446,7 +446,7 @@ Needs owner approval to commission the lamp into Home Assistant (step 1) and to 
    The server stores it by the VID, PID and version in its header.
 5. **Check the offer without installing:** force a check on the node's update entity (`homeassistant.update_entity`; the default check interval is 12 h). It should offer version 100, `librevee-esphome-stage0`. If nothing is offered, VID/PID or version is wrong, or the lamp's own requestor reports no update; do not retry blindly (a failed attempt is not re-offered by the lamp for 24 h, though the server's install action restarts it at once).
 6. **Stop and run the gates below.** Only then press Install in Home Assistant (this calls the server's `update_node`, which refuses a version the lamp already runs or newer).
-7. **Watch:** the lamp downloads about 0.58 MB, then reboots about 10 s after the apply. Expect it to vanish from Matter. It should then join your Wi-Fi as `librevee-h60b0`; if it cannot, the fallback hotspot `librevee-h60b0 Fallback` appears (WPA2, password `fallback_ap_password`). Allow several minutes before concluding anything.
+7. **Watch:** the lamp downloads about 0.58 MB, then reboots about 10 s after the apply. Expect it to vanish from Matter. It should then join your Wi-Fi as `librevee-h60b0`; if it cannot, the open fallback hotspot `librevee-h60b0 Fallback` appears. Allow several minutes before concluding anything.
 8. **First-boot checklist** (same as [H6072](#first-boot-checklist), with these changes): run the flash backup twice and `cmp`; read the **real partition table at flash offset 0** and the active slot from the backup, and compare `ota1`/`ota2`/`kvs` with the yaml. If they differ, correct the yaml **before any ESPHome OTA**. The preferences store was already formatted on first boot, so the backup cannot show what the range held before. Remove the dead Matter node from Home Assistant.
 
 Why the gates matter: ESPHome's own OTA writes to the slot address declared in the yaml. A wrong declared address could overwrite the running slot.

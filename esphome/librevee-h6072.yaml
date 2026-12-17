@@ -124,12 +124,10 @@ wifi:
   password: !secret wifi_password
   # Modem sleep drops multicast: the Govee LAN scan (UDP multicast 4001) would miss the lamp.
   power_save_mode: none
-  # The fallback hotspot is the emergency way back in when the lamp cannot reach your Wi-Fi.
-  # It is WPA2-protected: an open hotspot would let anyone in range join (and open the captive
-  # portal) whenever your router is down. Add fallback_ap_password (8-63 characters) to secrets.yaml.
+  # The fallback hotspot stays open on purpose: it is the emergency way back in when the lamp
+  # cannot reach your Wi-Fi, and it only appears after 90 s without your network.
   ap:
     ssid: "${name} Fallback"
-    password: !secret fallback_ap_password
 
 captive_portal:
 
