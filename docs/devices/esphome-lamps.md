@@ -124,14 +124,14 @@ This is the broader acceptance plan. The host core and controller simulator have
 
 ### Boot guard
 
-**Enabled by default on H6072 (`esphome/librevee-h6072.yaml`, hardware-verified on H6072 boot); default OFF on H60B0 (`esphome/librevee-h60b0.yaml`, unverified).** The host-tested logic is `BootGuard` in `components/librevee_lamp/lamp_core.h` (tests: `tests/test_lamp_core.py`, mode `guard` of `tests/firmware/sim_lamp_core.cpp`, with a fake flash); the ESPHome side is `boot_guard.h/.cpp`.
+**Enabled in both `esphome/librevee-h6072.yaml` and `esphome/librevee-h60b0.yaml`, with `require_wifi: true`.** The host-tested logic is `BootGuard` in `components/librevee_lamp/lamp_core.h` (tests: `tests/test_lamp_core.py`, mode `guard` of `tests/firmware/sim_lamp_core.cpp`, with a fake flash); the ESPHome side is `boot_guard.h/.cpp`.
 
 ```yaml
 librevee_lamp:
   boot_guard:
     max_failed_boots: 12   # 2-20; must stay above safe mode's 10 so safe mode gets its chance
     confirm_after: 2min    # a boot counts as healthy after the main loop ran this long
-    require_wifi: true     # true also waits for Wi-Fi; false so a router outage never rolls back
+    require_wifi: true     # true also waits for Wi-Fi (see api reboot_timeout below)
     preserve_fallback_on_ota: true  # keeps the previous working ESPHome slot valid across future OTAs
 text_sensor:
   - platform: librevee_lamp
@@ -142,7 +142,11 @@ text_sensor:
 
 **What it writes.** During normal boots and rollbacks, only inside the running slot: the log sector and that one byte (`+0xE8`), both by clearing bits (no erase except the log sector). When `preserve_fallback_on_ota: true` is enabled and an ESPHome OTA completes (`OTA_COMPLETED`), `BootGuardComponent` re-checks the ROM boot-table geometry, verifies the bootloader uses serial selection (not `"fw1 USE"` flag mode) and `new_serial > current_serial`, and calls `lt_ota_image_revalidate(loaded)` (a 4 KiB sector rewrite of the *just-replaced* slot's header sector) so the previous working ESPHome build remains a valid A/B fallback for the incoming update. Never touches low flash, the boot area, calibration, `kvs`, or any protected range. Any geometry mismatch, missing/invalid fallback, or unrecognised image layout makes it do nothing (status `INERT`).
 
-**Covers.** An image that starts but then crash-loops, hangs until the 10 s watchdog, or fails to join Wi-Fi (when `require_wifi: true`), both on the initial ESPHome install (stock in the other slot) and across subsequent ESPHome/LibreTiny Wi-Fi updates when `preserve_fallback_on_ota: true` is active.
+**Covers.** An image that starts but then crash-loops, hangs until the 10 s watchdog, or fails to join Wi-Fi (when `require_wifi: true`; see the next paragraph), both on the initial ESPHome install (stock in the other slot) and across subsequent ESPHome/LibreTiny Wi-Fi updates when `preserve_fallback_on_ota: true` is active.
+
+**`api: reboot_timeout: 0s` (both YAMLs).** ESPHome's API component reboots the lamp after 15 minutes with no Home Assistant client, whatever the Wi-Fi state, and again every 15 minutes. With `require_wifi: true` each of those is an unconfirmed boot, so about 3 hours of Home Assistant or router outage (`max_failed_boots: 12`) would roll the lamp back to the stock firmware. `reboot_timeout: 0s` switches that reboot off. The trade: a build that boots but never joins Wi-Fi no longer reboots itself, so a `require_wifi` rollback is only triggered by power cycles; the fallback hotspot stays reachable meanwhile.
+
+**Fallback hotspot.** Both YAMLs start a WPA2 hotspot (`wifi: ap:` with `password: !secret fallback_ap_password`, plus the captive portal) after 90 s without a Wi-Fi link. It is password-protected because an open hotspot would let anyone in range join and open the portal whenever your router is down. Add `fallback_ap_password` to `secrets.yaml` before building.
 
 **Does not cover.** A crash before the guard runs (SDK/RTOS start, static constructors, `arch_init`); a bad header or hash (the bootloader's watchdog loop above, which no software can undo); power loss mid-erase during `lt_ota_image_revalidate()` (leaves the new target slot valid, just without A/B fallback until the next OTA); or a fallback slot that is valid but not actually bootable. Do not enable on H60B0 until its real partition table is read from a flash backup.
 
@@ -198,7 +202,7 @@ Needs owner approval to commission the lamp and to turn on `enable_test_net_dcl`
 
 | File | Purpose |
 |---|---|
-| [`esphome/librevee-h6072.yaml`](../../esphome/librevee-h6072.yaml) | Copy-paste ESPHome config like the heater's. `!secret` placeholders only: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `h6072_backup_token` (16–64 characters of `A-Za-z0-9_-`). Board `generic-rtl8720cf-2mb-896k`, UART0 on PA14 TX / PA13 RX at 115200 8N1, `wifi: power_save_mode: none`, encrypted API and OTA, `logger: baud_rate: 0`, web server off. |
+| [`esphome/librevee-h6072.yaml`](../../esphome/librevee-h6072.yaml) | Copy-paste ESPHome config like the heater's. `!secret` placeholders only: `wifi_ssid`, `wifi_password`, `api_encryption_key`, `fallback_ap_password` (8–63 characters, the WPA2 password of the fallback hotspot; without it the build fails) and `h6072_backup_token` (16–64 characters of `A-Za-z0-9_-`). `api:` sets `reboot_timeout: 0s` (see [Boot guard](#boot-guard)). Board `generic-rtl8720cf-2mb-896k`, UART0 on PA14 TX / PA13 RX at 115200 8N1, `wifi: power_save_mode: none`, encrypted API and OTA, `logger: baud_rate: 0`, web server off. |
 | `components/librevee_lamp/lamp_core.h` | Portable core, no ESPHome dependency: frame codec and parser, `C0`/`C1`/`C2`/`C3`/`CF` decoders, base64, the strict LAN JSON reader, LAN-to-controller translation, the per-lamp profiles (H6072, H60B0), the zone decoder and rule, boot-order planner, and the patched-controller `E`-command gate (`E3`), H60B0 32-byte and H6072 404-byte (132-LED + dual-white) `E0` builders/planners, `E4` on-demand `BaudManager`, `E5` RF key decoder, and `E1`/`E2` microphone control. Host-tested. |
 | `components/librevee_lamp/librevee_lamp.{h,cpp}` | ESPHome adapter: UART link, boot handshake, replies, LAN sockets, diagnostics. |
 | `components/librevee_lamp/flash_backup.{h,cpp}` | Read-only flash backup over HTTP. |
@@ -216,12 +220,14 @@ Needs owner approval to commission the lamp and to turn on `enable_test_net_dcl`
 ### Build and package
 
 ```bash
-cp esphome/librevee-h6072.yaml /tmp/h6072/ && cd /tmp/h6072      # plus a secrets.yaml with the four keys above
+cp esphome/librevee-h6072.yaml /tmp/h6072/ && cd /tmp/h6072      # plus a secrets.yaml with the five keys above
 esphome compile librevee-h6072.yaml                              # ~2 min with a warm toolchain
 python3 tools/prepare_esphome_ota.py \
   .esphome/build/librevee-h6072/.pioenvs/librevee-h6072/image_firmware_is.0x00C000.bin \
   --out firmware/librevee-h6072-esphome.ota.bin --serial 20700
 ```
+
+**Reproducible builds:** pin the `external_components` `ref:` to a firmware tag (for example `lamp-fw-2026.12.16`) instead of `main`. A tag makes the build reproducible and forces a fresh fetch; with `ref: main` and `refresh: 1d`, a rebuild within a day can silently reuse the cached older component.
 
 For a local component checkout, replace the `external_components` block with `type: local`, `path: <repo>/components`. Result of the 2026-12-15 build (ESPHome 2026.11.3, LibreTiny 1.14.0):
 
@@ -270,7 +276,7 @@ Safe on stock controllers: `esphome/librevee-h6072.yaml` probes with an empty `E
 
 ### Flash backup helper
 
-Configure `flash_backup:` (token, port 8099, window 10 min), press **Start Flash Backup** (or enable the button's entity in Home Assistant). For the window the lamp serves `GET /flash.bin?token=…` (or `Authorization: Bearer …`), streams all 2 MB with `lt_flash_read` in 1 KB chunks, supports `Range: bytes=N-` to resume, closes after five bad tokens, and publishes the CRC32 and SHA-256 of a complete transfer in `Flash Backup Status`. Read-only. Download twice and compare the two files and both hashes.
+Configure `flash_backup:` (token, port 8099, window 10 min), press **Start Flash Backup** (or enable the button's entity in Home Assistant). For the window the lamp serves `GET /flash.bin?token=…` (or `Authorization: Bearer …`), streams all 2 MB with `lt_flash_read` in 1 KB chunks, supports `Range: bytes=N-` to resume, closes after five bad tokens, and publishes the CRC32 and SHA-256 of a complete transfer in `Flash Backup Status`. Read-only. Download twice and compare the two files and both hashes. **A dump contains the lamp's Wi-Fi credentials and its API key**, and the server speaks plain HTTP with the token in the URL; it only listens after the button press, for the window, and closes after five bad tokens. It stays enabled and token-gated in the shipped YAMLs. Once your backups are taken you can delete the `flash_backup:` block (and the button) from your YAML and re-flash to remove the feature.
 
 ```bash
 curl -o a.bin "http://<lamp-ip>:8099/flash.bin?token=<token>"
@@ -367,7 +373,7 @@ As the [H6072 build](#what-stage-1-does-default) plus: switches `Ripple`, `Side 
 ### Build, size and packaging
 
 ```bash
-# secrets.yaml: wifi_ssid, wifi_password, api_encryption_key, h60b0_backup_token; local component checkout
+# secrets.yaml: wifi_ssid, wifi_password, api_encryption_key, fallback_ap_password (8-63 chars), h60b0_backup_token; local component checkout
 esphome compile esphome/librevee-h60b0.yaml
 python3 tools/prepare_esphome_ota.py .esphome/build/librevee-h60b0/.pioenvs/librevee-h60b0/image_firmware_is.0x00C000.bin \
   --out firmware/librevee-h60b0-esphome.ota.bin --serial 10800 --min-serial 10624 --slot-size 0x1D0000
@@ -410,7 +416,7 @@ python3 tools/prepare_esphome_ota.py .esphome/build/librevee-h60b0/.pioenvs/libr
 ### Rebuild and package
 
 ```bash
-# build (secrets.yaml needs the four keys above)
+# build (secrets.yaml needs wifi_ssid, wifi_password, api_encryption_key, fallback_ap_password, h60b0_backup_token)
 esphome compile esphome/librevee-h60b0.yaml
 B=.esphome/build/librevee-h60b0/.pioenvs/librevee-h60b0
 python3 tools/prepare_esphome_ota.py $B/image_firmware_is.0x00C000.bin \
@@ -440,7 +446,7 @@ Needs owner approval to commission the lamp into Home Assistant (step 1) and to 
    The server stores it by the VID, PID and version in its header.
 5. **Check the offer without installing:** force a check on the node's update entity (`homeassistant.update_entity`; the default check interval is 12 h). It should offer version 100, `librevee-esphome-stage0`. If nothing is offered, VID/PID or version is wrong, or the lamp's own requestor reports no update; do not retry blindly (a failed attempt is not re-offered by the lamp for 24 h, though the server's install action restarts it at once).
 6. **Stop and run the gates below.** Only then press Install in Home Assistant (this calls the server's `update_node`, which refuses a version the lamp already runs or newer).
-7. **Watch:** the lamp downloads about 0.58 MB, then reboots about 10 s after the apply. Expect it to vanish from Matter. It should then join your Wi-Fi as `librevee-h60b0`; if it cannot, an open hotspot `librevee-h60b0 Fallback` appears. Allow several minutes before concluding anything.
+7. **Watch:** the lamp downloads about 0.58 MB, then reboots about 10 s after the apply. Expect it to vanish from Matter. It should then join your Wi-Fi as `librevee-h60b0`; if it cannot, the fallback hotspot `librevee-h60b0 Fallback` appears (WPA2, password `fallback_ap_password`). Allow several minutes before concluding anything.
 8. **First-boot checklist** (same as [H6072](#first-boot-checklist), with these changes): run the flash backup twice and `cmp`; read the **real partition table at flash offset 0** and the active slot from the backup, and compare `ota1`/`ota2`/`kvs` with the yaml. If they differ, correct the yaml **before any ESPHome OTA**. The preferences store was already formatted on first boot, so the backup cannot show what the range held before. Remove the dead Matter node from Home Assistant.
 
 Why the gates matter: ESPHome's own OTA writes to the slot address declared in the yaml. A wrong declared address could overwrite the running slot.

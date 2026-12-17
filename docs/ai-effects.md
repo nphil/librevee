@@ -11,7 +11,7 @@ Status: **static looks, native animation, temporary previews and HA model provid
   - **Photos.** A conversation agent (and AI Task) never sees an image: photo to palette uses the local extractor (Pillow), the model only gets the resulting colours as a description.
 - One model call per request: the model's answer is turned into each lamp's spec in code. A bad answer gets one repair retry, then the rules engine answers with `fallback_reason`. `use_ai: "always"` raises the error instead. A newer request for the same lamp cancels the older one; the same `request_id` and `seed` returns the first result.
 - WebSocket (`ai/ws_api.py`): `librevee/ai/status`, `themes`, `generate`, `apply`, `save`, `revert`, `cancel`, `provider/test` (admin), with the shapes in section 11, plus `librevee/effects/frames` and `librevee/preview/start|keep|stop` (below). `generate` also returns `recommended_scenes` (`{entity_id: [scene names]}`, from the theme's `scene_keywords` against the lamp's cached catalogue); `mode: "scene"` plays the first of them. `instant_draft` is not returned. `apply` clamps a spec the card holds for each lamp (`entity_ids`/`pair` supported) and returns `report` per entity with its `engine` (`native` when the lamp plays its own effect, else `static`) and an `undo_token`; `save` stores the rendered frames as a look (name made unique with a number) - the spec sidecar is not kept, and a bad spec is `invalid_format`.
-- **Effects frames and preview** (`effects/`, `preview.py`): `librevee/effects/frames {entity_id, item}` returns `{fps, loop_ms, frames: [["#rrggbb" per segment]], ripple?: [[hex]], approximate}`, a loop of at most 10 s at 20 fps for the card to draw. `item.type` is `scene {name}`, `look {name, kind?}`, `palette {colors|stops, motion?, speed?, depth?, dir?, layout?...}`, `spec {spec}` or `active` (what the lamp is playing now). Catalogue scenes and saved effect streams are decoded with the native codec (`effects/codec.py`) and drawn by `effects/sim.py` from the playback model in `docs/devices/effect-format.md` section 5; steady scenes are exact, anything that moves is `approximate: true` (zone sections are ignored, ripple timing is stepped evenly). Palette and spec motions (`flow`, `breathe`, `twinkle`, `chase`, `step`, `wave`, `pulse`) are drawn by decoding the very effect `effects/encoder.py` would send (`ai.render.render` / `render_palette`, then the same drawing as a saved stream), so the card shows what the lamp plays (period 10 s at speed 0 to 3 s at speed 100); a motion with no native form is drawn still. `active` also follows a native look the AI or a palette just played (kept in the lamp state as `active = {kind: "native", name, frames}`, so a preview restores it). Steady looks return one frame (`fps: 1, loop_ms: 1000`). Results are cached per scene code. Errors: `not_found`, `invalid_format`, `not_renderable` (no data, or data that does not decode).
+- **Effects frames and preview** (`effects/`, `preview.py`): `librevee/effects/frames {entity_id, item}` returns `{fps, loop_ms, frames: [["#rrggbb" per segment]], ripple?: [[hex]], approximate}`, a loop of at most 10 s at 20 fps for the card to draw. `item.type` is `scene {name}`, `look {name, kind?}`, `palette {colors|stops, motion?, speed?, depth?, dir?, layout?...}`, `spec {spec}` or `active` (what the lamp is playing now). Catalogue scenes and saved effect streams are decoded with the native codec (`effects/codec.py`) and drawn by `effects/sim.py` from the playback model in `docs/devices/effect-format.md` section 5; steady scenes are exact, anything that moves is `approximate: true` (zone sections are ignored, ripple timing is stepped evenly). Palette and spec motions (`flow`, `breathe`, `twinkle`, `chase`, `step`, `wave`, `pulse`) are drawn by decoding the very effect `effects/encoder.py` would send (`ai.render.render` / `render_palette`, then the same drawing as a saved stream), so the card shows what the lamp plays (period 10 s at speed 0 to 3 s at speed 100); a motion with no native form is drawn still. `active` also follows a native look the AI or a palette just played (kept in the lamp state as `active = {kind: "native", name, frames}`, so a preview restores it). Steady looks return one frame (`fps: 1, loop_ms: 1000`). Results are cached per scene code. Errors: `not_found`, `invalid_format`, `not_renderable` (no data, or data that does not decode). The colours are the intended ones: the backend applies no controller power caps to them (the live stream renderer does, see [`lamps.md`](lamps.md#live-streams-colour-brightness-and-the-controllers-caps)); a caller that wants the lamp's real output applies them itself.
 - **Preview** (`preview.py`): `librevee/preview/start {entity_id, item, seconds?}` (item as above but not `active`; `seconds` 1 to 120, default 20) keeps a snapshot of the lamp's whole model (power, brightness, colour, segments, zones, scene or look, music), plays the item and arms a Home Assistant timer, so the revert happens even if the browser closes. It returns `{preview_id, until}`. A new start replaces the preview but keeps the ORIGINAL snapshot. `preview/keep` cancels the revert (the item becomes the state), `preview/stop` reverts now. Any change from anywhere (light, select, service, power, a lamp report of a different power after the 5 s grace on the H6072) keeps that change and drops the revert; Home Assistant stopping or the entry unloading reverts first and waits for the commands to leave. A lamp that was off is switched off again. The light has the attribute `preview: {name, until}` (null otherwise). Errors: `not_found`, `invalid_format`, `lamp_unavailable`.
 - **Not built yet**: `ai/theme`, `ai/feedback`, `ai/suggest`, `ai/taste/clear`, taste learning, the services (`generate_look`), razer streaming and `ptReal` stepping (the `stream_effects` / `stepped_effects` features stay false; `native_effects` is true), AI Task photos, community commands.
 
@@ -67,7 +67,7 @@ Status: **static looks, native animation, temporary previews and HA model provid
 
 ## 2. Principles
 
-1. **Simple by default, deep on demand.** One tap gives something good; "Edit" opens the full Studio with the result pre-filled.
+1. **Simple by default, deep on demand.** One tap gives something good; "Edit" opens Create → Colours with the result pre-filled.
 2. **Not too random.** Randomness only inside rules (section 8.1). Every result is reproducible from a seed.
 3. **Works without AI.** The AI adds language and photo understanding; it is never required for the core loop.
 4. **Honest.** Each result is tagged AI, rules or photo. A fallback says it fell back. Lamp state we cannot read is labelled "last set", as everywhere else in Librevee.
@@ -195,7 +195,7 @@ encode(clean_spec, lamp_model) -> EncodeResult
 `report` is shown to the user in plain words ("Ring limited to 6 colours on this lamp", "Chase approximated as flow"). Validation, in order:
 
 1. Parse and schema check (section 9.4); unknown keys dropped.
-2. Colours: hex normalised, converted to the part's gamut, white kelvin clamped per lamp (H6072 2000-9000 K, H60B0 2700-6500 K, bottom never RGB).
+2. Colours: hex normalised, converted to the part's gamut, white kelvin clamped per lamp (H6072 2000-9000 K, H60B0 2700-6500 K, bottom never RGB). On a patched H6072 a kelvin white look drives only the white channels (RGB cleared) for `still`, `breathe` and `sound`, using the stock mixer (piecewise around 5500 K, both channels at 1559 of 2399 at mid kelvin; table in [`lamps.md`](lamps.md#live-streams-colour-brightness-and-the-controllers-caps)); other motions keep their RGB so the motion stays visible. The H60B0 is unchanged.
 3. Motion vocabulary and speed snapped to what that part and format support; unsupported motion becomes the nearest supported one (`approximated`).
 4. Counts: colours per part, stages, segment count (resample a gradient to the H6072 `segment_count` option) limited to the format maximum (**TBD-FORMAT**).
 5. H60B0 two-of-three rule: choose the pair that keeps the most important parts (preference `body` + `projector`, else `body` + `base`, else `projector` + `base`); report the dropped part.
@@ -311,7 +311,7 @@ Theme `romance`, shown as **Romance** and **Date night**; the keyword lexicon al
 | --- | --- | --- | --- | --- |
 | 1 | **Surprise me** (seeded, theme-aware, with wildness) | **v1** | No (AI optional for naming/reason) | Core loop. Section 8.1. |
 | 2 | **Themes** browse: scenes + palettes + generate | **v1** | No (generate: yes) | Section 6. |
-| 3 | **Static looks** from spec, both lamps, every part; Edit in Studio with result pre-filled; save with sidecar | **v1** | No | Existing frame builders. |
+| 3 | **Static looks** from spec, both lamps, every part; Edit opens Create → Colours with the result pre-filled; save with sidecar | **v1** | No | Existing frame builders. |
 | 4 | **Text prompt** to spec | **v1** | Yes (keyword fallback without) | |
 | 5 | **Recommend built-in scenes** for a prompt or theme | **v1** | Better with AI, works without | The Hue pattern. |
 | 6 | **Variations / More like this / lock colours / Refine by text** | **v1** | Variations no; Refine yes (slider fallback) | Section 8.5. |
@@ -360,7 +360,7 @@ Inputs, all optional and already inside Home Assistant: time and `sun.sun` eleva
 
 - **Colours** are extracted algorithmically in the integration (downscale, median-cut or k-means in OKLab, drop near-grey and near-black unless dominant, pick 3-5 distinct colours by area and vividness). This is fast, deterministic and private, and works with no AI. (Pillow ships with Home Assistant; confirm it imports in the supported versions.)
 - **Meaning** (optional vision model): the same downscaled image (about 512 px, JPEG) goes to the model with the extracted palette, and the model returns the name, reason, mood tags and which colour should be the highlight. A small vision model can do this in about the same time as a text prompt (the maintainer's reference model took about 3 s for a palette request).
-- **Sources:** upload from the phone (the browser downscales to <= 768 px and sends a JPEG of roughly 100 KB; Home Assistant limits WebSocket message size), a **camera** entity snapshot, an **image** entity, or the **album art** of a `media_player` ("match what is playing").
+- **Sources:** upload from the phone (the browser downscales to <= 768 px and sends a JPEG of roughly 100 KB; Home Assistant limits WebSocket message size, and the backend refuses a photo over 8 MiB or over 24 megapixels before decoding it), a **camera** entity snapshot, an **image** entity, or the **album art** of a `media_player` ("match what is playing").
 - **Privacy:** images are processed in memory and never stored; the card shows "stays on your network" for a local provider and "sent to <host>" for a remote one before the first use of a remote provider.
 
 ### 8.4 Taste learning
@@ -381,7 +381,7 @@ Inputs, all optional and already inside Home Assistant: time and `sun.sun` eleva
 | **Lock** (Coolors-style) | Tap a swatch to lock it; "Another" keeps locked colours and re-rolls the rest. | No |
 | **Remix** | Keep palette change layout/motion, or keep layout and change palette. | No |
 | **Refine by text** ("warmer", "less purple", "slower", "darker") | Current spec + instruction go to the model, which returns a modified spec (same schema); the result is diffed and validated. Without an AI, a small lexicon maps common words to deterministic edits (warmer = rotate hue toward amber and lower kelvin, slower = speed times 0.6, darker = brightness times 0.7, and so on). | Better with AI |
-| **Edit** | Opens Studio with the spec loaded into its controls. | No |
+| **Edit** | Opens Create → Colours with the spec loaded into its controls. | No |
 
 ### 8.6 Both lamps as a pair
 
@@ -448,13 +448,13 @@ fail again       -> deterministic fallback (rules engine) with the request's key
 
 ## 10. Card UX
 
-The card already has four tabs (Light, Explore, Studio, Music). The creator adds no tab: it is a **Create** sheet reachable from all three relevant places, plus a **Themes** rail in Explore.
+The card has a dock with four workspaces (Scenes, Create, Music, Settings; see [`lamps.md`](lamps.md#the-light-card)). The creator lives in **Create → Ideas**, with a **Surprise me** shortcut on the card itself and a **Themes** rail in Scenes.
 
 ### 10.1 Simple path (at most two taps)
 
-1. **Light tab:** a single **Surprise me** button next to the scene row. One tap: generates, plays on the lamp, shows the result strip. 
-2. **Themes:** Explore, then a theme chip (1 tap) shows its page: *Built-in scenes* (tap to play), *Palettes* (tap to play), *Generate with AI* (tap to create). Second tap plays.
-3. **Create sheet** (button in Explore and Studio headers): one text field, suggestion chips ("rainy Sunday reading", "dinner party"), a photo button, and a **Wildness** control with three states (Calm, Balanced, Wild). Enter plays the result.
+1. **Card:** a single **Surprise me** button first in the scenes rail. One tap: generates, plays on the lamp, shows the result strip. 
+2. **Themes:** Scenes, then a theme chip (1 tap) shows its page: *Built-in scenes* (tap to play), *Palettes* (tap to play), *Generate with AI* (tap to create). Second tap plays.
+3. **Create → Ideas:** one text field, suggestion chips ("rainy Sunday reading", "dinner party"), a photo button, and a **Wildness** control with three states (Calm, Balanced, Wild). Enter plays the result.
 
 ### 10.2 The result strip
 
@@ -462,7 +462,7 @@ After any generation, a strip at the bottom of the card shows: the palette swatc
 
 ### 10.3 Deep path
 
-**Edit** opens Studio with the result pre-filled: layers (ripple, side ring, bottom), colours per segment, ripple speed, brightness, and, once native effects exist, motion type, speed and direction per part. A badge says "Started from an AI idea"; changes keep playing live. **Save** stores the frames as a look plus the spec sidecar, with an "AI" mark in My looks; a saved look can be reopened in Studio, remixed, or used for "More like this". The advanced disclosure under Create shows: harmony template, palette lock, brightness cap, which lamps (Dining, Living, Both and the pair mode), motion on/off, AI on/off, and the seed (tap to copy, paste to reproduce).
+**Edit** opens Create → Colours with the result pre-filled: layers (ripple, side ring, bottom), colours per segment, ripple speed, brightness, and, once native effects exist, motion type, speed and direction per part. A badge says "Started from an AI idea"; changes keep playing live. **Save** stores the frames as a look plus the spec sidecar, with an "AI" mark in My looks; a saved look can be reopened in Create → Colours, remixed, or used for "More like this". The advanced disclosure under Ideas shows: harmony template, palette lock, brightness cap, which lamps (Dining, Living, Both and the pair mode), motion on/off, AI on/off, and the seed (tap to copy, paste to reproduce).
 
 ### 10.4 Copy (examples)
 
@@ -585,7 +585,7 @@ Tests (no hardware): palette constraints over many seeds; spec validator golden 
 | Cross-fade between frames in `ptReal` stepping | Needed before enabling stepping. |
 | **Razer streaming** on the H60B0 (only the H6072 was tested), point-to-part mapping, behaviour when a native effect or `ptReal` command arrives mid-stream, exit reliability after a dropped exit frame | Test on both lamps; confirm the lamp leaves the mode by itself if packets stop. |
 | Razer judder budget | The measured round trip (median 57 ms, p90 152 ms, max 449 ms) comes from Wi-Fi power save; check whether a different SSID or keeping the lamp awake changes it before promising smoothness. |
-| **LED colour is not screen colour**: pastels, deep reds, and low brightness may shift | Render the theme palettes on the real lamps and tune; consider a per-lamp gain/gamma table. The H6072 and H60B0 have white LEDs (colour temperature), so pastels may need white mixed in: test whether the colour frame mixes it. |
+| **LED colour is not screen colour**: pastels, deep reds, and low brightness may shift | Render the theme palettes on the real lamps and tune; the lamps have no gamma anywhere (linear duty), so a per-lamp gain table is optional and would change every look. Live-stream brightness is applied after the controller's power caps (H6072 RGB sum ≤ 490 per pixel, H60B0 ring ≤ 150 per pixel), so the brightness control stays linear below them; see [`lamps.md`](lamps.md#live-streams-colour-brightness-and-the-controllers-caps). The H6072 and H60B0 have white LEDs (colour temperature), so pastels may need white mixed in: test whether the colour frame mixes it. |
 | H6072 segment count (8 or 10) and the segment brightness frame | Already on the lamps' unverified list. |
 | Two-lamp skew | Observe an Echo effect on both lamps. |
 | Small-model reliability | Run 200 prompts through the target model; record parse success, repair rate, fallback rate; tune prompt and schema. |

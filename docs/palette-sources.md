@@ -60,6 +60,7 @@ Next (v1.5/v2): Hue-style scene gallery data (146 scenes in 23 categories, Apach
 ```
 GET https://wled.github.io/wled-web-tools/cpt_city_selection.json
 -> 200 application/json; charset=utf-8, 241607 bytes
+(the integration reads the body in chunks up to a 2 MB cap; one network read is not enough for it)
 ```
 
 Shape: a JSON array of 739 objects.
