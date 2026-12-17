@@ -1,19 +1,16 @@
 /**
- * Librevee Heater Card — zero-dependency ES module for Home Assistant.
+ * Librevee Heater Card: zero-dependency custom element for Home Assistant.
  *
- * Lucent-style local control card for the Govee H7131 space heater supporting
- * both backends seamlessly:
+ * One card for the Govee H7131 space heater, on either backend:
  *   - Librevee patched-stock local MQTT integration
  *   - ESPHome librevee_h7131 native firmware
  *
- * Features a hardware-authentic architectural SVG of the Govee H7131 tower
- * heater (pearl-white or charcoal-black finish) with live floating RGB ambient
- * light ring, PTC ceramic core glow, animated heat ribbons / airflow wisps,
- * oscillation cue, responsive @container layout (zero horizontal scroll down to
- * 320px), tactile controls, full-height mobile settings sheet, and visual editor.
+ * Hero panel (drawing, room temperature, fault banner), title row with a status line, run mode
+ * (Auto / On / Off, when a `thermostat:` link is configured), one "Keep room at" stepper, heat level,
+ * "On today", toggle tiles (swing, night light, child lock, timer) and one settings sheet.
  */
 
-const CARD_VERSION = "0.3.0";
+const CARD_VERSION = "1.0.0";
 
 // [domain, suffix]: the entity is `<domain>.<heater>_<suffix>`. Suffix "$" means the entity that
 // carries the heater's own name (`climate.space_heater`, `switch.govee_h7131`). Names come from
@@ -262,38 +259,58 @@ function formatDurationMinutes(rawVal, unit) {
   return `${mins} min`;
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Styles. One token layer on :host mirrors Lucent's `--lu-*` names (ha.css): every colour is read from the
+// host theme, surfaces are translucent washes of the text colour (so they work on glass, light, dark and
+// flat high-contrast themes), and the ember accent is the card's own token.
+// ---------------------------------------------------------------------------------------------------------
 const STYLES = `
 :host {
   display: block;
   container-type: inline-size;
-  --lv-ember: #f97316;
-  --lv-ember-bright: #fb923c;
-  --lv-ember-soft: rgba(249, 115, 22, 0.16);
-  --lv-ember-ink: #2a1203;
-  --lv-neutral: color-mix(in srgb, var(--primary-text-color) 82%, transparent);
-  --lv-neutral-ink: var(--primary-background-color, #111827);
-  --lv-muted: color-mix(in srgb, var(--primary-text-color) 38%, transparent);
-  --lv-ok: var(--success-color, #34d399);
-  --lv-amber: var(--warning-color, #f59e0b);
-  --lv-amber-soft: color-mix(in srgb, var(--lv-amber) 15%, transparent);
-  --lv-fault: var(--error-color, #f87171);
-  --lv-fault-soft: color-mix(in srgb, var(--lv-fault) 16%, transparent);
-  --lv-surface: color-mix(in srgb, var(--primary-text-color) 4.5%, transparent);
-  --lv-surface-hover: color-mix(in srgb, var(--primary-text-color) 8.5%, transparent);
-  --lv-border: color-mix(in srgb, var(--primary-text-color) 10%, transparent);
-  --lv-border-strong: color-mix(in srgb, var(--primary-text-color) 18%, transparent);
-  --lv-radius: var(--ha-card-border-radius, 14px);
-  --lv-ease: cubic-bezier(0.16, 1, 0.3, 1);
-}
 
-:host([data-theme="light"]) {
-  --lv-ember: #c2410c;
-  --lv-ember-bright: #ea580c;
-  --lv-ember-soft: rgba(194, 65, 12, 0.12);
-  --lv-ember-ink: #ffffff;
-  --lv-surface: color-mix(in srgb, var(--primary-text-color) 3.8%, transparent);
-  --lv-surface-hover: color-mix(in srgb, var(--primary-text-color) 7.5%, transparent);
-  --lv-border: color-mix(in srgb, var(--primary-text-color) 11%, transparent);
+  /* ember: the card's character */
+  --lv-accent: var(--librevee-heater-accent, #f97316);
+  --lv-on-accent: var(--librevee-heater-on-accent, #1a0b02);
+  --lv-ember: var(--lv-accent);
+  --lv-accent-text: color-mix(in srgb, var(--lv-accent) 60%, var(--primary-text-color));
+
+  /* Lucent tokens, resolved from the host theme */
+  --lu-ink: var(--primary-text-color);
+  --lu-ink-2: color-mix(in srgb, var(--secondary-text-color, var(--primary-text-color)) 55%, var(--primary-text-color));
+  --lu-warning: var(--warning-color, #ffa600);
+  --lu-danger: var(--error-color, #db4437);
+  --lu-warning-text: color-mix(in srgb, var(--lu-warning) 40%, var(--primary-text-color));
+  --lu-danger-text: color-mix(in srgb, var(--lu-danger) 35%, var(--primary-text-color));
+  --lu-card: var(--ha-card-background, var(--card-background-color, #1c1c1c));
+  --lu-sheet: var(--ha-dialog-surface-background, var(--mdc-theme-surface, var(--card-background-color, #1c1c1c)));
+  --lu-tile: color-mix(in srgb, var(--primary-text-color) 5%, transparent);
+  --lu-tile-hover: color-mix(in srgb, var(--primary-text-color) 9%, transparent);
+  --lu-tile-press: color-mix(in srgb, var(--primary-text-color) 13%, transparent);
+  --lu-raised: color-mix(in srgb, var(--primary-text-color) 14%, transparent);
+  --lu-line: color-mix(in srgb, var(--primary-text-color) 13%, transparent);
+  --lu-edge-control: color-mix(in srgb, var(--primary-text-color) 62%, transparent);
+  --lu-well: color-mix(in srgb, var(--primary-background-color) 34%, transparent);
+  --lu-scrim: color-mix(in srgb, var(--primary-background-color) 66%, transparent);
+  --lu-accent-wash: color-mix(in srgb, var(--lv-accent) 16%, transparent);
+  --lu-accent-edge: color-mix(in srgb, color-mix(in srgb, var(--lv-accent) 70%, var(--primary-text-color)) 85%, transparent);
+  --lu-radius-card: var(--ha-card-border-radius, 12px);
+  --lu-radius-tile: max(calc(var(--lu-radius-card) - 4px), 8px);
+  --lu-radius-row: max(calc(var(--lu-radius-card) - 6px), 8px);
+  --lu-radius-control: max(calc(var(--lu-radius-card) - 10px), 6px);
+  --lu-radius-sheet: max(var(--lu-radius-card), 24px);
+  --lu-font: var(--ha-font-family-body, var(--paper-font-body1_-_font-family, Roboto, system-ui, sans-serif));
+  --lu-ease: cubic-bezier(0.33, 1, 0.68, 1);
+  --lu-ease-press: cubic-bezier(0.2, 0, 0, 1);
+  --lu-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --lu-motion-press: 90ms;
+  --lu-motion-label: 120ms;
+  --lu-motion-card: 180ms;
+  --lu-motion-layer: 220ms;
+  --lu-motion-exit: 180ms;
+  --lu-scale-pressed: 0.97;
+  --lu-pad: 16px;
+  --lu-gap: 12px;
 }
 
 *,
@@ -302,125 +319,1013 @@ const STYLES = `
   box-sizing: border-box;
 }
 
-[hidden] {
-  display: none !important;
-}
-
 ha-card {
+  display: block;
   overflow: hidden;
-  border-radius: var(--lv-radius);
-  font-family: var(--ha-font-family-body, var(--paper-font-body1_-_font-family, Roboto, system-ui, sans-serif));
-  background: var(--ha-card-background, var(--card-background-color, #1c1c1e));
-  color: var(--primary-text-color);
   max-width: 100%;
+  border-radius: var(--lu-radius-card);
+  font-family: var(--lu-font);
+  background: var(--lu-card);
+  color: var(--lu-ink);
 }
 
+button {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+button:disabled {
+  cursor: default;
+}
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--lu-ink);
+  outline-offset: 2px;
+}
+.lv-segbar button:focus-visible {
+  outline: 2px solid var(--lu-ink);
+  outline-offset: -3px;
+  border-radius: var(--lu-radius-control);
+}
+svg {
+  flex: none;
+}
+
+/* ---------------------------------------------------------------- layout */
 .lv-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
-  padding: 16px;
+  gap: var(--lu-gap);
+  padding: var(--lu-pad);
   min-width: 0;
-  max-width: 100%;
-  overflow-x: hidden;
 }
-
+.lv-main {
+  display: grid;
+  gap: var(--lu-gap);
+  min-width: 0;
+  align-content: start;
+}
 @container (max-width: 359px) {
-  .lv-shell {
-    padding: 12px;
-    gap: 12px;
-  }
+  :host { --lu-pad: 12px; --lu-gap: 10px; }
 }
-
-@container (min-width: 460px) {
+@container (min-width: 620px) {
+  :host { --lu-pad: 20px; --lu-gap: 12px; }
   .lv-shell {
-    grid-template-columns: minmax(176px, 0.78fr) minmax(0, 1.22fr);
+    grid-template-columns: minmax(240px, 0.82fr) minmax(0, 1.18fr);
+    column-gap: 20px;
     align-items: stretch;
-    gap: 18px;
-    padding: 18px;
   }
 }
 
-@container (min-width: 600px) {
-  .lv-shell {
-    grid-template-columns: minmax(216px, 0.84fr) minmax(0, 1.16fr);
-    gap: 22px;
-    padding: 20px;
-  }
+.lv-controls {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.lv-controls[hidden] { display: none; }
+.lv-read {
+  text-align: left;
+  border-radius: var(--lu-radius-control);
+  justify-self: start;
 }
 
-/* Hardware Hero Stage */
-.lv-stage {
+/* ---------------------------------------------------------------- hero */
+.lv-hero {
   position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 36%) minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  align-items: center;
+  column-gap: 6px;
+  min-height: 196px;
+  padding: 6px 14px 6px 10px;
+  border-radius: var(--lu-radius-tile);
+  background:
+    radial-gradient(ellipse 70% 60% at 50% 100%, color-mix(in srgb, var(--lv-accent) calc(var(--lv-heat, 0) * 26%), transparent), transparent 78%),
+    var(--lu-tile);
+  border: 1px solid var(--lu-line);
+  overflow: hidden;
+  isolation: isolate;
+  transition: border-color var(--lu-motion-card) var(--lu-ease);
+}
+.lv-hero[data-fault="true"] {
+  border-color: color-mix(in srgb, var(--lu-danger) 60%, transparent);
+}
+.lv-art {
+  position: relative;
+  align-self: stretch;
+  min-height: 176px;
+  grid-row: 1;
+  z-index: 1;
+}
+.lv-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.lv-read {
+  grid-row: 1;
+  min-width: 0;
+  z-index: 1;
+  padding-left: 6px;
+}
+.lv-room {
+  display: flex;
+  align-items: flex-start;
+  font-size: 64px;
+  line-height: 1;
+  font-weight: 300;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.lv-room sup {
+  font-size: 0.42em;
+  font-weight: 300;
+  margin: 0.12em 0 0 0.06em;
+  line-height: 1;
+}
+.lv-room-cap {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.3;
+  color: color-mix(in srgb, var(--lu-ink-2) 40%, var(--lu-ink));
+}
+.lv-glow {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 72%;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse 80% 100% at 50% 100%, color-mix(in srgb, var(--lv-accent) 58%, transparent), transparent 72%);
+  opacity: calc(var(--lv-heat, 0) * 0.9);
+  transform-origin: 50% 100%;
+  transition: opacity 420ms var(--lu-ease);
+}
+.lv-hero[data-activity="fan"] .lv-glow {
+  background: radial-gradient(ellipse 80% 100% at 50% 100%, color-mix(in srgb, var(--lu-ink-2) 40%, transparent), transparent 72%);
+  opacity: 0.5;
+}
+.lv-banner {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lu-radius-control);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--lu-ink);
+  background: color-mix(in srgb, var(--lu-danger) 24%, transparent);
+  border: 1px solid color-mix(in srgb, var(--lu-danger) 70%, transparent);
+}
+.lv-banner[data-tone="notice"] {
+  background: color-mix(in srgb, var(--lu-warning) 20%, transparent);
+  border-color: color-mix(in srgb, var(--lu-warning) 70%, transparent);
+}
+.lv-banner[data-tone="offline"] {
+  background: var(--lu-tile-hover);
+  border-color: var(--lu-edge-control);
+}
+.lv-banner svg {
+  margin-top: 1px;
+  color: var(--lu-danger-text);
+}
+.lv-banner[data-tone="notice"] svg {
+  color: var(--lu-warning-text);
+}
+.lv-banner[data-tone="offline"] svg {
+  color: var(--lu-ink-2);
+}
+.lv-banner-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lv-banner-sub {
+  display: block;
+  margin-top: 1px;
+  font-weight: 400;
+  color: color-mix(in srgb, var(--lu-ink-2) 40%, var(--lu-ink));
+}
+@container (min-width: 620px) {
+  .lv-hero {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto auto;
+    justify-items: center;
+    padding: 16px 16px 14px;
+    min-height: 0;
+  }
+  .lv-art {
+    width: 100%;
+    min-height: 240px;
+    align-self: stretch;
+  }
+  .lv-read {
+    grid-row: 2;
+    text-align: center;
+    justify-self: center;
+    padding: 4px 0 0;
+  }
+  .lv-room {
+    justify-content: center;
+    font-size: 72px;
+  }
+  .lv-banner {
+    grid-row: 3;
+    width: 100%;
+  }
+}
+@container (max-width: 619px) {
+  .lv-hero[data-banner="true"] { min-height: 0; }
+  .lv-hero[data-banner="true"] .lv-art { min-height: 128px; }
+}
+@container (max-width: 339px) {
+  .lv-room { font-size: 52px; }
+  .lv-hero { min-height: 176px; }
+  .lv-art { min-height: 156px; }
+}
+
+/* ---------------------------------------------------------------- title row */
+.lv-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.lv-title-wrap {
+  flex: 1;
+  min-width: 0;
+}
+.lv-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lv-status {
+  margin: 3px 0 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--lu-ink-2);
+}
+.lv-status-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lv-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--lu-ink-2);
+}
+.lv-dot[data-tone="ember"] { background: var(--lv-accent); }
+.lv-dot[data-tone="amber"] { background: var(--lu-warning); }
+.lv-dot[data-tone="fault"] { background: var(--lu-danger); }
+.lv-dot[data-tone="neutral"] { background: var(--lu-ink); }
+.lv-dot[data-pulse="1"] { animation: lv-dot-pulse 700ms var(--lu-ease) 1; }
+.lv-gear {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 12px;
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-edge-control);
+  transition: background var(--lu-motion-card) var(--lu-ease), transform var(--lu-motion-press) var(--lu-ease-press);
+}
+.lv-gear:hover { background: var(--lu-tile-hover); }
+.lv-gear:active { transform: scale(var(--lu-scale-pressed)); }
+
+/* ---------------------------------------------------------------- segmented controls */
+.lv-segbar {
+  position: relative;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  padding: 4px;
+  border-radius: var(--lu-radius-row);
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-line);
+  min-width: 0;
+}
+.lv-thumb {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc((100% - 8px) / var(--n, 3));
+  border-radius: var(--lu-radius-control);
+  background: var(--lu-raised);
+  border: 1px solid var(--lu-edge-control);
+  transform: translateX(calc(var(--i, 0) * 100%));
+  transition: transform 240ms var(--lu-ease), background var(--lu-motion-card) var(--lu-ease), border-color var(--lu-motion-card) var(--lu-ease), opacity var(--lu-motion-card) var(--lu-ease);
+  pointer-events: none;
+}
+.lv-thumb[data-tone="ember"] {
+  background: var(--lu-accent-wash);
+  border-color: var(--lu-accent-edge);
+}
+.lv-thumb[data-hidden="true"] {
+  opacity: 0;
+}
+.lv-seg-btn {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 4px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--lu-ink-2);
+  border-radius: var(--lu-radius-control);
+  transition: color var(--lu-motion-label) var(--lu-ease);
+  white-space: nowrap;
+}
+.lv-seg-btn[aria-checked="true"] {
+  color: var(--lu-ink);
+  font-weight: 600;
+}
+.lv-seg-btn:active:not(:disabled) { transform: scale(var(--lu-scale-pressed)); transition: transform var(--lu-motion-press) var(--lu-ease-press), color var(--lu-motion-label) var(--lu-ease); }
+.lv-segbar[data-size="sm"] .lv-seg-btn {
+  min-height: 40px;
+  font-size: 13.5px;
+}
+.lv-segbar[data-dim="true"] {
+  opacity: 0.55;
+}
+.lv-seg-btn:disabled:not([aria-checked="true"]) {
+  color: color-mix(in srgb, var(--lu-ink-2) 80%, transparent);
+}
+.lv-label {
+  margin: 0 0 6px 2px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--lu-ink-2);
+}
+.lv-level-wrap[hidden],
+.lv-today[hidden],
+.lv-tiles[hidden],
+.lv-run[hidden],
+.lv-power[hidden],
+.lv-temp[hidden],
+.lv-banner[hidden] {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- rows */
+.lv-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  padding: 10px 14px;
+  border-radius: var(--lu-radius-row);
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-line);
+  min-width: 0;
+  transition: background var(--lu-motion-card) var(--lu-ease), border-color var(--lu-motion-card) var(--lu-ease);
+}
+.lv-row-text {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 1px;
+}
+.lv-row-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.lv-row-sub {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--lu-ink-2);
+}
+.lv-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 32px;
+  flex: none;
+  border-radius: 9px;
+  background: var(--lu-tile-hover);
+  color: var(--lu-ink-2);
+  transition: background var(--lu-motion-card) var(--lu-ease), color var(--lu-motion-card) var(--lu-ease);
+}
+.lv-power[data-on="true"],
+.lv-tile[data-on="true"] {
+  background: var(--lu-accent-wash);
+  border-color: var(--lu-accent-edge);
+}
+.lv-power[data-on="true"] .lv-icon,
+.lv-tile[data-on="true"] .lv-icon {
+  background: var(--lv-accent);
+  color: var(--lv-on-accent);
+}
+
+.lv-switch {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-edge-control);
+  transition: background var(--lu-motion-card) var(--lu-ease), border-color var(--lu-motion-card) var(--lu-ease);
+}
+.lv-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--lu-ink-2);
+  transition: transform var(--lu-motion-card) var(--lu-ease), background var(--lu-motion-card) var(--lu-ease);
+}
+.lv-switch[aria-checked="true"] {
+  background: var(--lv-accent);
+  border-color: var(--lu-accent-edge);
+}
+.lv-switch[aria-checked="true"]::after {
+  background: var(--lv-on-accent);
+  transform: translateX(20px);
+}
+.lv-switch:disabled {
+  opacity: 0.5;
+}
+/* A switch needs a 44px hit area without growing its look. */
+.lv-switch::before {
+  content: "";
+  position: absolute;
+  inset: -8px -4px;
+}
+
+/* ---------------------------------------------------------------- temperature stepper */
+.lv-temp[data-dim="true"] .lv-stepper-val {
+  color: var(--lu-ink-2);
+}
+.lv-stepper {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  border-radius: 12px;
-  padding: 10px 8px 6px;
+  gap: 6px;
+  flex: none;
+}
+.lv-step-btn {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--lu-tile-hover);
+  border: 1px solid var(--lu-edge-control);
+  transition: background var(--lu-motion-card) var(--lu-ease), transform var(--lu-motion-press) var(--lu-ease-press), opacity var(--lu-motion-card) var(--lu-ease);
+  position: relative;
+}
+.lv-step-btn::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+.lv-step-btn:hover:not(:disabled) { background: var(--lu-tile-press); }
+.lv-step-btn:active:not(:disabled) { transform: scale(var(--lu-scale-pressed)); }
+.lv-step-btn:disabled { opacity: 0.4; }
+.lv-stepper-val {
+  min-width: 56px;
+  text-align: center;
+  font-size: 26px;
+  line-height: 1;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+@container (max-width: 339px) {
+  .lv-stepper-val { min-width: 44px; font-size: 22px; }
+  .lv-stepper { gap: 4px; }
+  .lv-row { padding: 10px 10px; gap: 8px; }
+}
+
+/* ---------------------------------------------------------------- on today */
+.lv-today {
+  display: grid;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--lu-radius-row);
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-line);
+}
+.lv-today-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
   min-width: 0;
-  max-width: 100%;
+}
+.lv-today-val {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--lu-ink-2);
+  white-space: nowrap;
+}
+.lv-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--lu-raised);
   overflow: hidden;
-  background:
-    radial-gradient(
-      ellipse 78% 54% at 50% 56%,
-      color-mix(in srgb, var(--lv-stage-tint, var(--lv-ember)) var(--lv-stage-alpha, 0%), transparent),
-      transparent 74%
-    ),
-    radial-gradient(
-      ellipse 76% 22% at 50% 90%,
-      color-mix(in srgb, var(--lv-ring-tint, var(--lv-ember)) var(--lv-ring-stage-alpha, 0%), transparent),
-      transparent 74%
-    ),
-    var(--lv-surface);
-  border: 1px solid var(--lv-border);
-  transition: background 260ms ease, border-color 220ms ease;
+}
+.lv-bar-fill {
+  height: 100%;
+  width: 100%;
+  border-radius: 3px;
+  background: var(--lv-accent);
+  transform-origin: 0 50%;
+  transform: scaleX(var(--p, 0));
+  transition: transform 420ms var(--lu-ease);
+}
+.lv-today[data-full="true"] .lv-bar-fill {
+  background: var(--lu-warning);
+}
+.lv-today-warn {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--lu-warning-text);
 }
 
-.lv-stage[data-fault="true"] {
-  border-color: color-mix(in srgb, var(--lv-fault) 46%, transparent);
+/* ---------------------------------------------------------------- tiles */
+.lv-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
+.lv-tiles[data-n="1"] .lv-tile:last-child,
+.lv-tiles[data-n="3"] .lv-tile:last-child {
+  grid-column: 1 / -1;
+}
+@container (max-width: 339px) {
+  .lv-tiles { grid-template-columns: minmax(0, 1fr); }
+}
+.lv-tile {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  min-height: 52px;
+  border-radius: var(--lu-radius-tile);
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-line);
+  transition: background var(--lu-motion-card) var(--lu-ease), border-color var(--lu-motion-card) var(--lu-ease), transform var(--lu-motion-press) var(--lu-ease-press);
+}
+.lv-tile:has(.lv-tile-main:active:not(:disabled)) { transform: scale(var(--lu-scale-pressed)); }
+.lv-tile:has(.lv-tile-main:hover:not(:disabled)):not([data-on="true"]) { background: var(--lu-tile-hover); }
+.lv-tile-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px 8px 8px;
+  text-align: left;
+  border-radius: var(--lu-radius-tile);
+}
+.lv-tile-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.lv-tile-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lv-tile-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.3;
+  color: var(--lu-ink-2);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.lv-tile-state > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lv-tile[data-on="true"] .lv-tile-state {
+  color: var(--lu-ink);
+}
+.lv-tile .lv-icon {
+  width: 30px;
+  height: 30px;
+  color: color-mix(in srgb, var(--lu-ink-2) 45%, var(--lu-ink));
+}
+.lv-temp-sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lv-swatch-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-text-color) 45%, transparent);
+}
+.lv-tile-chev {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  color: var(--lu-ink-2);
+  border-radius: var(--lu-radius-tile);
+}
+.lv-tile-chev:hover:not(:disabled) { color: var(--lu-ink); background: var(--lu-tile-hover); }
+.lv-tile-tail {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  flex: none;
+  color: var(--lu-ink-2);
+  pointer-events: none;
+}
+.lv-tile:has(:disabled) { opacity: 0.55; }
+.lv-tile:has(.lv-tile-chev:disabled) .lv-tile-main:not(:disabled) { opacity: 1; }
 
-.lv-svg {
-  display: block;
-  width: auto;
-  height: 300px;
+.lv-empty {
+  margin: 0;
+  padding: 24px 8px;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--lu-ink-2);
+}
+.lv-empty[hidden],
+.lv-tile[hidden],
+.lv-swatch-dot[hidden],
+.lv-bar[hidden],
+.lv-today-warn[hidden] { display: none; }
+.lv-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---------------------------------------------------------------- sheets */
+dialog.lv-sheet {
+  box-sizing: border-box;
+  padding: 0;
+  border: 1px solid var(--lu-line);
+  color: var(--lu-ink);
+  font-family: var(--lu-font);
+  background: var(--lu-sheet);
+  -webkit-backdrop-filter: var(--ha-dialog-surface-backdrop-filter, none);
+  backdrop-filter: var(--ha-dialog-surface-backdrop-filter, none);
+  box-shadow: var(--dialog-box-shadow, 0 16px 48px rgba(0, 0, 0, 0.32));
+  width: 100%;
   max-width: 100%;
+  max-height: min(88dvh, 760px);
+  margin: auto 0 0;
+  border-radius: var(--lu-radius-sheet) var(--lu-radius-sheet) 0 0;
+  overflow: hidden;
 }
-
-@container (min-width: 600px) {
-  .lv-svg {
-    width: 100%;
-    height: auto;
-    max-width: 200px;
+dialog.lv-sheet[open] {
+  display: flex;
+  flex-direction: column;
+  animation: lv-sheet-in 260ms var(--lu-ease) both;
+}
+dialog.lv-sheet[data-closing="true"] {
+  animation: lv-sheet-out var(--lu-motion-exit) var(--lu-ease-exit) both;
+}
+dialog.lv-sheet::backdrop {
+  background: var(--lu-scrim, rgba(0, 0, 0, 0.5));
+  -webkit-backdrop-filter: var(--ha-dialog-scrim-backdrop-filter, none);
+  backdrop-filter: var(--ha-dialog-scrim-backdrop-filter, none);
+  animation: lv-fade-in var(--lu-motion-layer) var(--lu-ease) both;
+}
+dialog.lv-sheet[data-closing="true"]::backdrop {
+  animation: lv-fade-out var(--lu-motion-exit) var(--lu-ease-exit) both;
+}
+@media (min-width: 640px) {
+  dialog.lv-sheet {
+    margin: auto;
+    width: min(480px, calc(100vw - 32px));
+    border-radius: var(--lu-radius-sheet);
   }
 }
+.lv-sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px 10px 20px;
+  flex: none;
+}
+.lv-sheet-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lv-sheet-close {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-edge-control);
+}
+.lv-sheet-close:hover { background: var(--lu-tile-hover); }
+.lv-sheet-body {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  padding: 4px 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+.lv-group {
+  display: grid;
+  gap: 6px;
+}
+.lv-group-label {
+  margin: 4px 4px 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--lu-ink-2);
+}
+.lv-group-card {
+  display: grid;
+  border-radius: var(--lu-radius-row);
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-line);
+  overflow: hidden;
+}
+.lv-group-card > * + * {
+  border-top: 1px solid var(--lu-line);
+}
+.lv-srow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  padding: 8px 14px;
+  min-width: 0;
+}
+.lv-srow-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.lv-srow-name {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.lv-srow-sub {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--lu-ink-2);
+}
+.lv-srow-val {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--lu-ink);
+  overflow-wrap: anywhere;
+  max-width: 55%;
+}
+.lv-srow-val[data-tone="fault"] { color: var(--lu-danger-text); font-weight: 600; }
+.lv-srow-val[data-tone="amber"] { color: var(--lu-warning-text); font-weight: 600; }
+.lv-srow-val[data-tone="muted"] { color: var(--lu-ink-2); }
+.lv-select {
+  appearance: none;
+  min-height: 44px;
+  width: 100%;
+  padding: 8px 34px 8px 12px;
+  font: inherit;
+  font-size: 14px;
+  color: var(--lu-ink);
+  border-radius: var(--lu-radius-control);
+  background: var(--lu-tile) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23999' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 12px center;
+  border: 1px solid var(--lu-edge-control);
+}
+.lv-select option { color: var(--primary-text-color); background: var(--lu-sheet); }
+.lv-select:disabled { opacity: 0.55; }
+.lv-field {
+  display: grid;
+  gap: 8px;
+  padding: 10px 14px 12px;
+}
+.lv-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--lu-ink-2);
+}
+.lv-note[data-tone="fault"] { color: var(--lu-danger-text); }
 
-.lv-fault-badge {
+/* night light + timer controls inside sheets */
+.lv-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 14px;
+  font-size: 13.5px;
+  font-weight: 500;
+  border-radius: 999px;
+  background: var(--lu-tile);
+  border: 1px solid var(--lu-edge-control);
+  transition: background var(--lu-motion-card) var(--lu-ease), border-color var(--lu-motion-card) var(--lu-ease), transform var(--lu-motion-press) var(--lu-ease-press);
+}
+.lv-chip:hover:not(:disabled) { background: var(--lu-tile-hover); }
+.lv-chip:active:not(:disabled) { transform: scale(var(--lu-scale-pressed)); }
+.lv-chip[aria-pressed="true"] {
+  background: var(--lu-accent-wash);
+  border-color: var(--lu-accent-edge);
+  font-weight: 600;
+}
+.lv-chip:disabled { opacity: 0.5; }
+.lv-fx-dot {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-text-color) 45%, transparent);
+}
+.lv-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.lv-swatch-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-text-color) 45%, transparent);
+  transition: transform var(--lu-motion-press) var(--lu-ease-press), box-shadow var(--lu-motion-card) var(--lu-ease);
+}
+.lv-swatch-btn::before {
+  content: "";
   position: absolute;
-  top: 10px;
-  left: 10px;
-  right: 10px;
+  inset: -4px;
+}
+.lv-swatch-btn[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--lu-sheet), 0 0 0 4px var(--lu-ink);
+}
+.lv-swatch-btn:active:not(:disabled) { transform: scale(var(--lu-scale-pressed)); }
+.lv-swatch-btn:disabled { opacity: 0.5; }
+.lv-picker {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 50%;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: conic-gradient(#ef4444, #eab308, #22c55e, #06b6d4, #6366f1, #ec4899, #ef4444);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-text-color) 45%, transparent);
+}
+.lv-picker input {
+  position: absolute;
+  inset: -8px;
+  width: 52px;
+  height: 52px;
+  opacity: 0;
+  cursor: pointer;
+}
+.lv-picker:has(input:focus-visible) {
+  outline: 2px solid var(--lu-ink);
+  outline-offset: 2px;
+}
+.lv-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 14px;
+  font-weight: 500;
+}
+.lv-slider-head strong {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.lv-slider {
+  appearance: none;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  --fill: 0%;
+  --accent: var(--lv-accent);
+}
+.lv-slider::-webkit-slider-runnable-track {
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(to right, var(--accent) var(--fill), var(--lu-raised) var(--fill));
+  border: 1px solid var(--lu-line);
+}
+.lv-slider::-moz-range-track {
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(to right, var(--accent) var(--fill), var(--lu-raised) var(--fill));
+  border: 1px solid var(--lu-line);
+}
+.lv-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  margin-top: -9px;
+  border-radius: 50%;
+  background: var(--lu-ink);
+  border: 2px solid var(--lu-sheet);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+.lv-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--lu-ink);
+  border: 2px solid var(--lu-sheet);
+}
+.lv-slider:disabled { opacity: 0.5; cursor: default; }
+.lv-timer-read {
+  font-size: 28px;
+  line-height: 1.1;
+  font-weight: 300;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.lv-timer-read small {
+  display: block;
+  margin-top: 4px;
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--lu-ink-2);
+}
+.lv-timer-step {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--lv-fault) 88%, #0f172a);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.2;
-  z-index: 2;
+  gap: 14px;
+}
+.lv-timer-step .lv-stepper-val {
+  min-width: 96px;
+  font-size: 22px;
 }
 
-.lv-fault-badge[data-tone="notice"] {
-  background: color-mix(in srgb, var(--lv-amber) 22%, var(--ha-card-background, var(--card-background-color, #1c1c1e)));
-  border: 1px solid color-mix(in srgb, var(--lv-amber) 50%, transparent);
-  color: var(--primary-text-color);
-}
-
+/* ---------------------------------------------------------------- SVG live animations (heater drawing) */
 /* SVG Live Animations */
 .lv-core-group,
 .lv-ring-bar,
@@ -455,22 +1360,22 @@ ha-card {
   opacity: 1;
 }
 
-.lv-stage[data-nl-effect="pulse"] .lv-ring-grp {
+.lv-hero[data-nl-effect="pulse"] .lv-ring-grp {
   animation: lv-ring-pulse 2.8s ease-in-out infinite;
 }
-.lv-stage[data-nl-effect="hue"] .lv-ring-grp {
+.lv-hero[data-nl-effect="hue"] .lv-ring-grp {
   animation: lv-ring-hue 16s linear infinite;
 }
-.lv-stage[data-nl-effect="flicker"] .lv-ring-grp {
+.lv-hero[data-nl-effect="flicker"] .lv-ring-grp {
   animation: lv-ring-flicker 1.9s ease-in-out infinite;
 }
-.lv-stage[data-nl-effect="ocean"] .lv-ring-grp {
+.lv-hero[data-nl-effect="ocean"] .lv-ring-grp {
   animation: lv-ring-ocean 9s ease-in-out infinite alternate;
 }
-.lv-stage[data-nl-effect="sunset"] .lv-ring-grp {
+.lv-hero[data-nl-effect="sunset"] .lv-ring-grp {
   animation: lv-ring-sunset 9s ease-in-out infinite alternate;
 }
-.lv-stage[data-nl-effect="shimmer"] .lv-ring-grp {
+.lv-hero[data-nl-effect="shimmer"] .lv-ring-grp {
   animation: lv-ring-shimmer 4s ease-in-out infinite;
 }
 
@@ -516,7 +1421,7 @@ ha-card {
   transition: opacity 320ms ease;
 }
 
-.lv-stage[data-activity="heating"] .lv-heat-ribbons {
+.lv-hero[data-activity="heating"] .lv-heat-ribbons {
   opacity: 1;
 }
 
@@ -538,7 +1443,7 @@ ha-card {
   transition: opacity 320ms ease;
 }
 
-.lv-stage[data-activity="fan"] .lv-fan-wisps {
+.lv-hero[data-activity="fan"] .lv-fan-wisps {
   opacity: 1;
 }
 
@@ -557,7 +1462,7 @@ ha-card {
   transition: opacity 260ms ease;
 }
 
-.lv-stage[data-swing="on"] .lv-osc-group {
+.lv-hero[data-swing="on"] .lv-osc-group {
   opacity: 1;
 }
 
@@ -611,941 +1516,61 @@ ha-card {
   }
 }
 
+/* ---------------------------------------------------------------- motion */
+.lv-hero[data-activity="heating"] .lv-glow {
+  animation: lv-ember-breathe 4.2s ease-in-out infinite;
+}
+.lv-hero[data-activity="fan"] .lv-glow {
+  animation: lv-fan-breathe 3.4s ease-in-out infinite;
+}
+.lv-tick {
+  animation: lv-tick 160ms var(--lu-ease) 1;
+}
+@keyframes lv-ember-breathe {
+  0%, 100% { transform: translateY(2%) scaleY(0.94); }
+  50% { transform: translateY(-2%) scaleY(1.06); }
+}
+@keyframes lv-fan-breathe {
+  0%, 100% { transform: translateX(-4%); }
+  50% { transform: translateX(4%); }
+}
+@keyframes lv-dot-pulse {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.7); }
+  100% { transform: scale(1); }
+}
+@keyframes lv-tick {
+  from { opacity: 0.35; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes lv-sheet-in {
+  from { opacity: 0; transform: translateY(24px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes lv-sheet-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(16px); }
+}
+@keyframes lv-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes lv-fade-out { from { opacity: 1; } to { opacity: 0; } }
+
+/* Off-screen cards stop animating. */
+:host([data-offscreen]) *,
+:host([data-offscreen]) *::before {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .lv-stage,
-  .lv-stage * {
+  *,
+  *::before,
+  *::after,
+  dialog.lv-sheet,
+  dialog.lv-sheet::backdrop {
     animation: none !important;
+    transition: opacity 120ms linear, background-color 120ms linear !important;
   }
-  ha-card *,
-  dialog.lv-dialog * {
-    transition-duration: 0.01ms !important;
-  }
-  .lv-power-btn:active,
-  .lv-step-btn:active,
-  .lv-swatch-btn:active {
-    transform: none !important;
-  }
-}
-
-/* Right / Controls Panel */
-.lv-panel {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 13px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.lv-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-  min-width: 0;
-}
-
-.lv-empty {
-  margin: 0;
-  padding: 12px 13px;
-  border-radius: 12px;
-  border: 1px dashed var(--lv-border-strong);
-  color: var(--secondary-text-color);
-  font-size: 13.5px;
-  line-height: 1.45;
-}
-
-/* Header */
-.lv-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-}
-
-.lv-title-wrap {
-  min-width: 0;
-  flex: 1;
-}
-
-.lv-title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 1.25;
-  letter-spacing: -0.01em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lv-subtitle {
-  margin: 4px 0 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--secondary-text-color);
-  min-width: 0;
-}
-
-.lv-subtext {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lv-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--lv-muted);
-  transition: background 200ms ease, box-shadow 200ms ease;
-}
-
-.lv-dot[data-tone="ember"] {
-  background: var(--lv-ember);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lv-ember) 24%, transparent);
-}
-.lv-dot[data-tone="neutral"] {
-  background: var(--secondary-text-color);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--secondary-text-color) 22%, transparent);
-}
-.lv-dot[data-tone="amber"] {
-  background: var(--lv-amber);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lv-amber) 24%, transparent);
-}
-.lv-dot[data-tone="ok"] {
-  background: var(--lv-ok);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lv-ok) 22%, transparent);
-}
-.lv-dot[data-tone="fault"] {
-  background: var(--lv-fault);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lv-fault) 26%, transparent);
-}
-.lv-dot[data-tone="muted"] {
-  background: var(--lv-muted);
-  box-shadow: none;
-}
-
-.lv-header-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.lv-room-readout {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  justify-content: center;
-  line-height: 1.1;
-  cursor: pointer;
-  min-height: 44px;
-  padding: 2px 6px;
-  border-radius: 8px;
-  transition: background 140ms ease;
-}
-
-.lv-room-temp {
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  color: var(--primary-text-color);
-}
-
-.lv-room-caption {
-  font-size: 11px;
-  color: var(--secondary-text-color);
-  margin-top: 2px;
-}
-
-.lv-gear {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  border: 1px solid var(--lv-border);
-  background: var(--lv-surface);
-  color: var(--secondary-text-color);
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  flex: none;
-  transition: background 140ms ease, color 140ms ease;
-}
-
-@media (pointer: coarse) {
-  .lv-gear {
-    width: 44px;
-    height: 44px;
-  }
-}
-
-/* Primary Power + Target Temperature Bar */
-.lv-primary-bar {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 10px;
-  align-items: stretch;
-  min-width: 0;
-}
-
-.lv-power-btn {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  border: 1px solid var(--lv-border);
-  background: var(--lv-surface);
-  color: var(--primary-text-color);
-  min-width: 52px;
-  min-height: 52px;
-  padding: 0 14px;
-  border-radius: 13px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  font: inherit;
-  font-size: 13.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 180ms var(--lv-ease), border-color 180ms ease, color 180ms ease, transform 110ms ease;
-}
-
-.lv-power-btn[data-state="heating"] {
-  background: var(--lv-ember);
-  border-color: var(--lv-ember);
-  color: var(--lv-ember-ink);
-}
-
-.lv-power-btn[data-state="fan"] {
-  background: var(--lv-neutral);
-  border-color: var(--lv-neutral);
-  color: var(--lv-neutral-ink);
-}
-
-.lv-power-btn:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
-.lv-power-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.lv-stepper {
-  display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 44px;
-  align-items: center;
-  border-radius: 13px;
-  background: var(--lv-surface);
-  border: 1px solid var(--lv-border);
-  padding: 4px;
-  min-height: 52px;
-  min-width: 0;
-  transition: border-color 180ms ease, opacity 180ms ease;
-}
-
-.lv-stepper[data-dim="true"] {
-  opacity: 0.62;
-}
-
-.lv-step-btn {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  border: none;
-  background: transparent;
-  color: var(--primary-text-color);
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  font-size: 22px;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 140ms ease, transform 100ms ease;
-}
-
-.lv-step-btn:active:not(:disabled) {
-  transform: scale(0.92);
-}
-
-.lv-step-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.lv-target-center {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
-  line-height: 1.1;
-  padding: 0 4px;
-}
-
-.lv-target-val {
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  color: var(--primary-text-color);
-}
-
-.lv-target-lbl {
-  font-size: 11px;
-  color: var(--secondary-text-color);
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
-}
-
-/* Segmented Mode Selector */
-.lv-modes {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 4px;
-  padding: 4px;
-  border-radius: 12px;
-  background: var(--lv-surface);
-  border: 1px solid var(--lv-border);
-  min-width: 0;
-}
-
-.lv-mode-btn {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  border: none;
-  background: transparent;
-  color: var(--secondary-text-color);
-  min-height: 44px;
-  padding: 6px 2px;
-  border-radius: 8px;
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-  transition: background 160ms var(--lv-ease), color 160ms ease;
-}
-
-.lv-mode-btn[data-active="ember"] {
-  background: var(--lv-ember);
-  color: var(--lv-ember-ink);
-}
-
-.lv-mode-btn[data-active="neutral"] {
-  background: var(--lv-neutral);
-  color: var(--lv-neutral-ink);
-}
-
-.lv-mode-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-@container (max-width: 340px) {
-  .lv-mode-btn {
-    font-size: 11.5px;
-    padding: 6px 1px;
-  }
-}
-
-/* Quick Action Chips */
-.lv-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  min-width: 0;
-}
-
-.lv-chip-group {
-  display: inline-flex;
-  align-items: stretch;
-  border-radius: 999px;
-  background: var(--lv-surface);
-  border: 1px solid var(--lv-border);
-  overflow: hidden;
-  max-width: 100%;
-  transition: border-color 160ms ease, background 160ms ease;
-}
-
-.lv-chip-group[data-active="true"] {
-  border-color: color-mix(in srgb, var(--lv-ember) 44%, transparent);
-  background: var(--lv-ember-soft);
-}
-
-.lv-chip {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  font: inherit;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 44px;
-  padding: 6px 11px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 1.2;
-  background: var(--lv-surface);
-  border: 1px solid var(--lv-border);
-  color: var(--primary-text-color);
-  cursor: pointer;
-  white-space: nowrap;
-  max-width: 100%;
-  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
-}
-
-.lv-chip-group .lv-chip {
-  border: none;
-  background: transparent;
-  border-radius: 0;
-  padding-right: 9px;
-}
-
-.lv-chip-sub {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  border: none;
-  border-left: 1px solid var(--lv-border);
-  background: transparent;
-  color: var(--secondary-text-color);
-  min-height: 44px;
-  min-width: 44px;
-  padding: 0 10px 0 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
-}
-
-.lv-chip[data-active="ember"] {
-  background: var(--lv-ember-soft);
-  border-color: color-mix(in srgb, var(--lv-ember) 44%, transparent);
-  color: var(--lv-ember);
-}
-
-.lv-chip[data-active="amber"] {
-  background: var(--lv-amber-soft);
-  border-color: color-mix(in srgb, var(--lv-amber) 44%, transparent);
-  color: var(--lv-amber);
-}
-
-.lv-chip[data-active="fault"] {
-  background: var(--lv-fault-soft);
-  border-color: color-mix(in srgb, var(--lv-fault) 46%, transparent);
-  color: var(--lv-fault);
-}
-
-.lv-chip:disabled,
-.lv-chip-sub:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.lv-swatch-dot {
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  border: 1.5px solid rgba(255, 255, 255, 0.45);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18);
-  transition: background 200ms ease;
-}
-
-.lv-alert-pip {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--lv-fault);
-  flex-shrink: 0;
-}
-
-/* Hover and focus */
-@media (hover: hover) and (pointer: fine) {
-  .lv-gear:hover,
-  .lv-step-btn:hover:not(:disabled),
-  .lv-chip:hover:not(:disabled),
-  .lv-chip-sub:hover:not(:disabled),
-  .lv-room-readout:hover {
-    background: var(--lv-surface-hover);
-    color: var(--primary-text-color);
-  }
-  .lv-mode-btn:hover:not(:disabled):not([data-active="ember"]):not([data-active="neutral"]) {
-    background: var(--lv-surface-hover);
-    color: var(--primary-text-color);
-  }
-  .lv-power-btn:hover:not(:disabled):not([data-state="heating"]):not([data-state="fan"]) {
-    background: var(--lv-surface-hover);
-  }
-}
-
-.lv-gear:focus-visible,
-.lv-power-btn:focus-visible,
-.lv-step-btn:focus-visible,
-.lv-mode-btn:focus-visible,
-.lv-chip:focus-visible,
-.lv-chip-sub:focus-visible,
-.lv-room-readout:focus-visible,
-.lv-dlg-close:focus-visible,
-.lv-switch:focus-visible,
-.lv-slider:focus-visible,
-.lv-swatch-btn:focus-visible,
-.lv-mini-btn:focus-visible,
-.lv-color-picker-wrap:focus-within {
-  outline: 2px solid var(--lv-ember);
-  outline-offset: 2px;
-}
-
-.lv-chip-group .lv-chip:focus-visible,
-.lv-chip-sub:focus-visible {
-  outline-offset: -3px;
-}
-
-/* Controls, Night Light & Safety Sheet (<dialog>) */
-dialog.lv-dialog {
-  border: none;
-  border-radius: 16px;
-  background: var(--ha-card-background, var(--card-background-color, #1e242d));
-  color: var(--primary-text-color);
-  padding: 0;
-  max-width: 460px;
-  width: calc(100vw - 32px);
-  max-height: 86dvh;
-  box-shadow: var(--dialog-box-shadow, 0 24px 64px rgba(0, 0, 0, 0.45));
-  overflow: hidden;
-}
-
-dialog.lv-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.56);
-  backdrop-filter: blur(4px);
-}
-
-.lv-dlg-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--divider-color, var(--lv-border));
-  position: sticky;
-  top: 0;
-  background: inherit;
-  z-index: 2;
-}
-
-.lv-dlg-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.lv-dlg-close {
-  appearance: none;
-  border: 1px solid var(--lv-border);
-  background: var(--lv-surface);
-  color: var(--primary-text-color);
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  font-size: 20px;
-  line-height: 1;
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-}
-
-.lv-dlg-body {
-  padding: 16px 18px 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  max-height: calc(86dvh - 66px);
-}
-
-@media (max-width: 680px) {
-  dialog.lv-dialog {
-    width: 100%;
-    max-width: 100%;
-    height: 100dvh;
-    max-height: 100dvh;
-    margin: 0;
-    border-radius: 0;
-    border: none;
-  }
-  .lv-dlg-head {
-    padding-top: calc(14px + env(safe-area-inset-top, 0px));
-  }
-  .lv-dlg-body {
-    max-height: calc(100dvh - 66px - env(safe-area-inset-top, 0px));
-    padding-bottom: calc(22px + env(safe-area-inset-bottom, 0px));
-  }
-}
-
-.lv-dlg-group {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.lv-dlg-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--secondary-text-color);
-}
-
-.lv-dlg-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 13px;
-  border-radius: 12px;
-  background: var(--lv-surface);
-  border: 1px solid var(--lv-border);
-  min-width: 0;
-}
-
-.lv-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 44px;
-  font-size: 13.5px;
-  min-width: 0;
-}
-
-.lv-row-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lv-row-val {
-  font-variant-numeric: tabular-nums;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--secondary-text-color);
-  flex-shrink: 0;
-}
-
-.lv-row-val[data-tone="ok"] { color: var(--lv-ok); }
-.lv-row-val[data-tone="fault"] { color: var(--lv-fault); font-weight: 600; }
-.lv-row-val[data-tone="amber"] { color: var(--lv-amber); font-weight: 600; }
-
-/* Hardware toggle switch inside dialog */
-.lv-switch {
-  appearance: none;
-  border: none;
-  padding: 0;
-  margin: 0;
-  position: relative;
-  width: 48px;
-  height: 28px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--primary-text-color) 18%, transparent);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background 180ms var(--lv-ease);
-}
-
-.lv-switch::before {
-  content: "";
-  position: absolute;
-  inset: -8px -4px;
-}
-
-.lv-switch::after {
-  content: "";
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
-  transition: transform 180ms var(--lv-ease);
-}
-
-.lv-switch[aria-checked="true"] {
-  background: var(--lv-ember);
-}
-
-.lv-switch[aria-checked="true"]::after {
-  transform: translateX(20px);
-}
-
-.lv-switch:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-/* Range slider */
-.lv-slider-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.lv-slider-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 13px;
-  color: var(--secondary-text-color);
-}
-
-.lv-slider-head strong {
-  color: var(--primary-text-color);
-  font-variant-numeric: tabular-nums;
-}
-
-.lv-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 44px;
-  margin: 0;
-  background: transparent;
-  cursor: pointer;
-  touch-action: pan-y;
-}
-
-.lv-slider::-webkit-slider-runnable-track {
-  height: 8px;
-  border-radius: 999px;
-  background: linear-gradient(
-    to right,
-    var(--lv-slider-accent, var(--lv-ember)) 0%,
-    var(--lv-slider-accent, var(--lv-ember)) var(--lv-fill, 0%),
-    color-mix(in srgb, var(--primary-text-color) 14%, transparent) var(--lv-fill, 0%),
-    color-mix(in srgb, var(--primary-text-color) 14%, transparent) 100%
-  );
-}
-
-.lv-slider::-moz-range-track {
-  height: 8px;
-  border-radius: 999px;
-  background: linear-gradient(
-    to right,
-    var(--lv-slider-accent, var(--lv-ember)) 0%,
-    var(--lv-slider-accent, var(--lv-ember)) var(--lv-fill, 0%),
-    color-mix(in srgb, var(--primary-text-color) 14%, transparent) var(--lv-fill, 0%),
-    color-mix(in srgb, var(--primary-text-color) 14%, transparent) 100%
-  );
-}
-
-.lv-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 22px;
-  height: 22px;
-  margin-top: -7px;
-  border-radius: 50%;
-  background: #ffffff;
-  border: 2px solid var(--lv-slider-accent, var(--lv-ember));
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
-}
-
-.lv-slider::-moz-range-thumb {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: #ffffff;
-  border: 2px solid var(--lv-slider-accent, var(--lv-ember));
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
-}
-
-.lv-slider:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-/* Curated RGB Preset Swatches + Custom Color Picker */
-.lv-swatches {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 9px;
-  padding-top: 2px;
-}
-
-.lv-swatch-btn {
-  appearance: none;
-  border: 2px solid transparent;
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  cursor: pointer;
-  padding: 0;
-  position: relative;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
-  transition: transform 120ms ease, border-color 140ms ease;
-}
-
-.lv-swatch-btn[data-selected="true"] {
-  border-color: var(--primary-text-color);
-  transform: scale(1.08);
-}
-
-.lv-swatch-btn:active {
-  transform: scale(0.94);
-}
-
-.lv-color-picker-wrap {
-  position: relative;
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  overflow: hidden;
-  border: 1.5px solid var(--lv-border-strong);
-  background: conic-gradient(#f97316, #facc15, #34d399, #38bdf8, #a78bfa, #fb7185, #f97316);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-
-.lv-color-input {
-  opacity: 0;
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  cursor: pointer;
-  border: none;
-  padding: 0;
-}
-
-.lv-color-picker-dot {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--ha-card-background, #1e242d);
-  border: 1.5px solid rgba(255, 255, 255, 0.75);
-  pointer-events: none;
-}
-
-/* Shutdown timer quick stepper row */
-.lv-timer-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.lv-mini-btn {
-  appearance: none;
-  border: 1px solid var(--lv-border-strong);
-  background: var(--lv-surface);
-  color: var(--primary-text-color);
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0 10px;
-  border-radius: 9px;
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-@media (pointer: coarse) {
-  .lv-swatch-btn,
-  .lv-color-picker-wrap,
-  .lv-dlg-close {
-    width: 44px;
-    height: 44px;
-  }
-}
-
-/* Night-light presets and effects */
-.lv-fx-block {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.lv-sub-label {
-  font-size: 12px;
-  color: var(--secondary-text-color);
-}
-
-.lv-fx-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
-.lv-fx-chip {
-  appearance: none;
-  -webkit-tap-highlight-color: transparent;
-  border: 1px solid var(--lv-border);
-  background: var(--lv-surface);
-  color: var(--primary-text-color);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  min-height: 44px;
-  padding: 0 14px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease;
-}
-
-.lv-fx-chip[aria-pressed="true"] {
-  background: var(--lv-ember-soft);
-  border-color: color-mix(in srgb, var(--lv-ember) 55%, transparent);
-}
-
-.lv-fx-chip:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.lv-fx-chip:focus-visible {
-  outline: 2px solid var(--lv-ember);
-  outline-offset: 2px;
-}
-
-.lv-fx-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  flex: none;
-  border: 1px solid rgba(255, 255, 255, 0.35);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .lv-fx-chip:hover:not(:disabled) {
-    background: var(--lv-surface-hover);
+  .lv-thumb {
+    transition: none !important;
   }
 }
 `;
@@ -1856,11 +1881,293 @@ const SVG_MARKUP = `
 </svg>
 `;
 
+// ---------------------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------------------
+const ICONS = {
+  gear: "M12,15.5A3.5,3.5 0 0,1 8.5,12A3.5,3.5 0 0,1 12,8.5A3.5,3.5 0 0,1 15.5,12A3.5,3.5 0 0,1 12,15.5M19.43,12.97C19.47,12.65 19.5,12.33 19.5,12C19.5,11.67 19.47,11.34 19.43,11L21.54,9.37C21.73,9.22 21.78,8.95 21.66,8.73L19.66,5.27C19.54,5.05 19.27,4.96 19.05,5.05L16.56,6.05C16.04,5.66 15.5,5.32 14.87,5.07L14.5,2.42C14.46,2.18 14.25,2 14,2H10C9.75,2 9.54,2.18 9.5,2.42L9.13,5.07C8.5,5.32 7.96,5.66 7.44,6.05L4.95,5.05C4.73,4.96 4.46,5.05 4.34,5.27L2.34,8.73C2.21,8.95 2.27,9.22 2.46,9.37L4.57,11C4.53,11.34 4.5,11.67 4.5,12C4.5,12.33 4.53,12.65 4.57,12.97L2.46,14.63C2.27,14.78 2.21,15.05 2.34,15.27L4.34,18.73C4.46,18.95 4.73,19.03 4.95,18.95L7.44,17.94C7.96,18.34 8.5,18.68 9.13,18.93L9.5,21.58C9.54,21.82 9.75,22 10,22H14C14.25,22 14.46,21.82 14.5,21.58L14.87,18.93C15.5,18.67 16.04,18.34 16.56,17.94L19.05,18.95C19.27,19.03 19.54,18.95 19.66,18.73L21.66,15.27C21.78,15.05 21.73,14.78 21.54,14.63L19.43,12.97Z",
+  power: "M16.56,5.44L15.11,6.89C16.84,7.94 18,9.83 18,12A6,6 0 0,1 12,18A6,6 0 0,1 6,12C6,9.83 7.16,7.94 8.88,6.88L7.44,5.44C5.36,6.88 4,9.28 4,12A8,8 0 0,0 12,20A8,8 0 0,0 20,12C20,9.28 18.64,6.88 16.56,5.44M13,3H11V13H13",
+  flame: "M12,2C13,5 17,7 17,12A5,5 0 0,1 7,12C7,10 8,9 9,8C9,10 10,11 11,11C11,7 10,5 12,2Z",
+  minus: "M19,13H5V11H19V13Z",
+  plus: "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
+  chevron: "M8.59,16.58L13.17,12L8.59,7.41L10,6L16,12L10,18L8.59,16.58Z",
+  close: "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z",
+  alert: "M13,14H11V10H13M13,18H11V16H13M1,21H23L12,2L1,21Z",
+  lock: "M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z",
+  timer: "M12,20A7,7 0 0,1 5,13A7,7 0 0,1 12,6A7,7 0 0,1 19,13A7,7 0 0,1 12,20M19.03,7.39L20.45,5.97C20,5.46 19.55,5 19.04,4.56L17.62,6C16.07,4.74 14.12,4 12,4A9,9 0 0,0 3,13A9,9 0 0,0 12,22C17,22 21,17.97 21,13C21,10.88 20.26,8.93 19.03,7.39M11,14H13V8H11M15,1H9V3H15V1Z",
+  moon: "M2 12A10 10 0 0 0 15 21.54A10 10 0 0 1 15 2.46A10 10 0 0 0 2 12Z",
+  swing: "M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z",
+};
+
+function icon(name, size = 20) {
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true" focusable="false"><path fill="currentColor" d="${ICONS[name]}"/></svg>`;
+}
+
+// Tiny element builder: h("button", {class: "x", onclick: fn}, child, ...)
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "text") el.textContent = v;
+    else if (k === "html") el.innerHTML = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) el.append(c);
+  return el;
+}
+
+function setText(el, text) {
+  if (el.textContent !== text) {
+    el.textContent = text;
+    return true;
+  }
+  return false;
+}
+
+function setAttr(el, name, value) {
+  const v = String(value);
+  if (el.getAttribute(name) !== v) el.setAttribute(name, v);
+}
+
+function fmtHours(n) {
+  const r = Math.round(n * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+
+function minutesOf(raw, unit) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  const u = String(unit || "").toLowerCase();
+  if (u === "s" || u === "sec" || u === "seconds") return Math.round(n / 60);
+  if (u === "h" || u === "hr" || u === "hours") return Math.round(n * 60);
+  return Math.round(n);
+}
+
+function hoursOf(state) {
+  const n = toNum(state?.state);
+  if (n === null) return null;
+  const u = String(state.attributes?.unit_of_measurement || "").toLowerCase();
+  if (u === "min" || u === "m") return n / 60;
+  if (u === "s") return n / 3600;
+  return n;
+}
+
+function shortDuration(totalMin) {
+  const t = Math.max(0, Math.round(totalMin));
+  const hrs = Math.floor(t / 60);
+  const mins = t % 60;
+  if (hrs > 0 && mins > 0) return `${hrs} h ${mins} min`;
+  if (hrs > 0) return `${hrs} h`;
+  return `${mins} min`;
+}
+
+// Time of day in the user's own format and zone (Home Assistant profile), not the browser's guess.
+function formatClock(hass, ms) {
+  const loc = hass?.locale || {};
+  const opts = { hour: "numeric", minute: "2-digit" };
+  if (loc.time_format === "12") opts.hour12 = true;
+  else if (loc.time_format === "24") opts.hour12 = false;
+  if (loc.time_zone === "server" && hass?.config?.time_zone) opts.timeZone = hass.config.time_zone;
+  try {
+    return new Intl.DateTimeFormat(loc.language || undefined, opts).format(new Date(ms));
+  } catch (_err) {
+    return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+}
+
+const THERMOSTAT_KEYS = ["mode", "target", "on_today", "daily_limit_hours", "max_run_hours", "hold_off_hours", "band"];
+
+function normalizeThermostat(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("thermostat must be a map with mode and target");
+  }
+  for (const k of Object.keys(raw)) {
+    if (!THERMOSTAT_KEYS.includes(k)) {
+      throw new Error(`Unknown thermostat option "${k}". Allowed: ${THERMOSTAT_KEYS.join(", ")}`);
+    }
+  }
+  const id = (key, domains, hint) => {
+    const v = raw[key];
+    if (v === undefined || v === null || v === "") return "";
+    const ok = domains.some((d) => new RegExp(`^${d}\\.[a-z0-9_]+$`).test(String(v)));
+    if (!ok) throw new Error(`thermostat.${key} must be ${hint}`);
+    return String(v);
+  };
+  const mode = id("mode", ["input_select"], "an input_select entity id, for example input_select.heater_mode");
+  const target = id("target", ["input_number"], "an input_number entity id, for example input_number.heater_target");
+  const onToday = id("on_today", ["sensor", "input_number"], "a sensor or input_number entity id (hours on today)");
+  if (!mode) throw new Error("thermostat.mode is required (an input_select with Auto, On and Off)");
+  if (!target) throw new Error("thermostat.target is required (an input_number for the temperature to keep)");
+  const num = (key, { positive }) => {
+    const v = raw[key];
+    if (v === undefined || v === null || v === "") return null;
+    const n = Number(v);
+    if (!Number.isFinite(n) || (positive ? n <= 0 : n < 0)) {
+      throw new Error(`thermostat.${key} must be ${positive ? "a number above 0" : "a number, 0 or more"}`);
+    }
+    return n;
+  };
+  return {
+    mode,
+    target,
+    onToday,
+    dailyLimit: num("daily_limit_hours", { positive: true }),
+    maxRun: num("max_run_hours", { positive: true }),
+    holdOff: num("hold_off_hours", { positive: true }),
+    band: num("band", { positive: false }),
+  };
+}
+
+// The room sensor is a heater setting kept by the Librevee integration (not card config). One small
+// controller serves both the settings sheet and the visual editor.
+class RoomSensorCtl {
+  constructor(onChange) {
+    this.onChange = onChange;
+    this.reset("");
+  }
+
+  reset(climate) {
+    this.climate = climate;
+    this.info = null;
+    this.note = "";
+    this.error = false;
+    this.busy = false;
+  }
+
+  sync(hass, climate) {
+    this.hass = hass;
+    if (climate === this.climate) return;
+    this.reset(climate);
+    if (climate) this.load(climate);
+  }
+
+  async load(climate) {
+    try {
+      const info = await this.hass.callWS({ type: "librevee/room_sensor/get", entity_id: climate });
+      if (this.climate === climate) this.info = info;
+    } catch (_err) {
+      if (this.climate === climate) {
+        this.error = true;
+        this.note = "Needs the Librevee integration (0.3.0 or newer) in Home Assistant.";
+      }
+    }
+    this.onChange();
+  }
+
+  async save(value) {
+    const climate = this.climate;
+    if (!climate || this.busy) return;
+    this.busy = true;
+    this.error = false;
+    this.note = "";
+    this.onChange();
+    try {
+      const info = await this.hass.callWS({
+        type: "librevee/room_sensor/set",
+        entity_id: climate,
+        sensor_entity_id: value || null,
+      });
+      if (this.climate === climate) {
+        this.info = info;
+        this.note = "Saved. ";
+      }
+    } catch (err) {
+      if (this.climate === climate) {
+        this.error = true;
+        this.note = `Not saved: ${err?.message || err}`;
+      }
+    }
+    this.busy = false;
+    this.onChange();
+  }
+
+  candidates(hass, deviceId) {
+    const states = hass?.states || {};
+    const reg = hass?.entities || {};
+    const label = (eid) => states[eid]?.attributes?.friendly_name || eid;
+    const list = Object.keys(states)
+      .filter(
+        (eid) =>
+          eid.startsWith("sensor.") &&
+          states[eid]?.attributes?.device_class === "temperature" &&
+          !(deviceId && reg[eid]?.device_id === deviceId)
+      )
+      .sort((a, b) => label(a).localeCompare(label(b)));
+    const current = this.info?.sensor_entity_id || "";
+    const options = ["", ...list];
+    if (current && !options.includes(current)) options.push(current);
+    return { options, current, label };
+  }
+
+  // Fill a <select> and return the explanatory note. `long` = the editor's full wording.
+  paint(sel, hass, deviceId, long) {
+    const { options, current, label } = this.candidates(hass, deviceId);
+    const areaOf = (eid) => {
+      const ent = hass.entities?.[eid];
+      const aid = ent?.area_id || hass.devices?.[ent?.device_id]?.area_id;
+      return (aid && hass.areas?.[aid]?.name) || "";
+    };
+    const taken = {};
+    options.filter(Boolean).forEach((eid) => { const n = label(eid); taken[n] = (taken[n] || 0) + 1; });
+    const seen = {};
+    const optionName = (eid) => {
+      const n = label(eid);
+      if (taken[n] < 2) return n;
+      seen[n] = (seen[n] || 0) + 1;
+      return areaOf(eid) ? `${n} (${areaOf(eid)})` : `${n} (${seen[n]})`;
+    };
+    const sig = options.join("|");
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.replaceChildren(
+        ...options.map((eid) =>
+          h("option", { value: eid, text: eid ? optionName(eid) : "Heater's own sensor" })
+        )
+      );
+    }
+    sel.value = current;
+    sel.disabled = !this.info || !this.info.supported || this.busy;
+    const setting = " This is a heater setting: it applies right away, on every dashboard.";
+    if (!this.climate) return "Pick the heater first.";
+    if (this.error) return this.note;
+    if (!this.info) return "Checking the heater…";
+    if (!this.info.supported) {
+      if (this.info.reason === "no_action") {
+        return long
+          ? "The heater is offline, or its ESPHome YAML is older than Librevee 0.3.0 and lacks the set_room_temperature action."
+          : "Unavailable: the heater is offline or its ESPHome YAML is out of date.";
+      }
+      return long
+        ? "Only heaters running the Librevee ESPHome firmware can use a room sensor; the stock Govee firmware always uses its own."
+        : "Needs the Librevee ESPHome firmware. The stock firmware always uses its own sensor.";
+    }
+    if (this.busy) return "Saving…";
+    if (current) {
+      return `${this.note}Auto heats until ${label(current)} reaches the target. If it stops reporting, the heater uses its own sensor.${setting}`;
+    }
+    return `${this.note}Auto uses the heater's own sensor, which reads several degrees warmer than the room while heating.${setting}`;
+  }
+}
+
+const RUN_MODES = ["Auto", "On", "Off"];
+const LEVEL_WORD = { auto: "Auto", low: "Low", medium: "Medium", high: "High" };
+const SAFETY_ROWS = [
+  { role: "overheat", name: "Overheat protection", bad: "Triggered" },
+  { role: "tipOver", name: "Tip-over sensor", bad: "Tipped over" },
+  { role: "tempSensorFault", name: "Temperature sensor", bad: "Fault" },
+  { role: "safetyGuard", name: "Safety guard", bad: "Active" },
+  { role: "controlInhibited", name: "Heating lock", bad: "Locked" },
+];
+
 class LibreveeHeaterCard extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
     this._config = { finish: "white" };
+    this._th = null;
     this._hass = null;
     this._built = false;
     this._map = {};
@@ -1878,8 +2185,12 @@ class LibreveeHeaterCard extends HTMLElement {
     this._powerLockUntil = 0;
     this._lastHeatMode = "";
     this._nlHexMemo = "#f97316";
-    this._dlgDown = false;
-    this._dlgBackdropDown = false;
+    this._sheet = null;
+    this._sheetOpener = null;
+    this._dragging = false;
+    this._painted = false;
+    this._io = null;
+    this._room = new RoomSensorCtl(() => this._sheet?.update?.(this._lastModel));
   }
 
   static getStubConfig(hass) {
@@ -1892,15 +2203,11 @@ class LibreveeHeaterCard extends HTMLElement {
   }
 
   getGridOptions() {
-    return {
-      columns: 12,
-      min_columns: 6,
-      rows: "auto",
-    };
+    return { columns: 12, min_columns: 6, rows: "auto" };
   }
 
   getCardSize() {
-    return 5;
+    return 7;
   }
 
   setConfig(config) {
@@ -1920,7 +2227,9 @@ class LibreveeHeaterCard extends HTMLElement {
     ) {
       throw new Error("entities must be a map of role to entity id");
     }
+    const th = normalizeThermostat(config.thermostat);
     this._config = { ...config, finish };
+    this._th = th;
     this._mapKey = null;
     this._refs = null;
     this._clearPending();
@@ -1932,12 +2241,25 @@ class LibreveeHeaterCard extends HTMLElement {
     this._render();
   }
 
+  connectedCallback() {
+    if (typeof IntersectionObserver === "function" && !this._io) {
+      this._io = new IntersectionObserver((entries) => {
+        const e = entries[entries.length - 1];
+        this.toggleAttribute("data-offscreen", !e.isIntersecting);
+      });
+      this._io.observe(this);
+    }
+  }
+
   disconnectedCallback() {
     // Do not lose the user's last tap: send what is waiting, then stop every timer.
     if (this._tempCommitTimer) this._commitTemp();
     if (this._briCommitTimer) this._commitBrightness();
     window.clearTimeout(this._pendingTimer);
     this._pendingTimer = null;
+    this._stopRepeat?.();
+    this._io?.disconnect();
+    this._io = null;
     if (this._els?.dialog?.open) this._els.dialog.close();
   }
 
@@ -1948,13 +2270,7 @@ class LibreveeHeaterCard extends HTMLElement {
 
   _fireMoreInfo(entityId) {
     if (!entityId) return;
-    this.dispatchEvent(
-      new CustomEvent("hass-more-info", {
-        detail: { entityId },
-        bubbles: true,
-        composed: true,
-      })
-    );
+    this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
   }
 
   // Optimistic values: shown right after a tap, dropped when the entity confirms or the time runs out.
@@ -2010,177 +2326,194 @@ class LibreveeHeaterCard extends HTMLElement {
     });
   }
 
+  // -------------------------------------------------------------------------------------------- DOM
   _buildDom() {
     if (this._built) return;
     this._built = true;
+
+    const segBtns = (list, attr) =>
+      list
+        .map(
+          (o) =>
+            `<button type="button" class="lv-seg-btn" role="radio" aria-checked="false" tabindex="-1" data-${attr}="${o.key}">${o.label}</button>`
+        )
+        .join("");
+    const runOpts = RUN_MODES.map((k) => ({ key: k.toLowerCase(), label: k }));
 
     this.shadowRoot.innerHTML = `
       <style>${STYLES}</style>
       <ha-card>
         <div class="lv-shell">
-          <div class="lv-stage" data-activity="off" data-swing="off" data-fault="false">
-            <div class="lv-fault-badge" role="alert" data-tone="fault" hidden>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M13,14H11V10H13M13,18H11V16H13M1,21H23L12,2L1,21Z"/>
-              </svg>
-              <span class="lv-fault-text">Safety alert</span>
+          <section class="lv-hero" data-activity="off" data-swing="off" data-fault="false">
+            <div class="lv-glow"></div>
+            <div class="lv-art">${SVG_MARKUP}</div>
+            <button type="button" class="lv-read">
+              <span class="lv-room"><span class="lv-room-num">--</span><sup>°</sup></span>
+              <span class="lv-room-cap">Room now</span>
+            </button>
+            <div class="lv-banner" role="alert" hidden>
+              ${icon("alert", 18)}
+              <span class="lv-banner-text"><span class="lv-banner-main"></span><span class="lv-banner-sub"></span></span>
             </div>
-            ${SVG_MARKUP}
-          </div>
+          </section>
 
-          <div class="lv-panel">
-            <div class="lv-header">
+          <div class="lv-main">
+            <header class="lv-head">
               <div class="lv-title-wrap">
-                <h2 class="lv-title">Space heater</h2>
-                <p class="lv-subtitle" role="status">
-                  <span class="lv-dot" data-tone="muted"></span>
-                  <span class="lv-subtext">Standby</span>
-                </p>
+                <h2 class="lv-title"></h2>
+                <p class="lv-status"><span class="lv-dot" data-tone="muted"></span><span class="lv-status-text"></span></p>
               </div>
-              <div class="lv-header-right">
-                <button class="lv-room-readout" type="button" aria-label="Room temperature">
-                  <span class="lv-room-temp">--°</span>
-                  <span class="lv-room-caption">Room</span>
-                </button>
-                <button class="lv-gear" type="button" title="Heater settings" aria-label="Heater settings">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M12,15.5A3.5,3.5 0 0,1 8.5,12A3.5,3.5 0 0,1 12,8.5A3.5,3.5 0 0,1 15.5,12A3.5,3.5 0 0,1 12,15.5M19.43,12.97C19.47,12.65 19.5,12.33 19.5,12C19.5,11.67 19.47,11.34 19.43,11L21.54,9.37C21.73,9.22 21.78,8.95 21.66,8.73L19.66,5.27C19.54,5.05 19.27,4.96 19.05,5.05L16.56,6.05C16.04,5.66 15.5,5.32 14.87,5.07L14.5,2.42C14.46,2.18 14.25,2 14,2H10C9.75,2 9.54,2.18 9.5,2.42L9.13,5.07C8.5,5.32 7.96,5.66 7.44,6.05L4.95,5.05C4.73,4.96 4.46,5.05 4.34,5.27L2.34,8.73C2.21,8.95 2.27,9.22 2.46,9.37L4.57,11C4.53,11.34 4.5,11.67 4.5,12C4.5,12.33 4.53,12.65 4.57,12.97L2.46,14.63C2.27,14.78 2.21,15.05 2.34,15.27L4.34,18.73C4.46,18.95 4.73,19.03 4.95,18.95L7.44,17.94C7.96,18.34 8.5,18.68 9.13,18.93L9.5,21.58C9.54,21.82 9.75,22 10,22H14C14.25,22 14.46,21.82 14.5,21.58L14.87,18.93C15.5,18.67 16.04,18.34 16.56,17.94L19.05,18.95C19.27,19.03 19.54,18.95 19.66,18.73L21.66,15.27C21.78,15.05 21.73,14.78 21.54,14.63L19.43,12.97Z"/>
-                  </svg>
-                </button>
-              </div>
-            </div>
+              <button type="button" class="lv-gear" aria-label="Heater settings" aria-haspopup="dialog">${icon("gear", 20)}</button>
+            </header>
 
             <div class="lv-controls">
-            <div class="lv-primary-bar">
-              <button class="lv-power-btn" type="button" data-state="off" aria-label="Power">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M16.56,5.44L15.11,6.89C16.84,7.94 18,9.83 18,12A6,6 0 0,1 12,18A6,6 0 0,1 6,12C6,9.83 7.16,7.94 8.88,6.88L7.44,5.44C5.36,6.88 4,9.28 4,12A8,8 0 0,0 12,20A8,8 0 0,0 20,12C20,9.28 18.64,6.88 16.56,5.44M13,3H11V13H13"/>
-                </svg>
-              </button>
+              <div class="lv-segbar lv-run" role="radiogroup" aria-label="Run mode" style="--n:3" hidden>
+                <span class="lv-thumb" data-hidden="true"></span>
+                ${segBtns(runOpts, "run")}
+              </div>
 
-              <div class="lv-stepper" data-dim="false" role="group" aria-label="Target temperature">
-                <button class="lv-step-btn lv-step-down" type="button" aria-label="Decrease target temperature">&minus;</button>
-                <div class="lv-target-center">
-                  <span class="lv-target-val">70°</span>
-                  <span class="lv-target-lbl">Target</span>
+              <div class="lv-row lv-power" data-on="false" hidden>
+                <span class="lv-icon">${icon("power", 18)}</span>
+                <span class="lv-row-text"><span class="lv-row-name">Heater</span><span class="lv-row-sub lv-power-sub">Off</span></span>
+                <button type="button" class="lv-switch lv-power-sw" role="switch" aria-checked="false" aria-label="Heater power"></button>
+              </div>
+
+              <div class="lv-row lv-temp">
+                <span class="lv-row-text"><span class="lv-row-name lv-temp-name">Keep room at</span><span class="lv-row-sub lv-temp-sub"></span></span>
+                <div class="lv-stepper">
+                  <button type="button" class="lv-step-btn lv-step-down" aria-label="Lower temperature">${icon("minus", 20)}</button>
+                  <span class="lv-stepper-val" aria-live="polite" aria-atomic="true">--°</span>
+                  <button type="button" class="lv-step-btn lv-step-up" aria-label="Raise temperature">${icon("plus", 20)}</button>
                 </div>
-                <button class="lv-step-btn lv-step-up" type="button" aria-label="Increase target temperature">+</button>
-              </div>
-            </div>
-
-            <div class="lv-modes" role="group" aria-label="Heater mode">
-              ${MODE_OPTIONS.map(
-                (m) =>
-                  `<button class="lv-mode-btn" type="button" data-mode="${m.key}">${m.label}</button>`
-              ).join("")}
-            </div>
-
-            <div class="lv-chips">
-              <button class="lv-chip lv-chip-swing" type="button">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M4,12L8,8V11H16V8L20,12L16,16V13H8V16L4,12Z"/>
-                </svg>
-                <span>Swing</span>
-              </button>
-
-              <div class="lv-chip-group lv-chip-nl-group" data-active="false">
-                <button class="lv-chip lv-chip-nl-toggle" type="button">
-                  <span class="lv-swatch-dot lv-nl-dot"></span>
-                  <span>Night light</span>
-                </button>
-                <button class="lv-chip-sub lv-chip-nl-tune" type="button" title="Adjust night light color & brightness" aria-label="Adjust night light">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M12,3A9,9 0 0,0 3,12A9,9 0 0,0 12,21A1.5,1.5 0 0,0 13.5,19.5C13.5,19.11 13.35,18.76 13.11,18.5C12.88,18.23 12.73,17.88 12.73,17.5A1.5,1.5 0 0,1 14.23,16H16A5,5 0 0,0 21,11C21,6.58 16.97,3 12,3M6.5,12A1.5,1.5 0 0,1 5,10.5A1.5,1.5 0 0,1 6.5,9A1.5,1.5 0 0,1 8,10.5A1.5,1.5 0 0,1 6.5,12M9.5,8A1.5,1.5 0 0,1 8,6.5A1.5,1.5 0 0,1 9.5,5A1.5,1.5 0 0,1 11,6.5A1.5,1.5 0 0,1 9.5,8M14.5,8A1.5,1.5 0 0,1 13,6.5A1.5,1.5 0 0,1 14.5,5A1.5,1.5 0 0,1 16,6.5A1.5,1.5 0 0,1 14.5,8M17.5,12A1.5,1.5 0 0,1 16,10.5A1.5,1.5 0 0,1 17.5,9A1.5,1.5 0 0,1 19,10.5A1.5,1.5 0 0,1 17.5,12Z"/>
-                  </svg>
-                </button>
               </div>
 
-              <button class="lv-chip lv-chip-lock" type="button">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>
-                </svg>
-                <span>Child lock</span>
-              </button>
+              <div class="lv-level-wrap">
+                <p class="lv-label" id="lv-level-lbl">Heat level</p>
+                <div class="lv-segbar lv-level" data-size="sm" role="radiogroup" aria-labelledby="lv-level-lbl" style="--n:5">
+                  <span class="lv-thumb" data-hidden="true"></span>
+                  ${segBtns(MODE_OPTIONS, "mode")}
+                </div>
+              </div>
 
-              <button class="lv-chip lv-chip-more" type="button">
-                <span class="lv-alert-pip" hidden></span>
-                <span>More</span>
-              </button>
-            </div>
-            </div>
+              <div class="lv-today" hidden>
+                <div class="lv-today-head"><span class="lv-row-name">On today</span><span class="lv-today-val"></span></div>
+                <div class="lv-bar" role="progressbar" aria-label="Hours on today" aria-valuemin="0" aria-valuemax="100"><div class="lv-bar-fill"></div></div>
+                <p class="lv-today-warn" hidden></p>
+              </div>
 
-            <p class="lv-empty" hidden>
-              No heater found. Choose your heater in the card editor, or check that the Librevee integration or the ESPHome device is set up.
-            </p>
+              <div class="lv-tiles" data-n="0">
+                <div class="lv-tile" data-tile="swing" hidden>
+                  <button type="button" class="lv-tile-main" aria-pressed="false">
+                    <span class="lv-icon">${icon("swing", 18)}</span>
+                    <span class="lv-tile-text"><span class="lv-tile-name">Swing</span><span class="lv-tile-state"><span class="lv-tile-state-text">Off</span></span></span>
+                  </button>
+                </div>
+                <div class="lv-tile" data-tile="nl" hidden>
+                  <button type="button" class="lv-tile-main" aria-pressed="false">
+                    <span class="lv-icon">${icon("moon", 18)}</span>
+                    <span class="lv-tile-text"><span class="lv-tile-name">Night light</span><span class="lv-tile-state"><i class="lv-swatch-dot" hidden></i><span class="lv-tile-state-text">Off</span></span></span>
+                  </button>
+                  <button type="button" class="lv-tile-chev" aria-label="Night light colour and brightness" aria-haspopup="dialog">${icon("chevron", 18)}</button>
+                </div>
+                <div class="lv-tile" data-tile="lock" hidden>
+                  <button type="button" class="lv-tile-main" aria-pressed="false">
+                    <span class="lv-icon">${icon("lock", 18)}</span>
+                    <span class="lv-tile-text"><span class="lv-tile-name">Child lock</span><span class="lv-tile-state"><span class="lv-tile-state-text">Off</span></span></span>
+                  </button>
+                </div>
+                <div class="lv-tile" data-tile="timer" hidden>
+                  <button type="button" class="lv-tile-main" aria-haspopup="dialog">
+                    <span class="lv-icon">${icon("timer", 18)}</span>
+                    <span class="lv-tile-text"><span class="lv-tile-name">Timer</span><span class="lv-tile-state"><span class="lv-tile-state-text">Off</span></span></span>
+                  </button>
+                  <span class="lv-tile-tail">${icon("chevron", 18)}</span>
+                </div>
+              </div>
+            </div>
+            <p class="lv-empty" hidden>No heater found. Open the card editor and pick the heater's climate or power switch.</p>
           </div>
         </div>
       </ha-card>
-
-      <dialog class="lv-dialog" aria-labelledby="lv-dlg-title">
-        <div class="lv-dlg-head">
-          <h3 class="lv-dlg-title" id="lv-dlg-title">Heater controls</h3>
-          <button class="lv-dlg-close" type="button" aria-label="Close">&times;</button>
+      <dialog class="lv-sheet" aria-labelledby="lv-sheet-title">
+        <div class="lv-sheet-head">
+          <h2 class="lv-sheet-title" id="lv-sheet-title"></h2>
+          <button type="button" class="lv-sheet-close" aria-label="Close">${icon("close", 20)}</button>
         </div>
-        <div class="lv-dlg-body"></div>
+        <div class="lv-sheet-body"></div>
       </dialog>
     `;
 
     const r = this.shadowRoot;
+    const q = (s) => r.querySelector(s);
+    const hero = q(".lv-hero");
     this._els = {
-      stage: r.querySelector(".lv-stage"),
-      faultBadge: r.querySelector(".lv-fault-badge"),
-      faultText: r.querySelector(".lv-fault-text"),
-      shellBody: r.querySelector(".lv-shell-body"),
-      shellRim: r.querySelector(".lv-shell-rim"),
-      bevelLeft: r.querySelector(".lv-bevel-left"),
-      bevelRight: r.querySelector(".lv-bevel-right"),
-      ringWash: r.querySelector(".lv-ring-wash"),
-      ringHalo: r.querySelector(".lv-ring-halo"),
-      ringFoot: r.querySelector(".lv-ring-foot"),
-      ringBar: r.querySelector(".lv-ring-bar"),
-      ringCore: r.querySelector(".lv-ring-core"),
-      basePlate: r.querySelector(".lv-base-plate"),
-      segs: [...r.querySelectorAll(".lv-seg")],
-      segGroup: r.querySelector(".lv-segs"),
+      hero,
+      glow: q(".lv-glow"),
+      shellBody: q(".lv-shell-body"),
+      shellRim: q(".lv-shell-rim"),
+      bevelLeft: q(".lv-bevel-left"),
+      bevelRight: q(".lv-bevel-right"),
+      ringWash: q(".lv-ring-wash"),
+      ringHalo: q(".lv-ring-halo"),
+      ringFoot: q(".lv-ring-foot"),
+      ringBar: q(".lv-ring-bar"),
+      ringCore: q(".lv-ring-core"),
+      basePlate: q(".lv-base-plate"),
+      segs: [...r.querySelectorAll("svg .lv-seg")],
+      segGroup: q(".lv-segs"),
       marks: [...r.querySelectorAll(".lv-mk")],
-      ledLink: r.querySelector(".lv-led-link"),
-      ledSwing: r.querySelector(".lv-led-swing"),
-      ledLock: r.querySelector(".lv-led-lock"),
-      coreGroup: r.querySelector(".lv-core-group"),
-      fanShimmer: r.querySelector(".lv-fan-shimmer"),
-      title: r.querySelector(".lv-title"),
-      dot: r.querySelector(".lv-dot"),
-      subtext: r.querySelector(".lv-subtext"),
-      roomReadout: r.querySelector(".lv-room-readout"),
-      roomTemp: r.querySelector(".lv-room-temp"),
-      roomCaption: r.querySelector(".lv-room-caption"),
-      gear: r.querySelector(".lv-gear"),
-      powerBtn: r.querySelector(".lv-power-btn"),
-      stepper: r.querySelector(".lv-stepper"),
-      stepDown: r.querySelector(".lv-step-down"),
-      stepUp: r.querySelector(".lv-step-up"),
-      targetVal: r.querySelector(".lv-target-val"),
-      targetLbl: r.querySelector(".lv-target-lbl"),
-      modeBtns: [...r.querySelectorAll(".lv-mode-btn")],
-      swingChip: r.querySelector(".lv-chip-swing"),
-      nlGroup: r.querySelector(".lv-chip-nl-group"),
-      nlToggle: r.querySelector(".lv-chip-nl-toggle"),
-      nlTune: r.querySelector(".lv-chip-nl-tune"),
-      nlDot: r.querySelector(".lv-nl-dot"),
-      lockChip: r.querySelector(".lv-chip-lock"),
-      moreChip: r.querySelector(".lv-chip-more"),
-      morePip: r.querySelector(".lv-alert-pip"),
-      dialog: r.querySelector(".lv-dialog"),
-      dlgTitle: r.querySelector(".lv-dlg-title"),
-      dlgBody: r.querySelector(".lv-dlg-body"),
-      controls: r.querySelector(".lv-controls"),
-      empty: r.querySelector(".lv-empty"),
-      modes: r.querySelector(".lv-modes"),
-      dlgClose: r.querySelector(".lv-dlg-close"),
+      ledLink: q(".lv-led-link"),
+      ledSwing: q(".lv-led-swing"),
+      ledLock: q(".lv-led-lock"),
+      coreGroup: q(".lv-core-group"),
+      fanShimmer: q(".lv-fan-shimmer"),
+      read: q(".lv-read"),
+      roomNum: q(".lv-room-num"),
+      roomCap: q(".lv-room-cap"),
+      banner: q(".lv-banner"),
+      bannerMain: q(".lv-banner-main"),
+      bannerSub: q(".lv-banner-sub"),
+      title: q(".lv-title"),
+      dot: q(".lv-dot"),
+      status: q(".lv-status-text"),
+      gear: q(".lv-gear"),
+      controls: q(".lv-controls"),
+      empty: q(".lv-empty"),
+      run: q(".lv-run"),
+      runBtns: [...r.querySelectorAll("[data-run]")],
+      runThumb: q(".lv-run .lv-thumb"),
+      power: q(".lv-power"),
+      powerSub: q(".lv-power-sub"),
+      powerSw: q(".lv-power-sw"),
+      temp: q(".lv-temp"),
+      tempName: q(".lv-temp-name"),
+      tempSub: q(".lv-temp-sub"),
+      stepDown: q(".lv-step-down"),
+      stepUp: q(".lv-step-up"),
+      stepVal: q(".lv-stepper-val"),
+      levelWrap: q(".lv-level-wrap"),
+      level: q(".lv-level"),
+      levelBtns: [...r.querySelectorAll("[data-mode]")],
+      levelThumb: q(".lv-level .lv-thumb"),
+      today: q(".lv-today"),
+      todayVal: q(".lv-today-val"),
+      bar: q(".lv-bar"),
+      barFill: q(".lv-bar-fill"),
+      todayWarn: q(".lv-today-warn"),
+      tiles: q(".lv-tiles"),
+      tSwing: q('[data-tile="swing"]'),
+      tNl: q('[data-tile="nl"]'),
+      tLock: q('[data-tile="lock"]'),
+      tTimer: q('[data-tile="timer"]'),
+      dialog: q("dialog.lv-sheet"),
+      sheetTitle: q(".lv-sheet-title"),
+      sheetBody: q(".lv-sheet-body"),
+      sheetClose: q(".lv-sheet-close"),
     };
-
     const e = this._els;
-    e.roomReadout.addEventListener("click", () =>
+    const main = (tile) => tile.querySelector(".lv-tile-main");
+
+    e.read.addEventListener("click", () =>
       this._fireMoreInfo(
         (this._lastModel?.roomSource === "room" && this._map.roomTemperature) ||
           this._map.temperature ||
@@ -2188,42 +2521,100 @@ class LibreveeHeaterCard extends HTMLElement {
           this._map.power
       )
     );
-    e.gear.addEventListener("click", () => this._openSheet("all"));
-    e.powerBtn.addEventListener("click", () => this._togglePower());
-    e.stepDown.addEventListener("click", () => this._stepTarget(-1));
-    e.stepUp.addEventListener("click", () => this._stepTarget(1));
-    e.modeBtns.forEach((btn) => {
-      btn.addEventListener("click", () => this._selectMode(btn.dataset.mode));
-    });
-    e.swingChip.addEventListener("click", () => this._toggleSwing());
-    e.nlToggle.addEventListener("click", () => this._toggleNightLight());
-    e.nlTune.addEventListener("click", () => this._openSheet("night_light"));
-    e.lockChip.addEventListener("click", () => this._toggleChildLock());
-    e.moreChip.addEventListener("click", () => this._openSheet("all"));
+    e.gear.addEventListener("click", () => this._openSheet("gear", e.gear));
+    e.powerSw.addEventListener("click", () => this._togglePower());
+    this._bindStep(e.stepDown, -1);
+    this._bindStep(e.stepUp, 1);
+    e.runBtns.forEach((btn) => btn.addEventListener("click", () => this._setRunMode(RUN_MODES.find((x) => x.toLowerCase() === btn.dataset.run))));
+    e.levelBtns.forEach((btn) => btn.addEventListener("click", () => this._selectMode(btn.dataset.mode)));
+    [e.run, e.level].forEach((bar) => bar.addEventListener("keydown", (ev) => this._segKeys(ev)));
+    main(e.tSwing).addEventListener("click", () => this._toggleSwing());
+    main(e.tNl).addEventListener("click", () => this._toggleNightLight());
+    e.tNl.querySelector(".lv-tile-chev").addEventListener("click", (ev) => this._openSheet("night", ev.currentTarget));
+    main(e.tLock).addEventListener("click", () => this._toggleChildLock());
+    main(e.tTimer).addEventListener("click", (ev) => this._openSheet("timer", ev.currentTarget));
 
-    e.dlgClose.addEventListener("click", () => e.dialog.close());
-    // Close on a backdrop tap only when the press also started on the backdrop, so dragging a
-    // slider and letting go outside the sheet never closes it.
+    // Sheet: Escape and the scrim close it with the exit animation; focus goes back to the opener.
+    e.sheetClose.addEventListener("click", () => this._closeSheet());
+    e.dialog.addEventListener("cancel", (ev) => {
+      ev.preventDefault();
+      this._closeSheet();
+    });
+    let scrimDown = false;
     e.dialog.addEventListener("pointerdown", (ev) => {
-      this._dlgBackdropDown = ev.target === e.dialog;
+      scrimDown = ev.target === e.dialog;
     });
     e.dialog.addEventListener("click", (ev) => {
-      if (ev.target === e.dialog && this._dlgBackdropDown) e.dialog.close();
-      this._dlgBackdropDown = false;
+      if (ev.target === e.dialog && scrimDown) this._closeSheet();
+      scrimDown = false;
     });
-    e.dlgBody.addEventListener("pointerdown", () => {
-      this._dlgDown = true;
+    e.dialog.addEventListener("close", () => {
+      this._sheet = null;
+      this._dragging = false;
+      e.sheetBody.replaceChildren();
+      const op = this._sheetOpener;
+      this._sheetOpener = null;
+      if (op?.isConnected) op.focus({ preventScroll: true });
     });
-    const release = () => {
-      this._dlgDown = false;
-    };
-    e.dlgBody.addEventListener("pointerup", release);
-    e.dlgBody.addEventListener("pointercancel", release);
-    e.dialog.addEventListener("close", release);
   }
 
+  // Arrow keys move focus along a segmented control; Enter/Space press the focused segment.
+  _segKeys(ev) {
+    const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+    const dir = keys[ev.key];
+    if (!dir && ev.key !== "Home" && ev.key !== "End") return;
+    const btns = [...ev.currentTarget.querySelectorAll(".lv-seg-btn")].filter((b) => !b.disabled);
+    if (!btns.length) return;
+    const i = btns.indexOf(this.shadowRoot.activeElement);
+    let next;
+    if (ev.key === "Home") next = btns[0];
+    else if (ev.key === "End") next = btns[btns.length - 1];
+    else next = btns[(i + dir + btns.length) % btns.length];
+    ev.preventDefault();
+    next.focus();
+  }
+
+  // Hold to repeat: a press steps once, then after 400 ms keeps stepping every 120 ms. Keyboard
+  // activation arrives as a click with detail 0.
+  _bindStep(btn, dir) {
+    let delay = null;
+    let rep = null;
+    const stop = () => {
+      window.clearTimeout(delay);
+      window.clearInterval(rep);
+      delay = rep = null;
+      if (this._stepHeld) {
+        this._stepHeld = false;
+        if (this._getPending("temp") !== null) {
+          window.clearTimeout(this._tempCommitTimer);
+          this._tempCommitTimer = window.setTimeout(() => this._commitTemp(), 350);
+        }
+      }
+    };
+    this._stopRepeat = stop;
+    btn.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || btn.disabled) return;
+      stop();
+      this._stepHeld = true;
+      this._stepTarget(dir);
+      delay = window.setTimeout(() => {
+        rep = window.setInterval(() => {
+          if (btn.disabled) stop();
+          else this._stepTarget(dir);
+        }, 120);
+      }, 400);
+    });
+    ["pointerup", "pointercancel", "pointerleave", "blur"].forEach((t) => btn.addEventListener(t, stop));
+    btn.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    btn.addEventListener("click", (ev) => {
+      if (ev.detail === 0) this._stepTarget(dir);
+    });
+  }
+
+  // -------------------------------------------------------------------------------------------- model
   _collectModel() {
     const st = (role) => this._state(role);
+    const states = this._hass?.states || {};
     const climate = st("climate");
     const powerSw = st("power");
     const oscSw = st("oscillation");
@@ -2239,6 +2630,7 @@ class LibreveeHeaterCard extends HTMLElement {
     const cutoffRemaining = st("cutoffRemaining");
     const firmware = st("firmware");
     const attrs = climate?.attributes || {};
+    const th = this._th;
 
     const unit = this._hass?.config?.unit_system?.temperature || "°F";
     const isCelsius = unit.includes("C");
@@ -2252,7 +2644,6 @@ class LibreveeHeaterCard extends HTMLElement {
     const powerUsable = isUsableState(powerSw);
     const online = isUsableState(connBin) ? connBin.state === "on" : climateUsable || powerUsable;
 
-    // Power and mode
     const hvacMode = climateUsable ? String(climate.state).toLowerCase() : "off";
     const hvacAction = String(attrs.hvac_action || "").toLowerCase();
     const fanMode = String(attrs.fan_mode || "").toLowerCase();
@@ -2261,8 +2652,10 @@ class LibreveeHeaterCard extends HTMLElement {
 
     const powerOn = climateUsable ? hvacMode !== "off" : powerUsable ? powerSw.state === "on" : false;
     if (powerOn && climateUsable && hvacMode !== "fan_only") this._lastHeatMode = hvacMode;
+    // Off, but the fan is still running the heater down: never call that "off".
+    const cooldown = online && !powerOn && (hvacAction === "fan" || hvacAction === "cooling");
 
-    // Canonical mode: "auto" | "low" | "medium" | "high" | "fan" | "" (heating, gear unknown) | "off"
+    // Canonical level: "auto" | "low" | "medium" | "high" | "fan" | "" (heating, gear unknown) | "off"
     const tokens = new Set(`${presetMode} ${fanMode} ${sensorMode}`.split(/[^a-z0-9]+/).filter(Boolean));
     const sensorTokens = new Set(sensorMode.split(/[^a-z0-9]+/).filter(Boolean));
     let activeMode = "off";
@@ -2274,17 +2667,57 @@ class LibreveeHeaterCard extends HTMLElement {
       else if (tokens.has("low") || tokens.has("1")) activeMode = "low";
       else activeMode = "";
     }
+    // The level the heater will use next time (the firmware keeps it while off).
+    let lastLevel = "";
+    if (tokens.has("auto")) lastLevel = "auto";
+    else if (tokens.has("high") || tokens.has("3")) lastLevel = "high";
+    else if (tokens.has("medium") || tokens.has("med") || tokens.has("mid") || tokens.has("2")) lastLevel = "medium";
+    else if (tokens.has("low") || tokens.has("1")) lastLevel = "low";
+    const levelKey = powerOn ? activeMode : lastLevel;
+
+    // Thermostat link (optional): an automation's run mode and its target.
+    let link = null;
+    if (th) {
+      const sel = states[th.mode];
+      const tgt = states[th.target];
+      const ok = isUsableState(sel) && isUsableState(tgt);
+      const options = Array.isArray(sel?.attributes?.options) ? sel.attributes.options.map(String) : [];
+      const optFor = (mode) => options.find((o) => o.toLowerCase() === mode.toLowerCase()) || "";
+      let runMode = isUsableState(sel)
+        ? RUN_MODES.find((k) => k.toLowerCase() === String(sel.state).toLowerCase()) || ""
+        : "";
+      const pendRun = this._getPending("run");
+      if (pendRun !== null) {
+        if (pendRun === runMode) this._clearPending("run");
+        else runMode = pendRun;
+      }
+      const today = th.onToday ? states[th.onToday] : null;
+      link = {
+        ok,
+        sel,
+        tgt,
+        runMode,
+        optFor,
+        optionsOk: Object.fromEntries(RUN_MODES.map((k) => [k, Boolean(optFor(k))])),
+        selChangedMs: sel?.last_changed ? Date.parse(sel.last_changed) : NaN,
+        todayHours: today && isUsableState(today) ? hoursOf(today) : null,
+        cfg: th,
+      };
+    }
 
     // Temperatures
-    // The room sensor Auto regulates to (chosen in the card settings), else the heater's own.
     const roomFromRoomSensor = isUsableState(roomSensor) ? toNum(roomSensor.state) : null;
     const roomFromSensor = isUsableState(tempSensor) ? toNum(tempSensor.state) : null;
     const roomTemp = roomFromRoomSensor ?? roomFromSensor ?? toNum(attrs.current_temperature);
     const roomSource = roomFromRoomSensor !== null ? "room" : "heater";
-    const minTemp = toNum(attrs.min_temp) ?? (isCelsius ? 5 : 41);
-    const maxTemp = toNum(attrs.max_temp) ?? (isCelsius ? 30 : 86);
-    const tempStep = toNum(attrs.target_temp_step) ?? (isCelsius ? 0.5 : 1);
-    const liveTarget = toNum(attrs.temperature);
+
+    // The "Keep room at" stepper: the thermostat's target when linked, else the heater's own.
+    const tAttrs = link?.tgt?.attributes || {};
+    const stepDef = link ? 1 : isCelsius ? 0.5 : 1;
+    const minTemp = link ? toNum(tAttrs.min) ?? (isCelsius ? 5 : 41) : toNum(attrs.min_temp) ?? (isCelsius ? 5 : 41);
+    const maxTemp = link ? toNum(tAttrs.max) ?? (isCelsius ? 30 : 86) : toNum(attrs.max_temp) ?? (isCelsius ? 30 : 86);
+    const tempStep = link ? toNum(tAttrs.step) ?? stepDef : toNum(attrs.target_temp_step) ?? stepDef;
+    const liveTarget = link ? (isUsableState(link.tgt) ? toNum(link.tgt.state) : null) : toNum(attrs.temperature);
     let targetTemp = liveTarget;
     const pendTemp = this._getPending("temp");
     if (pendTemp !== null) {
@@ -2295,6 +2728,7 @@ class LibreveeHeaterCard extends HTMLElement {
     // Activity: "heating" | "holding" | "fan" | "off" | "offline"
     let activity;
     if (!online) activity = "offline";
+    else if (cooldown) activity = "fan";
     else if (!powerOn) activity = "off";
     else if (activeMode === "fan" || hvacAction === "fan") activity = "fan";
     else if (hvacAction === "idle") activity = "holding";
@@ -2318,7 +2752,6 @@ class LibreveeHeaterCard extends HTMLElement {
       ? oscSw.state === "on"
       : Boolean(climateSwingMode && climateSwingMode !== "off" && climateSwingMode !== "none");
 
-    // Child lock
     const hasChildLock = Boolean(lockSw);
     const childLockOn = lockSw ? lockSw.state === "on" || lockSw.state === "locked" : false;
 
@@ -2339,7 +2772,6 @@ class LibreveeHeaterCard extends HTMLElement {
     if (pendHex !== null && nlUsable && pendHex.toLowerCase() === this._nlHexMemo.toLowerCase()) {
       this._clearPending("nlHex");
     }
-    // On with no colour attributes at all (white-only light): a warm white.
     const nlHex = this._getPending("nlHex") ?? (nlOnLive && !liveRgb ? "#ffd9a6" : this._nlHexMemo);
     const briAttr = toNum(nl?.attributes?.brightness);
     const liveBri = nlOnLive ? (briAttr !== null ? clamp(Math.round((briAttr * 100) / 255), 1, 100) : 80) : 0;
@@ -2358,7 +2790,25 @@ class LibreveeHeaterCard extends HTMLElement {
     }
     const nlEffect = this._getPending("nlEffect") ?? effAttr;
 
-    // Control panel: the readout shows the target while heating, the room temperature otherwise.
+    // Shutdown timer: remaining minutes, whatever unit the entity uses.
+    let timer = null;
+    if (shutdownTimer) {
+      const u = shutdownTimer.attributes?.unit_of_measurement;
+      const rawStep = minutesOf(toNum(shutdownTimer.attributes?.step) ?? 1, u) || 1;
+      const live = isUsableState(shutdownTimer) ? minutesOf(shutdownTimer.state, u) : 0;
+      const pend = this._getPending("timer");
+      if (pend !== null && pend === live) this._clearPending("timer");
+      timer = {
+        usable: isUsableState(shutdownTimer),
+        unit: u,
+        minutes: this._getPending("timer") ?? live,
+        min: minutesOf(toNum(shutdownTimer.attributes?.min) ?? 0, u),
+        max: minutesOf(toNum(shutdownTimer.attributes?.max) ?? 1440, u),
+        step: Math.max(rawStep, 15),
+      };
+    }
+
+    // Control panel readout on the drawing
     const displayBin = st("displayActive");
     let panelAwake = true;
     if (isUsableState(displayBin)) panelAwake = displayBin.state === "on";
@@ -2366,7 +2816,7 @@ class LibreveeHeaterCard extends HTMLElement {
     const displayLit = online && powerOn && panelAwake;
     const displayValue = !displayLit
       ? null
-      : activeMode !== "fan" && targetTemp !== null
+      : activeMode !== "fan" && targetTemp !== null && !link
         ? targetTemp
         : roomTemp;
 
@@ -2382,45 +2832,16 @@ class LibreveeHeaterCard extends HTMLElement {
     if (flag("autoShutdown24h")) notices.push("24-hour auto-shutdown");
     const inhibited = faults.length > 0;
 
-    const name =
-      this._config.name || attrs.friendly_name || powerSw?.attributes?.friendly_name || "Space heater";
+    const name = this._config.name || attrs.friendly_name || powerSw?.attributes?.friendly_name || "Space heater";
 
-    // Status line
-    const modeWord = { low: "low", medium: "medium", high: "high" };
-    let subtitle;
-    let dotTone;
-    if (empty) {
-      subtitle = "No heater found";
-      dotTone = "muted";
-    } else if (!online) {
-      subtitle = "Offline";
-      dotTone = "muted";
-    } else if (inhibited) {
-      subtitle = faults[0];
-      dotTone = "fault";
-    } else if (!powerOn) {
-      subtitle = notices[0] ? `Off, ${notices[0].toLowerCase()}` : "Off";
-      dotTone = notices[0] ? "amber" : "muted";
-    } else if (activity === "fan") {
-      subtitle = "Fan only";
-      dotTone = "neutral";
-    } else if (activity === "holding") {
-      subtitle = targetTemp !== null ? `Holding ${this._formatTemp(targetTemp, tempStep)}°` : "Holding";
-      dotTone = "ember";
-    } else if (activeMode === "auto") {
-      subtitle = "Heating on auto";
-      dotTone = "ember";
-    } else {
-      subtitle = modeWord[activeMode] ? `Heating on ${modeWord[activeMode]}` : "Heating";
-      dotTone = "ember";
-    }
-
-    return {
+    const m = {
       empty,
       online,
       powerOn,
+      cooldown,
       hvacMode,
       activeMode,
+      levelKey,
       activity,
       coreIntensity,
       unit,
@@ -2450,8 +2871,8 @@ class LibreveeHeaterCard extends HTMLElement {
       notices,
       inhibited,
       name,
-      subtitle,
-      dotTone,
+      link,
+      timer,
       displaySleep,
       autoStop,
       shutdownTimer,
@@ -2464,6 +2885,67 @@ class LibreveeHeaterCard extends HTMLElement {
       lockSw,
       nl,
     };
+    m.status = this._statusLine(m);
+    return m;
+  }
+
+  // The one status line under the title. Never says "off" while a cool-down runs, never hides a fault.
+  _statusLine(m) {
+    const link = m.link;
+    const fmt = (v) => `${this._formatTemp(v, m.tempStep)}°`;
+    if (m.empty) return { text: "No heater found", tone: "muted" };
+    if (!m.online) return { text: "Offline", tone: "muted" };
+    if (m.inhibited) return { text: m.faults[0], tone: "fault" };
+    if (m.cooldown) return { text: "Cooling down", tone: "neutral" };
+    const level = LEVEL_WORD[m.activeMode];
+    const running =
+      m.activity === "fan"
+        ? { text: "Fan only", tone: "neutral" }
+        : m.activity === "heating"
+          ? { text: level ? `Heating on ${level}` : "Heating", tone: "ember" }
+          : null;
+    if (!link) {
+      if (running) return running;
+      if (m.powerOn) return { text: m.targetTemp !== null ? `Holding ${fmt(m.targetTemp)}` : "Holding", tone: "ember" };
+      return m.notices[0]
+        ? { text: `Off, ${m.notices[0].toLowerCase()}`, tone: "amber" }
+        : { text: "Off", tone: "muted" };
+    }
+    if (!link.ok) return { text: "Thermostat unavailable", tone: "amber" };
+    const now = Date.now();
+    const clock = (ms) => formatClock(this._hass, ms);
+    switch (link.runMode) {
+      case "On": {
+        if (!m.powerOn) return { text: "On, heater not running", tone: "amber" };
+        const since = m.climate?.last_changed ? Date.parse(m.climate.last_changed) : NaN;
+        const stop = link.cfg.maxRun && Number.isFinite(since) ? since + link.cfg.maxRun * 3600000 : NaN;
+        const base = running || { text: "On, warm enough", tone: "ember" };
+        const lead = running ? base.text : "On, warm enough";
+        return Number.isFinite(stop) && stop > now
+          ? { text: `${lead}, stops by ${clock(stop)}`, tone: base.tone }
+          : { text: lead, tone: base.tone };
+      }
+      case "Off": {
+        if (m.powerOn) return { text: "Stopping, heater still running", tone: "amber" };
+        const back =
+          link.cfg.holdOff && Number.isFinite(link.selChangedMs) ? link.selChangedMs + link.cfg.holdOff * 3600000 : NaN;
+        return Number.isFinite(back) && back > now
+          ? { text: `Off, back to Auto at ${clock(back)}`, tone: "muted" }
+          : { text: "Off", tone: "muted" };
+      }
+      case "Auto": {
+        if (running) return running;
+        if (m.powerOn) return { text: "Auto, warm enough", tone: "ember" };
+        const cold = m.roomTemp !== null && m.targetTemp !== null && m.roomTemp < m.targetTemp;
+        const limit = link.cfg.dailyLimit;
+        if (cold && limit && link.todayHours !== null && link.todayHours >= limit) {
+          return { text: "Daily limit reached, off until midnight", tone: "amber" };
+        }
+        return { text: cold ? "Auto, waiting" : "Auto, warm enough", tone: "muted" };
+      }
+      default:
+        return { text: "Run mode unknown", tone: "amber" };
+    }
   }
 
   _formatTemp(val, step = 1) {
@@ -2472,6 +2954,7 @@ class LibreveeHeaterCard extends HTMLElement {
     return step < 1 ? n.toFixed(1) : String(Math.round(n));
   }
 
+  // -------------------------------------------------------------------------------------------- actions
   _togglePower() {
     const m = this._lastModel;
     if (!this._hass || !m || m.empty || !m.online) return;
@@ -2506,9 +2989,30 @@ class LibreveeHeaterCard extends HTMLElement {
     }
   }
 
+  // Run mode lives in the thermostat's input_select. On and Off also move the heater so the card
+  // never shows a mode the heater is not following; Off is never sent to a heater that is already off.
+  _setRunMode(mode) {
+    const m = this._lastModel;
+    const link = m?.link;
+    if (!this._hass || !link?.ok || link.runMode === mode) return;
+    const option = link.optFor(mode);
+    if (!option) return;
+    if (mode === "On" && (m.inhibited || !m.online)) return;
+    this._setPending("run", mode, 5000);
+    this._render(true);
+    this._call("input_select", "select_option", { entity_id: link.sel.entity_id, option });
+    if (mode === "On" && !m.powerOn) this._togglePower();
+    if (mode === "Off" && m.powerOn) {
+      this._powerLockUntil = 0;
+      this._togglePower();
+    }
+  }
+
   _stepTarget(dir) {
     const m = this._lastModel;
-    if (!this._hass || !m?.climate || !m.online || m.inhibited) return;
+    if (!this._hass || !m || !m.online || m.inhibited) return;
+    if (m.link ? !m.link.ok : !m.climate) return;
+    if (!m.link && m.activeMode === "fan") return;
     const { minTemp, maxTemp, tempStep } = m;
     const base = m.targetTemp ?? m.roomTemp ?? (minTemp + maxTemp) / 2;
     const snapped = minTemp + Math.round((base - minTemp) / tempStep) * tempStep;
@@ -2517,17 +3021,24 @@ class LibreveeHeaterCard extends HTMLElement {
     this._setPending("temp", next, 5000);
     this._render(true);
     window.clearTimeout(this._tempCommitTimer);
-    this._tempCommitTimer = window.setTimeout(() => this._commitTemp(), 350);
+    this._tempCommitTimer = window.setTimeout(() => {
+      if (!this._stepHeld) this._commitTemp();
+    }, 350);
   }
 
   _commitTemp() {
     window.clearTimeout(this._tempCommitTimer);
     this._tempCommitTimer = null;
-    const climate = this._lastModel?.climate;
+    const m = this._lastModel;
     const value = this._getPending("temp");
-    if (value === null || !climate) return;
-    this._setPending("temp", value, 5000);
-    this._call("climate", "set_temperature", { entity_id: climate.entity_id, temperature: value });
+    if (value === null || !m) return;
+    if (m.link?.ok) {
+      this._setPending("temp", value, 5000);
+      this._call("input_number", "set_value", { entity_id: m.link.tgt.entity_id, value });
+    } else if (m.climate) {
+      this._setPending("temp", value, 5000);
+      this._call("climate", "set_temperature", { entity_id: m.climate.entity_id, temperature: value });
+    }
   }
 
   _selectMode(modeKey) {
@@ -2535,6 +3046,9 @@ class LibreveeHeaterCard extends HTMLElement {
     if (!this._hass || !m || !m.online || !m.climate) return;
     if (m.inhibited && modeKey !== "fan") return;
     if (m.powerOn && m.activeMode === modeKey) return;
+    // A thermostat decides when the heater runs; a level is only chosen while it is running
+    // (setting one powers the heater on, which would override Auto, Off or a cool-down).
+    if (m.link && !m.powerOn) return;
 
     const { climate } = m;
     const eid = climate.entity_id;
@@ -2592,10 +3106,7 @@ class LibreveeHeaterCard extends HTMLElement {
         matchOption(swingModes, ["horizontal", "on", "both", "swing"]) ||
         swingModes.find((x) => x !== offOpt) ||
         swingModes[0];
-      this._call("climate", "set_swing_mode", {
-        entity_id: climate.entity_id,
-        swing_mode: swingOn ? offOpt : onOpt,
-      });
+      this._call("climate", "set_swing_mode", { entity_id: climate.entity_id, swing_mode: swingOn ? offOpt : onOpt });
     }
   }
 
@@ -2687,389 +3198,412 @@ class LibreveeHeaterCard extends HTMLElement {
     }
   }
 
+  _applyTimer(minutes) {
+    const m = this._lastModel;
+    const t = m?.timer;
+    if (!this._hass || !t?.usable) return;
+    const next = clamp(Math.round(minutes / t.step) * t.step, t.min, t.max);
+    const u = String(t.unit || "").toLowerCase();
+    const raw = u === "s" || u === "sec" || u === "seconds" ? next * 60 : u === "h" || u === "hr" || u === "hours" ? next / 60 : next;
+    this._setPending("timer", next, 5000);
+    this._render(true);
+    this._call("number", "set_value", { entity_id: m.shutdownTimer.entity_id, value: raw });
+  }
+
   _applyRingVisuals(m) {
     const e = this._els;
-    if (!e) return;
     const on = m.nlOn;
     // Clearly visible even at 10%: brightness maps to 0.4..1 of full glow.
     const factor = on ? clamp(0.4 + (m.nlBriPct / 100) * 0.6, 0.4, 1) : 0;
-    e.stage.style.setProperty("--lv-ring-color", on ? m.nlHex : "#64748b");
+    e.hero.style.setProperty("--lv-ring-color", on ? m.nlHex : "#64748b");
     e.ringBar.setAttribute("opacity", on ? factor.toFixed(2) : "0.3");
     e.ringCore.setAttribute("opacity", on ? (factor * 0.6).toFixed(2) : "0");
     e.ringWash.setAttribute("opacity", on ? (factor * 0.8).toFixed(2) : "0");
     e.ringHalo.setAttribute("opacity", on ? (factor * 0.5).toFixed(2) : "0");
     e.ringFoot.setAttribute("opacity", on ? (factor * 0.9).toFixed(2) : "0");
-    e.stage.style.setProperty("--lv-ring-tint", on ? m.nlHex : "var(--lv-ember)");
-    e.stage.style.setProperty("--lv-ring-stage-alpha", on ? `${Math.round(factor * 18)}%` : "0%");
-    e.stage.dataset.nlEffect = on ? effectKind(m.nlEffect) : "steady";
+    // One ambient loop at a time: the ring's own effect animation only runs when the heater is not
+    // already animating (heat ribbons or airflow).
+    const busy = m.activity === "heating" || m.activity === "fan";
+    e.hero.dataset.nlEffect = on && !busy ? effectKind(m.nlEffect) : "steady";
   }
 
-  _openSheet(section = "all") {
-    this._populateDialog();
-    if (!this._els.dialog.open) {
-      this._els.dialog.showModal();
-    }
-    if (section === "night_light") {
-      const nlEl = this._els.dlgBody.querySelector('[data-section="night_light"]');
-      if (nlEl) nlEl.scrollIntoView({ behavior: "instant", block: "start" });
-    }
-  }
-
-  _populateDialog() {
+  // -------------------------------------------------------------------------------------------- sheets
+  _openSheet(kind, opener) {
+    const e = this._els;
     const m = this._lastModel;
-    if (!m) return;
-    const body = this._els.dlgBody;
-
-    // Keep keyboard focus and scroll position across a rebuild.
-    const prevFocus = this.shadowRoot.activeElement?.dataset?.fk || "";
-    const prevScroll = body.scrollTop;
-    body.innerHTML = "";
-    this._els.dlgTitle.textContent = m.name;
-
-    const addSection = (title, sectionId = "") => {
-      const grp = document.createElement("div");
-      grp.className = "lv-dlg-group";
-      if (sectionId) grp.dataset.section = sectionId;
-      const lbl = document.createElement("div");
-      lbl.className = "lv-dlg-label";
-      lbl.textContent = title;
-      grp.appendChild(lbl);
-      const card = document.createElement("div");
-      card.className = "lv-dlg-card";
-      grp.appendChild(card);
-      body.appendChild(grp);
-      return card;
-    };
-
-    const addToggleRow = (card, label, checked, disabled, onToggle) => {
-      const row = document.createElement("div");
-      row.className = "lv-row";
-      const lbl = document.createElement("span");
-      lbl.className = "lv-row-label";
-      lbl.textContent = label;
-      row.appendChild(lbl);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "lv-switch";
-      btn.dataset.fk = `sw-${label}`;
-      btn.setAttribute("role", "switch");
-      btn.setAttribute("aria-label", label);
-      btn.setAttribute("aria-checked", String(Boolean(checked)));
-      btn.disabled = Boolean(disabled);
-      btn.addEventListener("click", () => {
-        const next = btn.getAttribute("aria-checked") !== "true";
-        btn.setAttribute("aria-checked", String(next));
-        onToggle(next);
-      });
-      row.appendChild(btn);
-      card.appendChild(row);
-    };
-
-    const addStatusRow = (card, label, value, tone = "") => {
-      const row = document.createElement("div");
-      row.className = "lv-row";
-      const l = document.createElement("span");
-      l.className = "lv-row-label";
-      l.textContent = label;
-      const v = document.createElement("span");
-      v.className = "lv-row-val";
-      if (tone) v.dataset.tone = tone;
-      v.textContent = value;
-      row.append(l, v);
-      card.appendChild(row);
-    };
-
-    const switchService = (entity, next) =>
-      this._call("switch", next ? "turn_on" : "turn_off", { entity_id: entity.entity_id });
-    const usable = (ent) => m.online && isUsableState(ent);
-
-    // 1. Night light
-    if (m.hasNightLight) {
-      const nlCard = addSection("Night light", "night_light");
-      addToggleRow(nlCard, "Ambient ring light", m.nlOn, !usable(m.nl), (next) => {
-        this._call("light", next ? "turn_on" : "turn_off", { entity_id: m.nl.entity_id });
-      });
-
-      const sliderWrap = document.createElement("div");
-      sliderWrap.className = "lv-slider-row";
-      const briVal = m.nlOn ? m.nlBriPct : 0;
-      sliderWrap.innerHTML = `
-        <div class="lv-slider-head">
-          <span>Brightness</span>
-          <strong class="lv-bri-label">${briVal}%</strong>
-        </div>
-        <input class="lv-slider lv-bri-slider" data-fk="bri" type="range" min="0" max="100" step="1" value="${briVal}" aria-label="Night light brightness" aria-valuetext="${briVal}%" />
-      `;
-      const slider = sliderWrap.querySelector(".lv-bri-slider");
-      const briLabel = sliderWrap.querySelector(".lv-bri-label");
-      slider.style.setProperty("--lv-fill", `${briVal}%`);
-      slider.style.setProperty("--lv-slider-accent", m.nlOn ? m.nlHex : "var(--lv-ember)");
-      slider.disabled = !usable(m.nl);
-      slider.addEventListener("input", () => {
-        const v = Number(slider.value);
-        briLabel.textContent = `${v}%`;
-        slider.setAttribute("aria-valuetext", `${v}%`);
-        slider.style.setProperty("--lv-fill", `${v}%`);
-        this._setNightLightBrightness(v, false);
-      });
-      slider.addEventListener("change", () => {
-        this._setNightLightBrightness(Number(slider.value), true);
-      });
-      nlCard.appendChild(sliderWrap);
-
-      // Presets, effects and colours
-      const nlOk = usable(m.nl);
-      const hasFx = m.nlEffectList.length > 0;
-      const nowKind = effectKind(m.nlEffect);
-      const subLabel = (text) => {
-        const d = document.createElement("div");
-        d.className = "lv-sub-label";
-        d.textContent = text;
-        return d;
-      };
-      const makeChip = (key, label, pressed, onClick, dotCss) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "lv-fx-chip";
-        b.dataset.fk = key;
-        b.setAttribute("aria-pressed", String(pressed));
-        b.disabled = !nlOk;
-        if (dotCss) {
-          const d = document.createElement("span");
-          d.className = "lv-fx-dot";
-          d.style.background = dotCss;
-          d.setAttribute("aria-hidden", "true");
-          b.appendChild(d);
-        }
-        b.appendChild(document.createTextNode(label));
-        b.addEventListener("click", onClick);
-        return b;
-      };
-      const makeBlock = (title, groupLabel) => {
-        const block = document.createElement("div");
-        block.className = "lv-fx-block";
-        block.appendChild(subLabel(title));
-        const row = document.createElement("div");
-        row.className = "lv-fx-row";
-        row.setAttribute("role", "group");
-        row.setAttribute("aria-label", groupLabel);
-        block.appendChild(row);
-        nlCard.appendChild(block);
-        return row;
-      };
-
-      const scenes = NIGHT_LIGHT_SCENES.filter(
-        (s) => s.rgb || (s.effect && this._matchEffect(m.nlEffectList, s.effect))
-      );
-      if (scenes.length) {
-        const row = makeBlock("Presets", "Night light presets");
-        const cur = hexToRgb(m.nlHex);
-        for (const s of scenes) {
-          const wanted = s.effect ? this._matchEffect(m.nlEffectList, s.effect) : "";
-          const effectOk = wanted ? m.nlEffect.toLowerCase() === wanted.toLowerCase() : nowKind === "steady";
-          const colourOk = wanted || !s.rgb || s.rgb.every((v, i) => Math.abs(v - cur[i]) <= 8);
-          const pressed = m.nlOn && Math.abs(m.nlBriPct - s.pct) <= 3 && effectOk && Boolean(colourOk);
-          const dot = s.rgb
-            ? `rgb(${s.rgb.join(",")})`
-            : "conic-gradient(#ef4444, #eab308, #22c55e, #06b6d4, #6366f1, #ec4899, #ef4444)";
-          row.appendChild(makeChip(`scene-${s.name}`, s.name, pressed, () => this._applyNightLightScene(s), dot));
-        }
-      }
-
-      if (hasFx) {
-        const row = makeBlock("Effect", "Night light effect");
-        for (const eff of m.nlEffectList) {
-          const isNone = eff.toLowerCase() === "none";
-          const pressed = isNone ? nowKind === "steady" : eff.toLowerCase() === m.nlEffect.toLowerCase();
-          row.appendChild(makeChip(`fx-${eff}`, sentenceCase(eff), pressed, () => this._setNightLightEffect(eff)));
-        }
-      }
-
-      nlCard.appendChild(subLabel("Colour"));
-
-      const swatchRow = document.createElement("div");
-      swatchRow.className = "lv-swatches";
-      for (const preset of NIGHT_LIGHT_PRESETS) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "lv-swatch-btn";
-        b.dataset.fk = `color-${preset.name}`;
-        b.style.background = preset.hex;
-        b.title = preset.name;
-        b.setAttribute("aria-label", preset.name);
-        const selected = m.nlOn && m.nlHex.toLowerCase() === preset.hex.toLowerCase();
-        b.dataset.selected = String(selected);
-        b.setAttribute("aria-pressed", String(selected));
-        b.disabled = !usable(m.nl);
-        b.addEventListener("click", () => {
-          swatchRow.querySelectorAll(".lv-swatch-btn").forEach((el) => {
-            const on = el === b;
-            el.dataset.selected = String(on);
-            el.setAttribute("aria-pressed", String(on));
-          });
-          slider.style.setProperty("--lv-slider-accent", preset.hex);
-          this._setNightLightColor(preset.rgb);
-        });
-        swatchRow.appendChild(b);
-      }
-
-      const customWrap = document.createElement("label");
-      customWrap.className = "lv-color-picker-wrap";
-      customWrap.title = "Custom color";
-      const colorInp = document.createElement("input");
-      colorInp.className = "lv-color-input";
-      colorInp.dataset.fk = "color-custom";
-      colorInp.type = "color";
-      colorInp.value = m.nlHex;
-      colorInp.setAttribute("aria-label", "Custom night light color");
-      colorInp.disabled = !usable(m.nl);
-      colorInp.addEventListener("change", () => {
-        slider.style.setProperty("--lv-slider-accent", colorInp.value);
-        swatchRow.querySelectorAll(".lv-swatch-btn").forEach((el) => {
-          el.dataset.selected = "false";
-          el.setAttribute("aria-pressed", "false");
-        });
-        this._setNightLightColor(hexToRgb(colorInp.value));
-      });
-      const dot = document.createElement("span");
-      dot.className = "lv-color-picker-dot";
-      customWrap.append(colorInp, dot);
-      swatchRow.appendChild(customWrap);
-      nlCard.appendChild(swatchRow);
+    if (!m || !e) return;
+    if (e.dialog.open && this._sheet?.kind === kind) return;
+    this._sheetOpener = opener || this._sheetOpener;
+    this._mountSheet(kind, m);
+    if (!e.dialog.open) {
+      e.dialog.removeAttribute("data-closing");
+      e.dialog.showModal();
     }
+  }
 
-    // 2. Controls
-    const hasControls =
-      m.hasSwing ||
-      m.hasChildLock ||
-      m.displaySleep ||
-      m.autoStop ||
-      m.shutdownTimer ||
-      (m.cutoffRemaining && isUsableState(m.cutoffRemaining));
-    if (hasControls) {
-      const ctrlCard = addSection("Controls", "controls");
+  _mountSheet(kind, m) {
+    const e = this._els;
+    const build = { night: () => this._nightSheet(m), timer: () => this._timerSheet(m), gear: () => this._gearSheet(m) }[kind];
+    const sheet = build();
+    sheet.kind = kind;
+    this._sheet = sheet;
+    e.dialog.dataset.kind = kind;
+    e.sheetTitle.textContent = sheet.title;
+    e.sheetBody.replaceChildren(...sheet.nodes);
+    sheet.update(m);
+  }
 
-      if (m.hasSwing) {
-        addToggleRow(ctrlCard, "Oscillation", m.swingOn, !m.online, () => this._toggleSwing());
-      }
-      if (m.hasChildLock) {
-        addToggleRow(ctrlCard, "Child lock", m.childLockOn, !usable(m.lockSw), () => this._toggleChildLock());
-      }
-      if (m.displaySleep) {
-        addToggleRow(ctrlCard, "Display sleep", m.displaySleep.state === "on", !usable(m.displaySleep), (next) =>
-          switchService(m.displaySleep, next)
-        );
-      }
-      if (m.autoStop) {
-        addToggleRow(ctrlCard, "Auto-stop at target", m.autoStop.state === "on", !usable(m.autoStop), (next) =>
-          switchService(m.autoStop, next)
-        );
-      }
-      if (m.shutdownTimer) {
-        const st = m.shutdownTimer;
-        const unitStr = String(st.attributes?.unit_of_measurement || "").toLowerCase();
-        const inMinutes = !["s", "sec", "seconds", "h", "hr", "hours"].includes(unitStr);
-        const min = toNum(st.attributes?.min) ?? 0;
-        const max = toNum(st.attributes?.max) ?? 1440;
-        const rawStep = toNum(st.attributes?.step) ?? 1;
-        const step = inMinutes ? Math.max(rawStep, 15) : rawStep;
-        const pendTimer = this._getPending("timer");
-        const liveTimer = toNum(st.state) ?? 0;
-        if (pendTimer !== null && pendTimer === liveTimer) this._clearPending("timer");
-        const cur = this._getPending("timer") ?? liveTimer;
-        const fill = (v) => (max > min ? clamp(((v - min) / (max - min)) * 100, 0, 100) : 0);
-        const label = (v) => formatDurationMinutes(v, st.attributes?.unit_of_measurement);
-
-        const timerWrap = document.createElement("div");
-        timerWrap.className = "lv-slider-row";
-        timerWrap.innerHTML = `
-          <div class="lv-slider-head">
-            <span>Shutdown timer</span>
-            <strong class="lv-timer-val">${escapeHtml(label(cur))}</strong>
-          </div>
-          <input class="lv-slider lv-timer-slider" data-fk="timer" type="range" min="${min}" max="${max}" step="${step}" value="${cur}" aria-label="Shutdown timer" aria-valuetext="${escapeHtml(label(cur))}" />
-          <div class="lv-timer-controls">
-            <button type="button" class="lv-mini-btn lv-t-off" data-fk="t-off">Off</button>
-            <button type="button" class="lv-mini-btn lv-t-dec" data-fk="t-dec" aria-label="Decrease shutdown timer">&minus;${escapeHtml(label(step))}</button>
-            <button type="button" class="lv-mini-btn lv-t-inc" data-fk="t-inc" aria-label="Increase shutdown timer">+${escapeHtml(label(step))}</button>
-          </div>
-        `;
-        const tSlider = timerWrap.querySelector(".lv-timer-slider");
-        const tVal = timerWrap.querySelector(".lv-timer-val");
-        const timerOk = usable(st);
-        tSlider.style.setProperty("--lv-fill", `${fill(cur)}%`);
-        tSlider.disabled = !timerOk;
-        timerWrap.querySelectorAll(".lv-mini-btn").forEach((b) => (b.disabled = !timerOk));
-
-        const applyTimer = (val, send) => {
-          const next = clamp(Math.round(val / step) * step, min, max);
-          tSlider.value = String(next);
-          tSlider.style.setProperty("--lv-fill", `${fill(next)}%`);
-          tSlider.setAttribute("aria-valuetext", label(next));
-          tVal.textContent = label(next);
-          if (send) {
-            this._setPending("timer", next, 5000);
-            this._call("number", "set_value", { entity_id: st.entity_id, value: next });
-          }
-        };
-
-        tSlider.addEventListener("input", () => applyTimer(Number(tSlider.value), false));
-        tSlider.addEventListener("change", () => applyTimer(Number(tSlider.value), true));
-        timerWrap.querySelector(".lv-t-off").addEventListener("click", () => applyTimer(0, true));
-        timerWrap
-          .querySelector(".lv-t-dec")
-          .addEventListener("click", () => applyTimer(Number(tSlider.value) - step, true));
-        timerWrap
-          .querySelector(".lv-t-inc")
-          .addEventListener("click", () => applyTimer(Number(tSlider.value) + step, true));
-        ctrlCard.appendChild(timerWrap);
-      }
-      if (m.cutoffRemaining && isUsableState(m.cutoffRemaining)) {
-        addStatusRow(
-          ctrlCard,
-          "24-hour cutoff remaining",
-          formatDurationMinutes(m.cutoffRemaining.state, m.cutoffRemaining.attributes?.unit_of_measurement)
-        );
-      }
+  _closeSheet() {
+    const d = this._els.dialog;
+    if (!d.open || d.dataset.closing === "true") return;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (reduce) {
+      d.close();
+      return;
     }
+    d.dataset.closing = "true";
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      d.removeAttribute("data-closing");
+      if (d.open) d.close();
+    };
+    d.addEventListener("animationend", (ev) => ev.target === d && finish(), { once: true });
+    window.setTimeout(finish, 260);
+  }
 
-    // 3. Safety and diagnostics
-    const diagCard = addSection("Safety and diagnostics", "diagnostics");
-    addStatusRow(
-      diagCard,
-      m.connBin?.entity_id?.includes("mcu") ? "Controller link" : "Connection",
-      m.online ? "Connected" : "Offline",
-      m.online ? "ok" : "fault"
-    );
+  // Which optional parts a sheet has. When this changes the sheet is rebuilt; otherwise it is updated in place.
+  _sheetSig(kind, m) {
+    if (kind === "night") {
+      return [m.hasNightLight, m.nlEffectList.join(",")].join("|");
+    }
+    if (kind === "timer") {
+      return [Boolean(m.timer), m.timer?.min, m.timer?.max, m.timer?.step].join("|");
+    }
+    const has = (r) => Boolean(this._map[r]);
+    return [
+      m.displaySleep ? 1 : 0,
+      m.autoStop ? 1 : 0,
+      m.hasClimate ? 1 : 0,
+      m.link ? 1 : 0,
+      m.link ? JSON.stringify(m.link.cfg) : "",
+      SAFETY_ROWS.map((s) => (has(s.role) ? 1 : 0)).join(""),
+      has("autoShutdown24h") ? 1 : 0,
+      m.cutoffRemaining ? 1 : 0,
+      m.firmware ? 1 : 0,
+      has("displayActive") ? 1 : 0,
+    ].join("|");
+  }
 
-    const safetyChecks = [
-      ["Overheat", "overheat", "Triggered", "fault"],
-      ["Tip-over", "tipOver", "Tipped", "fault"],
-      ["Temperature sensor", "tempSensorFault", "Fault", "fault"],
-      ["Safety guard", "safetyGuard", "Active", "fault"],
-      ["Control inhibited", "controlInhibited", "Inhibited", "fault"],
-      ["24-hour auto-shutdown", "autoShutdown24h", "Active", "amber"],
+  _switchRow(name, sub, onClick) {
+    const sw = h("button", { type: "button", class: "lv-switch", role: "switch", "aria-checked": "false", "aria-label": name, onclick: onClick });
+    const subEl = h("span", { class: "lv-srow-sub", text: sub || "" });
+    if (!sub) subEl.hidden = true;
+    const row = h("div", { class: "lv-srow" }, h("span", { class: "lv-srow-text" }, h("span", { class: "lv-srow-name", text: name }), subEl), sw);
+    return { row, sw, sub: subEl };
+  }
+
+  _valueRow(name, sub) {
+    const val = h("span", { class: "lv-srow-val" });
+    const subEl = h("span", { class: "lv-srow-sub", text: sub || "" });
+    if (!sub) subEl.hidden = true;
+    const row = h("div", { class: "lv-srow" }, h("span", { class: "lv-srow-text" }, h("span", { class: "lv-srow-name", text: name }), subEl), val);
+    return {
+      row,
+      set: (text, tone) => {
+        setText(val, text);
+        if (tone) val.dataset.tone = tone;
+        else delete val.dataset.tone;
+      },
+    };
+  }
+
+  _group(label, ...cards) {
+    return h("section", { class: "lv-group" }, label ? h("p", { class: "lv-group-label", text: label }) : null, ...cards);
+  }
+
+  _swOn(st, key) {
+    const live = st.state === "on";
+    const pend = this._getPending(key);
+    if (pend !== null && pend === live) this._clearPending(key);
+    return this._getPending(key) ?? live;
+  }
+
+  _nightSheet(m) {
+    const row = this._switchRow("Night light", "", () => this._toggleNightLight());
+    const slider = h("input", { class: "lv-slider", type: "range", min: 1, max: 100, step: 1, "aria-label": "Night light brightness" });
+    const bval = h("strong", { text: "0%" });
+    const fill = () => slider.style.setProperty("--fill", `${((Number(slider.value) - 1) / 99) * 100}%`);
+    const dragStart = () => (this._dragging = true);
+    const dragEnd = () => (this._dragging = false);
+    slider.addEventListener("pointerdown", dragStart);
+    ["pointerup", "pointercancel", "blur", "change"].forEach((t) => slider.addEventListener(t, dragEnd));
+    slider.addEventListener("input", () => {
+      fill();
+      bval.textContent = `${slider.value}%`;
+      this._setNightLightBrightness(Number(slider.value));
+    });
+    const hexOf = (rgb) => rgbToHex(rgb).toLowerCase();
+
+    const sceneBtns = NIGHT_LIGHT_SCENES.filter(
+      (s) => s.rgb || this._matchEffect(m.nlEffectList, s.effect)
+    ).map((scene) => ({
+      scene,
+      el: h("button", { type: "button", class: "lv-chip", "aria-pressed": "false", onclick: () => this._applyNightLightScene(scene), text: scene.name }),
+    }));
+    const effBtns = m.nlEffectList.map((eff) => ({
+      eff,
+      el: h("button", { type: "button", class: "lv-chip", "aria-pressed": "false", onclick: () => this._setNightLightEffect(eff), text: sentenceCase(eff) }),
+    }));
+    const swBtns = NIGHT_LIGHT_PRESETS.map((p) => ({
+      p,
+      el: h("button", {
+        type: "button",
+        class: "lv-swatch-btn",
+        "aria-pressed": "false",
+        "aria-label": p.name,
+        title: p.name,
+        style: `background:${p.hex}`,
+        onclick: () => this._setNightLightColor(p.rgb),
+      }),
+    }));
+    const picker = h("input", { type: "color", "aria-label": "Custom colour" });
+    picker.addEventListener("change", () => this._setNightLightColor(hexToRgb(picker.value)));
+
+    const nodes = [
+      this._group("", h("div", { class: "lv-group-card" }, row.row, h("div", { class: "lv-field" }, h("div", { class: "lv-slider-head" }, h("span", { text: "Brightness" }), bval), slider))),
     ];
-    for (const [label, role, alertWord, tone] of safetyChecks) {
-      const s = this._state(role);
-      if (!isUsableState(s)) continue;
-      const tripped = s.state === "on";
-      addStatusRow(diagCard, label, tripped ? alertWord : "Normal", tripped ? tone : "ok");
+    if (sceneBtns.length) nodes.push(this._group("Scenes", h("div", { class: "lv-chips" }, sceneBtns.map((s) => s.el))));
+    if (effBtns.length) nodes.push(this._group("Effect", h("div", { class: "lv-chips" }, effBtns.map((s) => s.el))));
+    nodes.push(this._group("Colour", h("div", { class: "lv-swatches" }, swBtns.map((s) => s.el), h("span", { class: "lv-picker", title: "Custom colour" }, picker))));
+    const all = [row.sw, slider, picker, ...sceneBtns.map((s) => s.el), ...effBtns.map((s) => s.el), ...swBtns.map((s) => s.el)];
+
+    return {
+      title: "Night light",
+      nodes,
+      sig: this._sheetSig("night", m),
+      update: (mm) => {
+        const usable = mm.online && mm.nlUsable;
+        all.forEach((el) => (el.disabled = !usable));
+        setAttr(row.sw, "aria-checked", mm.nlOn);
+        const steady = effectKind(mm.nlEffect) === "steady";
+        const sub = mm.nlOn ? (steady ? `${mm.nlBriPct}% brightness` : sentenceCase(mm.nlEffect)) : usable ? "Off" : "Unavailable";
+        row.sub.hidden = false;
+        setText(row.sub, sub);
+        if (!this._dragging) {
+          slider.value = String(clamp(mm.nlBriPct || 1, 1, 100));
+          fill();
+          bval.textContent = mm.nlOn ? `${slider.value}%` : "Off";
+        }
+        const cur = (mm.nlEffect || "none").toLowerCase();
+        sceneBtns.forEach(({ scene, el }) => {
+          const on = mm.nlOn && (scene.effect ? cur === scene.effect.toLowerCase() : steady && scene.rgb && hexOf(scene.rgb) === mm.nlHex.toLowerCase() && Math.abs(mm.nlBriPct - scene.pct) <= 2);
+          setAttr(el, "aria-pressed", Boolean(on));
+        });
+        effBtns.forEach(({ eff, el }) => setAttr(el, "aria-pressed", mm.nlOn && cur === eff.toLowerCase()));
+        swBtns.forEach(({ p, el }) => setAttr(el, "aria-pressed", Boolean(mm.nlOn && steady && p.hex.toLowerCase() === mm.nlHex.toLowerCase())));
+        if (this.shadowRoot.activeElement !== picker) picker.value = mm.nlHex.length === 7 ? mm.nlHex : "#f97316";
+      },
+    };
+  }
+
+  _timerSheet(m) {
+    const t = m.timer;
+    const read = h("div", { class: "lv-timer-read" });
+    const sub = h("small");
+    read.append(document.createTextNode(""), sub);
+    const readText = read.firstChild;
+    const durations = [
+      [0, "Off"],
+      [30, "30 min"],
+      [60, "1 h"],
+      [120, "2 h"],
+      [240, "4 h"],
+      [480, "8 h"],
+    ].filter(([v]) => !t || v <= t.max);
+    const chips = durations.map(([v, label]) => ({ v, el: h("button", { type: "button", class: "lv-chip", "aria-pressed": "false", onclick: () => this._applyTimer(v), text: label }) }));
+    const dec = h("button", { type: "button", class: "lv-step-btn", "aria-label": `Take ${t?.step || 15} minutes off`, html: icon("minus", 20) });
+    const inc = h("button", { type: "button", class: "lv-step-btn", "aria-label": `Add ${t?.step || 15} minutes`, html: icon("plus", 20) });
+    const val = h("span", { class: "lv-stepper-val", "aria-live": "polite", "aria-atomic": "true", text: "Off" });
+    dec.addEventListener("click", () => this._applyTimer((this._lastModel?.timer?.minutes || 0) - (t?.step || 15)));
+    inc.addEventListener("click", () => this._applyTimer((this._lastModel?.timer?.minutes || 0) + (t?.step || 15)));
+    const nodes = [
+      this._group("", h("div", { class: "lv-group-card" }, h("div", { class: "lv-field" }, read))),
+      this._group("Turn off after", h("div", { class: "lv-chips" }, chips.map((c) => c.el))),
+      this._group("Fine tune", h("div", { class: "lv-timer-step" }, dec, val, inc)),
+      h("p", { class: "lv-note", text: "The heater counts this down itself and turns off when it reaches zero." }),
+    ];
+    const ctrls = [dec, inc, ...chips.map((c) => c.el)];
+    return {
+      title: "Timer",
+      nodes,
+      sig: this._sheetSig("timer", m),
+      update: (mm) => {
+        const tt = mm.timer;
+        const cur = tt?.minutes || 0;
+        const usable = Boolean(tt?.usable) && mm.online;
+        ctrls.forEach((el) => (el.disabled = !usable));
+        if (tt) {
+          dec.disabled = !usable || cur <= tt.min;
+          inc.disabled = !usable || cur >= tt.max;
+        }
+        readText.textContent = cur > 0 ? `Turns off in ${shortDuration(cur)}` : "No timer set";
+        setText(sub, cur > 0 ? "Counting down on the heater" : "The heater stays on until you turn it off");
+        setText(val, cur > 0 ? shortDuration(cur) : "Off");
+        chips.forEach(({ v, el }) => setAttr(el, "aria-pressed", v === cur));
+      },
+    };
+  }
+
+  _gearSheet(m) {
+    const has = (r) => Boolean(this._map[r]);
+    const nodes = [];
+    const upd = [];
+
+    // Heater settings
+    const settings = [];
+    if (m.displaySleep) {
+      const r = this._switchRow("Display sleep", "Dims the heater's panel when idle", () => {
+        const cur = this._lastModel?.displaySleep;
+        if (!cur) return;
+        const next = !this._swOn(cur, "sw:display");
+        this._setPending("sw:display", next, 4000);
+        this._call("switch", next ? "turn_on" : "turn_off", { entity_id: cur.entity_id });
+        upd.forEach((f) => f(this._lastModel));
+      });
+      settings.push(r.row);
+      upd.push((mm) => {
+        if (!mm.displaySleep) return;
+        r.sw.disabled = !isUsableState(mm.displaySleep);
+        setAttr(r.sw, "aria-checked", this._swOn(mm.displaySleep, "sw:display"));
+      });
+    }
+    if (m.autoStop) {
+      const r = this._switchRow("Auto-stop at target", "The heater stops itself when the room reaches its target", () => {
+        const cur = this._lastModel?.autoStop;
+        if (!cur) return;
+        const next = !this._swOn(cur, "sw:autostop");
+        this._setPending("sw:autostop", next, 4000);
+        this._call("switch", next ? "turn_on" : "turn_off", { entity_id: cur.entity_id });
+        upd.forEach((f) => f(this._lastModel));
+      });
+      settings.push(r.row);
+      upd.push((mm) => {
+        if (!mm.autoStop) return;
+        r.sw.disabled = !isUsableState(mm.autoStop);
+        setAttr(r.sw, "aria-checked", this._swOn(mm.autoStop, "sw:autostop"));
+      });
+    }
+    if (m.hasClimate) {
+      const sel = h("select", { class: "lv-select", "aria-label": "Room temperature sensor" });
+      sel.addEventListener("change", () => this._room.save(sel.value));
+      const note = h("p", { class: "lv-note" });
+      settings.push(h("div", { class: "lv-field" }, h("span", { class: "lv-srow-name", text: "Room sensor" }), sel, note));
+      upd.push(() => {
+        const text = this._room.paint(sel, this._hass, this._map.deviceId, false);
+        setText(note, text);
+        note.dataset.tone = this._room.error ? "fault" : "";
+      });
+    }
+    if (settings.length) nodes.push(this._group("Heater", h("div", { class: "lv-group-card" }, settings)));
+
+    // Limits of the thermostat link
+    if (m.link) {
+      const cfg = m.link.cfg;
+      const items = [];
+      if (cfg.dailyLimit) items.push(["Daily limit", `${fmtHours(cfg.dailyLimit)} h`]);
+      if (cfg.maxRun) items.push(["Longest run", `${fmtHours(cfg.maxRun)} h`]);
+      if (cfg.holdOff) items.push(["Off returns to Auto after", `${fmtHours(cfg.holdOff)} h`]);
+      if (cfg.band !== null) items.push(["Stops above target by", `${fmtHours(cfg.band)}°`]);
+      if (items.length) {
+        const rr = items.map(([n, v]) => {
+          const r = this._valueRow(n);
+          r.set(v);
+          return r.row;
+        });
+        nodes.push(this._group("Thermostat limits", h("div", { class: "lv-group-card" }, rr), h("p", { class: "lv-note", text: "Set in the card's settings. Your automation enforces them." })));
+      }
     }
 
-    const displayBin = this._state("displayActive");
-    if (isUsableState(displayBin)) {
-      addStatusRow(diagCard, "Display panel", displayBin.state === "on" ? "On" : "Off");
+    // Safety
+    const safety = [];
+    for (const s of SAFETY_ROWS) {
+      if (!has(s.role)) continue;
+      const r = this._valueRow(s.name);
+      safety.push(r.row);
+      upd.push(() => {
+        const st = this._state(s.role);
+        if (!st || !isUsableState(st)) r.set("Unknown", "muted");
+        else if (st.state === "on") r.set(s.bad, "fault");
+        else r.set("Normal");
+      });
     }
-    if (isUsableState(m.firmware)) {
-      addStatusRow(diagCard, "Firmware", m.firmware.state);
+    if (has("autoShutdown24h")) {
+      const r = this._valueRow("24-hour auto-shutdown");
+      safety.push(r.row);
+      upd.push(() => {
+        const st = this._state("autoShutdown24h");
+        if (!st || !isUsableState(st)) r.set("Unknown", "muted");
+        else if (st.state === "on") r.set("Heater stopped", "amber");
+        else r.set("Not triggered");
+      });
     }
+    if (m.cutoffRemaining) {
+      const r = this._valueRow("Time to 24-hour cutoff");
+      safety.push(r.row);
+      upd.push((mm) => {
+        const c = mm.cutoffRemaining;
+        if (!c || !isUsableState(c)) r.set("Unknown", "muted");
+        else r.set(shortDuration(minutesOf(c.state, c.attributes?.unit_of_measurement)));
+      });
+    }
+    if (safety.length) nodes.push(this._group("Safety checks", h("div", { class: "lv-group-card" }, safety)));
 
-    body.scrollTop = prevScroll;
-    if (prevFocus) {
-      const again = [...body.querySelectorAll("[data-fk]")].find((n) => n.dataset.fk === prevFocus);
-      if (again && !again.disabled) again.focus({ preventScroll: true });
+    // Connection
+    const conn = [];
+    const link = this._valueRow("Heater link");
+    conn.push(link.row);
+    upd.push((mm) => link.set(mm.online ? "Connected" : "Offline", mm.online ? "" : "fault"));
+    if (has("displayActive")) {
+      const r = this._valueRow("Display panel");
+      conn.push(r.row);
+      upd.push(() => {
+        const st = this._state("displayActive");
+        r.set(!st || !isUsableState(st) ? "Unknown" : st.state === "on" ? "Awake" : "Asleep", !st || !isUsableState(st) ? "muted" : "");
+      });
     }
+    if (m.firmware) {
+      const r = this._valueRow("Firmware");
+      conn.push(r.row);
+      upd.push((mm) => r.set(mm.firmware && isUsableState(mm.firmware) ? String(mm.firmware.state) : "Unknown", mm.firmware && isUsableState(mm.firmware) ? "" : "muted"));
+    }
+    nodes.push(this._group("Connection", h("div", { class: "lv-group-card" }, conn)));
+
+    return {
+      title: "Settings",
+      nodes,
+      sig: this._sheetSig("gear", m),
+      update: (mm) => {
+        if (!mm) return;
+        this._room.sync(this._hass, mm.climate?.entity_id || "");
+        upd.forEach((f) => f(mm));
+      },
+    };
+  }
+
+  // -------------------------------------------------------------------------------------------- render
+  _paintSeg(bar, thumb, btns, selected, tone, opts) {
+    const idx = btns.findIndex((b) => b === selected);
+    thumb.dataset.hidden = String(idx < 0);
+    if (idx >= 0) thumb.style.setProperty("--i", String(idx));
+    thumb.dataset.tone = tone;
+    bar.dataset.dim = String(Boolean(opts?.dim));
+    let tabbable = selected && !selected.disabled ? selected : btns.find((b) => !b.disabled);
+    btns.forEach((b) => {
+      setAttr(b, "aria-checked", b === selected);
+      setAttr(b, "tabindex", b === tabbable ? "0" : "-1");
+    });
   }
 
   _render(force = false) {
@@ -3088,7 +3622,12 @@ class LibreveeHeaterCard extends HTMLElement {
     }
 
     // Nothing the card shows changed? Leave the DOM alone (keeps focus, drags and animations intact).
-    const eids = Object.values(this._map).filter((v) => typeof v === "string" && states[v] !== undefined);
+    const ids = Object.values(this._map).filter((v) => typeof v === "string");
+    if (this._th) {
+      ids.push(this._th.mode, this._th.target);
+      if (this._th.onToday) ids.push(this._th.onToday);
+    }
+    const eids = ids.filter((v) => states[v] !== undefined);
     const refs = eids.map((eid) => states[eid]);
     const dark = Boolean(hass.themes?.darkMode);
     const unit = hass.config?.unit_system?.temperature || "";
@@ -3111,151 +3650,231 @@ class LibreveeHeaterCard extends HTMLElement {
 
     const m = this._collectModel();
     this._lastModel = m;
-    const els = this._els;
+    this._paint(m, dark);
+    this._painted = true;
 
+    // Keep an open sheet live, but never rebuild it under a finger or an open colour picker.
+    const e = this._els;
+    if (this._sheet && e.dialog.open) {
+      if (this._sheetSig(this._sheet.kind, m) !== this._sheet.sig) {
+        if (!this._dragging) this._mountSheet(this._sheet.kind, m);
+      } else {
+        this._sheet.update(m);
+      }
+    }
+  }
+
+  _paint(m, dark) {
+    const e = this._els;
+    const link = m.link;
     this.setAttribute("data-theme", dark ? "dark" : "light");
 
     // Finish styling (default: pearl-white Govee H7131)
     const isBlack = this._config.finish === "black";
-    els.shellBody.setAttribute("fill", isBlack ? "url(#lv-shell-black)" : "url(#lv-shell-white)");
-    els.shellRim.setAttribute(
-      "stroke",
-      isBlack ? "rgba(255,255,255,0.16)" : dark ? "rgba(255,255,255,0.68)" : "rgba(15,23,42,0.16)"
-    );
-    els.bevelLeft.setAttribute("opacity", isBlack ? "0.10" : "0.34");
-    els.bevelRight.setAttribute("opacity", isBlack ? "0.28" : "0.16");
-    els.basePlate.setAttribute("fill", isBlack ? "url(#lv-base-black)" : "url(#lv-base-white)");
-    els.basePlate.setAttribute("stroke", isBlack ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.16)");
+    e.shellBody.setAttribute("fill", isBlack ? "url(#lv-shell-black)" : "url(#lv-shell-white)");
+    e.shellRim.setAttribute("stroke", isBlack ? "rgba(255,255,255,0.16)" : dark ? "rgba(255,255,255,0.68)" : "rgba(15,23,42,0.16)");
+    e.bevelLeft.setAttribute("opacity", isBlack ? "0.10" : "0.34");
+    e.bevelRight.setAttribute("opacity", isBlack ? "0.28" : "0.16");
+    e.basePlate.setAttribute("fill", isBlack ? "url(#lv-base-black)" : "url(#lv-base-white)");
+    e.basePlate.setAttribute("stroke", isBlack ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.16)");
 
-    // Empty state: nothing to control yet
-    els.controls.hidden = m.empty;
-    els.empty.hidden = !m.empty;
-    els.gear.hidden = m.empty;
-    els.roomReadout.hidden = m.empty;
+    e.controls.hidden = m.empty;
+    e.empty.hidden = !m.empty;
+    e.gear.hidden = m.empty;
+    e.read.hidden = m.empty;
 
-    // Stage state and ambient glow
-    els.stage.dataset.activity = m.activity;
-    els.stage.dataset.swing = m.powerOn && m.swingOn ? "on" : "off";
-    els.stage.dataset.fault = String(m.faults.length > 0);
-
-    if (m.activity === "heating") {
-      els.stage.style.setProperty("--lv-stage-tint", "var(--lv-ember)");
-      els.stage.style.setProperty("--lv-stage-alpha", `${Math.round(m.coreIntensity * 22)}%`);
-    } else if (m.activity === "holding") {
-      els.stage.style.setProperty("--lv-stage-tint", "var(--lv-ember)");
-      els.stage.style.setProperty("--lv-stage-alpha", "8%");
-    } else if (m.activity === "fan") {
-      els.stage.style.setProperty("--lv-stage-tint", "var(--primary-text-color)");
-      els.stage.style.setProperty("--lv-stage-alpha", "8%");
-    } else {
-      els.stage.style.setProperty("--lv-stage-alpha", "0%");
-    }
-
-    els.coreGroup.setAttribute("opacity", m.coreIntensity.toFixed(2));
-    els.fanShimmer.setAttribute("opacity", m.activity === "fan" ? "0.92" : "0");
-
+    // Hero
+    e.hero.dataset.activity = m.activity;
+    e.hero.dataset.swing = m.powerOn && m.swingOn ? "on" : "off";
+    e.hero.dataset.fault = String(m.faults.length > 0 && m.online);
+    e.hero.style.setProperty("--lv-heat", m.activity === "heating" ? String(m.coreIntensity) : m.activity === "holding" ? "0.2" : "0");
+    e.coreGroup.setAttribute("opacity", m.coreIntensity.toFixed(2));
+    e.fanShimmer.setAttribute("opacity", m.activity === "fan" ? "0.92" : "0");
     this._applyRingVisuals(m);
 
-    // Control panel: live seven-segment readout, mode marks and status dots
+    // Control panel on the drawing: live seven-segment readout, level marks and status dots
     const shown = m.displayValue === null ? "" : String(clamp(Math.round(m.displayValue), -99, 999));
     const cells = shown.padStart(3, " ");
-    els.segGroup.setAttribute("transform", shown.length <= 2 ? "translate(-5.5 0)" : "translate(0 0)");
-    els.segs.forEach((s) => {
+    e.segGroup.setAttribute("transform", shown.length <= 2 ? "translate(-5.5 0)" : "translate(0 0)");
+    e.segs.forEach((s) => {
       const lit = SEG_MAP[cells[Number(s.dataset.d)]];
       s.dataset.on = String(Boolean(lit && lit.includes(s.dataset.s)));
     });
-    els.marks.forEach((mk) => {
+    e.marks.forEach((mk) => {
       mk.dataset.on = String(m.displayLit && mk.dataset.mk === m.activeMode);
     });
-    els.ledLink.setAttribute("fill", !m.online ? "#f87171" : m.displayLit ? "#34d399" : "#334155");
-    els.ledSwing.setAttribute("fill", m.displayLit && m.swingOn ? "#f8fafc" : "#334155");
-    els.ledLock.setAttribute("fill", m.displayLit && m.childLockOn ? "#f59e0b" : "#334155");
+    e.ledLink.setAttribute("fill", !m.online ? "#f87171" : m.displayLit ? "#34d399" : "#334155");
+    e.ledSwing.setAttribute("fill", m.displayLit && m.swingOn ? "#f8fafc" : "#334155");
+    e.ledLock.setAttribute("fill", m.displayLit && m.childLockOn ? "#f59e0b" : "#334155");
 
-    // Alert badge on the hero: faults first, then notices
-    const alertText = m.faults[0] || m.notices[0] || "";
-    els.faultBadge.hidden = !alertText || !m.online;
-    els.faultBadge.dataset.tone = m.faults.length ? "fault" : "notice";
-    els.faultText.textContent = alertText;
-
-    // Header
-    els.title.textContent = m.name;
-    els.dot.dataset.tone = m.dotTone;
-    els.subtext.textContent = m.subtitle;
-    const roomText =
-      m.online && m.roomTemp !== null ? `${m.roomTemp.toFixed(m.isCelsius ? 1 : 0)}°` : "--°";
-    els.roomTemp.textContent = roomText;
-    const roomWord = m.roomSource === "room" ? "Room" : "Heater";
-    els.roomCaption.textContent = roomWord;
-    els.roomReadout.setAttribute(
+    // Room numeral and caption
+    const roomShown = m.online && m.roomTemp !== null;
+    const roomText = roomShown ? m.roomTemp.toFixed(m.isCelsius ? 1 : 0) : "--";
+    if (setText(e.roomNum, roomText) && this._painted && roomShown) this._tick(e.roomNum);
+    const roomWord = m.roomSource === "room" ? "Room now" : "At the heater";
+    const target = m.targetTemp;
+    const heatingTo =
+      m.activity === "heating" && target !== null && m.online
+        ? `, heating to ${this._formatTemp(target, m.tempStep)}°`
+        : "";
+    setText(e.roomCap, m.online ? `${roomWord}${heatingTo}` : "Heater offline");
+    setAttr(
+      e.read,
       "aria-label",
-      m.roomTemp !== null && m.online
-        ? `${roomWord} temperature ${roomText} ${m.unit}. Show history`
-        : `${roomWord} temperature unavailable`
+      roomShown ? `${roomWord} ${roomText} ${m.unit}. Show history` : "Room temperature unavailable"
     );
 
-    // Power button: turning off is always allowed; turning on is blocked by a safety fault
-    els.powerBtn.dataset.state = !m.powerOn ? "off" : m.activity === "fan" ? "fan" : "heating";
-    els.powerBtn.disabled = !m.online || m.empty || (!m.powerOn && m.inhibited);
-    els.powerBtn.setAttribute("aria-pressed", String(m.powerOn));
-    els.powerBtn.setAttribute("aria-label", m.powerOn ? "Turn heater off" : "Turn heater on");
-    els.powerBtn.title = m.powerOn ? "Turn off" : m.inhibited ? "Blocked by a safety fault" : "Turn on";
-
-    // Target temperature stepper
-    const canSetTemp = m.online && m.hasClimate && m.activeMode !== "fan" && !m.inhibited;
-    els.stepper.dataset.dim = String(!m.powerOn || m.activeMode === "fan" || !m.online);
-    els.targetVal.textContent =
-      m.activeMode === "fan"
-        ? "Fan"
-        : m.targetTemp !== null && m.online
-          ? `${this._formatTemp(m.targetTemp, m.tempStep)}°`
-          : "--°";
-    els.targetLbl.textContent =
-      m.activeMode === "fan" ? "No heat" : m.activity === "holding" ? "Holding" : `Target ${m.unit}`;
-    els.stepDown.disabled = !canSetTemp || (m.targetTemp !== null && m.targetTemp <= m.minTemp);
-    els.stepUp.disabled = !canSetTemp || (m.targetTemp !== null && m.targetTemp >= m.maxTemp);
-
-    // Mode selector: with a safety fault only fan-only stays available
-    els.modes.hidden = !m.hasClimate;
-    els.modeBtns.forEach((btn) => {
-      const k = btn.dataset.mode;
-      const isActive = m.powerOn && m.activeMode === k;
-      btn.dataset.active = isActive ? (k === "fan" ? "neutral" : "ember") : "idle";
-      btn.setAttribute("aria-pressed", String(isActive));
-      btn.disabled = !m.online || !m.hasClimate || (m.inhibited && k !== "fan");
-    });
-
-    // Quick chips
-    els.swingChip.hidden = !m.hasSwing;
-    els.swingChip.dataset.active = m.swingOn ? "ember" : "idle";
-    els.swingChip.setAttribute("aria-pressed", String(m.swingOn));
-    els.swingChip.disabled = !m.online;
-
-    els.nlGroup.hidden = !m.hasNightLight;
-    els.nlGroup.dataset.active = String(m.nlOn);
-    els.nlDot.style.background = m.nlOn ? m.nlHex : "transparent";
-    els.nlToggle.title =
-      m.nlOn && effectKind(m.nlEffect) !== "steady" ? `Night light: ${sentenceCase(m.nlEffect)}` : "Night light";
-    els.nlToggle.setAttribute("aria-pressed", String(m.nlOn));
-    els.nlToggle.disabled = !m.online || !m.nlUsable;
-    els.nlTune.disabled = !m.online || !m.nlUsable;
-
-    els.lockChip.hidden = !m.hasChildLock;
-    els.lockChip.dataset.active = m.childLockOn ? "amber" : "idle";
-    els.lockChip.setAttribute("aria-pressed", String(m.childLockOn));
-    els.lockChip.disabled = !m.online;
-
-    const timerVal = toNum(m.shutdownTimer?.state);
-    const timerActive = timerVal !== null && timerVal > 0;
-    const hasAlert = m.faults.length > 0 || m.notices.length > 0;
-    els.morePip.hidden = !hasAlert;
-    els.moreChip.dataset.active = m.faults.length ? "fault" : m.notices.length || timerActive ? "amber" : "idle";
-
-    // Keep an open sheet live, but never rebuild it under a finger or an open colour picker.
-    if (els.dialog.open) {
-      const a = this.shadowRoot.activeElement;
-      const pickerOpen = a?.tagName === "INPUT" && a.type === "color";
-      if (!this._dlgDown && !pickerOpen) this._populateDialog();
+    // Banner: faults first, then notices, then offline
+    let ban = null;
+    if (m.online && m.faults.length) {
+      ban = {
+        tone: "fault",
+        main: m.faults[0],
+        sub: m.faults.length > 1 ? `Plus ${m.faults.length - 1} more, see settings` : "Heating is blocked until it clears",
+      };
+    } else if (m.online && m.notices.length) {
+      ban = { tone: "notice", main: m.notices[0], sub: "Turn it on again to keep heating" };
+    } else if (!m.online && !m.empty) {
+      ban = { tone: "offline", main: "Heater offline", sub: "Can't reach it. Controls are paused" };
     }
+    e.banner.hidden = !ban;
+    e.hero.dataset.banner = String(Boolean(ban));
+    if (ban) {
+      e.banner.dataset.tone = ban.tone;
+      setText(e.bannerMain, ban.main);
+      setText(e.bannerSub, ban.sub);
+      e.bannerSub.hidden = !ban.sub;
+    }
+
+    // Title and status
+    setText(e.title, m.name);
+    const st = m.status;
+    if (e.dot.dataset.tone !== st.tone) {
+      e.dot.dataset.tone = st.tone;
+      if (this._painted) {
+        e.dot.dataset.pulse = "0";
+        void e.dot.offsetWidth;
+        e.dot.dataset.pulse = "1";
+        e.dot.addEventListener("animationend", () => (e.dot.dataset.pulse = "0"), { once: true });
+      }
+    }
+    setText(e.status, st.text);
+
+    // Run mode (linked) or the plain power row
+    const linked = Boolean(link);
+    e.run.hidden = !linked;
+    e.power.hidden = linked || m.empty;
+    if (linked) {
+      const runOn = link.ok ? link.runMode : "";
+      e.runBtns.forEach((b) => {
+        const k = b.dataset.run;
+        const label = RUN_MODES.find((x) => x.toLowerCase() === k);
+        b.disabled = !link.ok || !link.optionsOk[label] || (label === "On" && (m.inhibited || !m.online));
+      });
+      const sel = e.runBtns.find((b) => b.dataset.run === runOn.toLowerCase());
+      this._paintSeg(e.run, e.runThumb, e.runBtns, sel, runOn === "Off" ? "neutral" : "ember", { dim: !link.ok });
+      e.run.style.setProperty("--n", "3");
+    } else {
+      e.power.dataset.on = String(m.powerOn);
+      setAttr(e.powerSw, "aria-checked", m.powerOn);
+      e.powerSw.disabled = !m.online || m.empty || (!m.powerOn && m.inhibited);
+      setText(
+        e.powerSub,
+        m.cooldown
+          ? "Cooling down"
+          : !m.powerOn
+            ? "Off"
+            : m.activity === "fan"
+              ? "Fan only"
+              : m.activity === "holding"
+                ? "Holding"
+                : "Heating"
+      );
+      e.powerSw.title = m.powerOn ? "Turn off" : m.inhibited ? "Blocked by a safety fault" : "Turn on";
+    }
+
+    // Keep-room-at stepper
+    const canStep = linked ? link.ok && m.online && !m.inhibited : m.online && m.hasClimate && m.activeMode !== "fan" && !m.inhibited;
+    e.temp.hidden = linked ? false : !m.hasClimate;
+    setText(e.tempName, linked ? "Keep room at" : "Target");
+    let sub;
+    const fmt = (v) => `${this._formatTemp(v, m.tempStep)}°`;
+    if (linked) {
+      if (!link.ok) sub = "Thermostat unavailable";
+      else if (link.runMode === "Auto" && m.targetTemp !== null) {
+        const band = link.cfg.band;
+        sub = band ? `Holds ${fmt(m.targetTemp)} to ${fmt(m.targetTemp + band)}` : `Holds ${fmt(m.targetTemp)}`;
+      } else sub = "Used in Auto";
+    } else {
+      sub = m.activeMode === "fan" ? "Fan only, no heat" : m.activity === "holding" ? "Holding" : "The heater heats up to this";
+    }
+    setText(e.tempSub, sub);
+    const stepText = m.online && m.targetTemp !== null && (linked ? link.ok : m.activeMode !== "fan") ? fmt(m.targetTemp) : m.activeMode === "fan" && !linked ? "Fan" : "--°";
+    if (setText(e.stepVal, stepText) && this._painted && stepText.includes("°")) this._tick(e.stepVal);
+    e.temp.dataset.dim = String(linked ? link.runMode !== "Auto" : !m.powerOn || m.activeMode === "fan" || !m.online);
+    e.stepDown.disabled = !canStep || (m.targetTemp !== null && m.targetTemp <= m.minTemp);
+    e.stepUp.disabled = !canStep || (m.targetTemp !== null && m.targetTemp >= m.maxTemp);
+
+    // Heat level
+    e.levelWrap.hidden = !m.hasClimate;
+    const levelInert = linked && !m.powerOn;
+    e.levelBtns.forEach((b) => {
+      const k = b.dataset.mode;
+      b.disabled = !m.online || !m.hasClimate || (m.inhibited && k !== "fan") || levelInert;
+    });
+    const levelSel = e.levelBtns.find((b) => b.dataset.mode === m.levelKey);
+    this._paintSeg(e.level, e.levelThumb, e.levelBtns, levelSel, m.powerOn && m.activeMode !== "fan" ? "ember" : "neutral", {
+      dim: levelInert || !m.online,
+    });
+    e.level.style.setProperty("--n", "5");
+
+    // On today
+    const limit = link?.cfg.dailyLimit ?? null;
+    const hrs = link?.todayHours ?? null;
+    e.today.hidden = !(link && hrs !== null);
+    if (link && hrs !== null) {
+      const full = limit !== null && hrs >= limit;
+      setText(e.todayVal, limit ? `${fmtHours(hrs)} of ${fmtHours(limit)} h` : `${fmtHours(hrs)} h`);
+      e.bar.hidden = !limit;
+      if (limit) {
+        const p = clamp(hrs / limit, 0, 1);
+        e.barFill.style.setProperty("--p", p.toFixed(3));
+        setAttr(e.bar, "aria-valuenow", Math.round(p * 100));
+      }
+      e.today.dataset.full = String(full);
+      e.todayWarn.hidden = !full;
+      setText(e.todayWarn, "Daily limit reached. Auto stays off until midnight.");
+    }
+
+    // Tiles
+    const tile = (el, visible, on, stateText, disabled) => {
+      el.hidden = !visible;
+      el.dataset.on = String(Boolean(on));
+      const mainBtn = el.querySelector(".lv-tile-main");
+      mainBtn.disabled = Boolean(disabled);
+      if (mainBtn.hasAttribute("aria-pressed")) setAttr(mainBtn, "aria-pressed", Boolean(on));
+      setText(el.querySelector(".lv-tile-state-text"), stateText);
+    };
+    tile(e.tSwing, m.hasSwing, m.swingOn, m.swingOn ? "On" : "Off", !m.online);
+    const nlState = !m.nlUsable ? "Unavailable" : m.nlOn ? (effectKind(m.nlEffect) !== "steady" ? sentenceCase(m.nlEffect) : `On · ${m.nlBriPct}%`) : "Off";
+    tile(e.tNl, m.hasNightLight, m.nlOn, nlState, !m.online || !m.nlUsable);
+    const dotEl = e.tNl.querySelector(".lv-swatch-dot");
+    dotEl.hidden = !m.nlOn;
+    dotEl.style.background = m.nlHex;
+    e.tNl.querySelector(".lv-tile-chev").disabled = !m.online || !m.nlUsable;
+    tile(e.tLock, m.hasChildLock, m.childLockOn, m.childLockOn ? "On" : "Off", !m.online);
+    const tm = m.timer;
+    tile(e.tTimer, Boolean(tm), tm && tm.minutes > 0, tm && tm.minutes > 0 ? `${shortDuration(tm.minutes)} left` : "Off", !m.online || !tm?.usable);
+    const nTiles = [e.tSwing, e.tNl, e.tLock, e.tTimer].filter((t) => !t.hidden).length;
+    e.tiles.hidden = nTiles === 0;
+    e.tiles.dataset.n = String(nTiles);
+  }
+
+  _tick(el) {
+    el.classList.remove("lv-tick");
+    void el.offsetWidth;
+    el.classList.add("lv-tick");
+    el.addEventListener("animationend", () => el.classList.remove("lv-tick"), { once: true });
   }
 }
 
@@ -3265,12 +3884,17 @@ class LibreveeHeaterCardEditor extends HTMLElement {
     this._config = { finish: "white" };
     this._hass = null;
     this._built = false;
-    // The room sensor is a heater setting kept by the Librevee integration, not card config.
-    this._room = { climate: "", info: null, note: "", error: false, busy: false };
+    // Thermostat fields are kept here while half-filled; the card only gets `thermostat:` once
+    // both the run mode and the target are chosen (the card rejects a half-set link).
+    this._draft = {};
+    this._room = new RoomSensorCtl(() => this._render());
   }
 
   setConfig(config) {
     this._config = { finish: "white", ...(config || {}) };
+    const t = this._config.thermostat;
+    if (t && typeof t === "object") this._draft = { ...t };
+    else if (!this._draft.mode && !this._draft.target) this._draft = {};
     this._render();
   }
 
@@ -3281,13 +3905,21 @@ class LibreveeHeaterCardEditor extends HTMLElement {
 
   _emit(next) {
     this._config = next;
-    this.dispatchEvent(
-      new CustomEvent("config-changed", {
-        detail: { config: next },
-        bubbles: true,
-        composed: true,
-      })
-    );
+    this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: next }, bubbles: true, composed: true }));
+  }
+
+  _emitThermostat() {
+    const next = { ...this._config };
+    const d = this._draft;
+    const t = {};
+    for (const k of THERMOSTAT_KEYS) {
+      const v = d[k];
+      if (v !== undefined && v !== null && v !== "") t[k] = v;
+    }
+    if (t.mode && t.target) next.thermostat = t;
+    else delete next.thermostat;
+    this._emit(next);
+    this._render();
   }
 
   _build() {
@@ -3296,32 +3928,41 @@ class LibreveeHeaterCardEditor extends HTMLElement {
 
     const inputStyle =
       "box-sizing:border-box;width:100%;min-height:44px;padding:8px 10px;border-radius:8px;border:1px solid var(--divider-color,rgba(148,163,184,0.3));background:var(--card-background-color,transparent);color:var(--primary-text-color);font:inherit;font-size:13.5px;";
+    const field = (label, control) =>
+      `<label style="display:flex;flex-direction:column;gap:5px;font-size:13px;"><span style="font-weight:500;">${label}</span>${control}</label>`;
+    const numField = (key, label, hint) =>
+      field(label, `<input data-th-num="${key}" type="number" min="0" step="any" inputmode="decimal" placeholder="${hint}" style="${inputStyle}" />`);
 
     this.innerHTML = `
       <div style="display:flex;flex-direction:column;gap:14px;padding:8px 0;">
-        <label style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
-          <span style="font-weight:500;">Heater entity (climate or power switch)</span>
-          <select data-k="entity" style="${inputStyle}"></select>
-        </label>
-
-        <label style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
-          <span style="font-weight:500;">Name (optional)</span>
-          <input data-k="name" type="text" placeholder="Auto from entity" style="${inputStyle}" />
-        </label>
-
-        <label style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
-          <span style="font-weight:500;">Heater finish</span>
-          <select data-k="finish" style="${inputStyle}">
-            <option value="white">White (Govee H7131 pearl)</option>
-            <option value="black">Black (charcoal)</option>
-          </select>
-        </label>
-
+        ${field("Heater entity (climate or power switch)", `<select data-k="entity" style="${inputStyle}"></select>`)}
+        ${field("Name (optional)", `<input data-k="name" type="text" placeholder="Auto from entity" style="${inputStyle}" />`)}
+        ${field(
+          "Heater finish",
+          `<select data-k="finish" style="${inputStyle}"><option value="white">White (Govee H7131 pearl)</option><option value="black">Black (charcoal)</option></select>`
+        )}
         <label style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
           <span style="font-weight:500;">Room temperature sensor</span>
           <select data-room style="${inputStyle}"></select>
           <span data-room-note style="font-size:12px;line-height:1.4;color:var(--secondary-text-color);"></span>
         </label>
+
+        <details data-thermostat style="border:1px solid var(--divider-color,rgba(148,163,184,0.25));border-radius:10px;padding:10px 12px;">
+          <summary style="cursor:pointer;font-size:13px;font-weight:500;">Thermostat link (optional)</summary>
+          <div style="display:flex;flex-direction:column;gap:12px;margin-top:12px;">
+            <span style="font-size:12px;line-height:1.4;color:var(--secondary-text-color);">
+              Add the helpers your heater thermostat automation uses. The card then shows Auto, On and Off, and one
+              "Keep room at" target. Pick both the run mode and the target to turn it on.
+            </span>
+            ${field("Run mode (input_select with Auto, On, Off)", `<select data-th="mode" style="${inputStyle}"></select>`)}
+            ${field("Target temperature (input_number)", `<select data-th="target" style="${inputStyle}"></select>`)}
+            ${field("Hours on today (optional sensor)", `<select data-th="on_today" style="${inputStyle}"></select>`)}
+            ${numField("daily_limit_hours", "Daily limit, hours (optional)", "12")}
+            ${numField("max_run_hours", "Longest run in On, hours (optional)", "3")}
+            ${numField("hold_off_hours", "Off returns to Auto after, hours (optional)", "8")}
+            ${numField("band", "Stops above target by, degrees (optional)", "1")}
+          </div>
+        </details>
 
         <details style="border:1px solid var(--divider-color,rgba(148,163,184,0.25));border-radius:10px;padding:10px 12px;">
           <summary style="cursor:pointer;font-size:13px;font-weight:500;color:var(--secondary-text-color);">
@@ -3367,7 +4008,21 @@ class LibreveeHeaterCardEditor extends HTMLElement {
       });
     });
 
-    this.querySelector("[data-room]").addEventListener("change", (ev) => this._setRoomSensor(ev.target.value));
+    this.querySelector("[data-room]").addEventListener("change", (ev) => this._room.save(ev.target.value));
+
+    this.querySelectorAll("[data-th]").forEach((el) => {
+      el.addEventListener("change", () => {
+        this._draft = { ...this._draft, [el.dataset.th]: el.value };
+        this._emitThermostat();
+      });
+    });
+    this.querySelectorAll("[data-th-num]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const v = el.value.trim();
+        this._draft = { ...this._draft, [el.dataset.thNum]: v === "" ? "" : Number(v) };
+        this._emitThermostat();
+      });
+    });
   }
 
   _render() {
@@ -3375,155 +4030,75 @@ class LibreveeHeaterCardEditor extends HTMLElement {
 
     const states = this._hass?.states || {};
     const allIds = Object.keys(states).sort();
+    const label = (eid) => states[eid]?.attributes?.friendly_name || eid;
 
-    // Populate primary entity picker
     const entitySel = this.querySelector('[data-k="entity"]');
     const primaryCandidates = allIds.filter(
       (eid) => eid.startsWith("climate.") || (eid.startsWith("switch.") && /heater|h7131|govee|librevee/i.test(eid))
     );
     const currentEntity = this._config?.entity || "";
     const options = ["", ...primaryCandidates];
-    if (currentEntity && !options.includes(currentEntity)) {
-      options.push(currentEntity);
-    }
+    if (currentEntity && !options.includes(currentEntity)) options.push(currentEntity);
 
-    const sig = options.join("|");
-    if (entitySel.dataset.sig !== sig) {
-      entitySel.dataset.sig = sig;
-      entitySel.innerHTML = options
-        .map((eid) => {
-          if (!eid) return `<option value="">Auto-detect heater</option>`;
-          const fname = states[eid]?.attributes?.friendly_name;
-          const label = fname ? `${fname} (${eid})` : eid;
-          return `<option value="${escapeHtml(eid)}">${escapeHtml(label)}</option>`;
-        })
-        .join("");
-    }
-    entitySel.value = currentEntity;
+    const fillSelect = (sel, opts, emptyLabel, value) => {
+      const sig = opts.join("|");
+      if (sel.dataset.sig !== sig) {
+        sel.dataset.sig = sig;
+        sel.innerHTML = opts
+          .map((eid) =>
+            eid
+              ? `<option value="${escapeHtml(eid)}">${escapeHtml(label(eid) === eid ? eid : `${label(eid)} (${eid})`)}</option>`
+              : `<option value="">${escapeHtml(emptyLabel)}</option>`
+          )
+          .join("");
+      }
+      sel.value = value;
+    };
+    fillSelect(entitySel, options, "Auto-detect heater", currentEntity);
 
-    // Populate simple inputs
     const nameInp = this.querySelector('[data-k="name"]');
-    if (document.activeElement !== nameInp) {
-      nameInp.value = this._config?.name || "";
+    if (document.activeElement !== nameInp) nameInp.value = this._config?.name || "";
+    this.querySelector('[data-k="finish"]').value = this._config?.finish || "white";
+
+    // Room sensor (a heater setting, saved right away)
+    const hass = this._hass;
+    if (hass) {
+      const map = resolveHeaterEntities(hass, this._config, pickPrimary(hass, this._config));
+      this._room.sync(hass, map.climate || "");
+      const sel = this.querySelector("[data-room]");
+      const note = this.querySelector("[data-room-note]");
+      note.textContent = this._room.paint(sel, hass, map.deviceId, true);
     }
-    const finishSel = this.querySelector('[data-k="finish"]');
-    finishSel.value = this._config?.finish || "white";
 
-    this._renderRoom(states);
+    // Thermostat link
+    const d = this._draft;
+    const ofDomain = (domains, extra) => {
+      const list = allIds.filter((eid) => domains.some((p) => eid.startsWith(`${p}.`)));
+      const out = ["", ...list];
+      if (extra && !out.includes(extra)) out.push(extra);
+      return out;
+    };
+    fillSelect(this.querySelector('[data-th="mode"]'), ofDomain(["input_select"], d.mode), "None", d.mode || "");
+    fillSelect(this.querySelector('[data-th="target"]'), ofDomain(["input_number"], d.target), "None", d.target || "");
+    fillSelect(this.querySelector('[data-th="on_today"]'), ofDomain(["sensor", "input_number"], d.on_today), "None", d.on_today || "");
+    this.querySelectorAll("[data-th-num]").forEach((el) => {
+      if (document.activeElement === el) return;
+      const v = d[el.dataset.thNum];
+      el.value = v === undefined || v === null ? "" : String(v);
+    });
+    const th = this.querySelector("[data-thermostat]");
+    if (!th.dataset.touched && (this._config.thermostat || d.mode || d.target)) th.open = true;
 
-    // Populate override datalists & values
     for (const f of OVERRIDE_FIELDS) {
       const inp = this.querySelector(`[data-override="${f.configKey}"]`);
-      if (inp && document.activeElement !== inp) {
-        inp.value = this._config?.entities?.[f.configKey] || "";
-      }
+      if (inp && document.activeElement !== inp) inp.value = this._config?.entities?.[f.configKey] || "";
       const dl = this.querySelector(`#lv-list-${f.configKey}`);
       if (dl && !dl.dataset.filled && allIds.length > 0) {
         dl.dataset.filled = "1";
-        const matches = allIds.filter((eid) => f.domains.some((d) => eid.startsWith(`${d}.`)));
+        const matches = allIds.filter((eid) => f.domains.some((dom) => eid.startsWith(`${dom}.`)));
         dl.innerHTML = matches.map((eid) => `<option value="${escapeHtml(eid)}"></option>`).join("");
       }
     }
-  }
-
-  // Room temperature sensor: read from and saved to the Librevee integration right away.
-  _renderRoom(states) {
-    const sel = this.querySelector("[data-room]");
-    const note = this.querySelector("[data-room-note]");
-    const hass = this._hass;
-    if (!sel || !note || !hass) return;
-
-    const map = resolveHeaterEntities(hass, this._config, pickPrimary(hass, this._config));
-    const climate = map.climate || "";
-    if (climate !== this._room.climate) {
-      this._room = { climate, info: null, note: "", error: false, busy: false };
-      if (climate) this._loadRoom(climate);
-    }
-    const info = this._room.info;
-    const current = info?.sensor_entity_id || "";
-    const reg = hass.entities || {};
-    const label = (eid) => states[eid]?.attributes?.friendly_name || eid;
-    const candidates = Object.keys(states)
-      .filter(
-        (eid) =>
-          eid.startsWith("sensor.") &&
-          states[eid]?.attributes?.device_class === "temperature" &&
-          !(map.deviceId && reg[eid]?.device_id === map.deviceId)
-      )
-      .sort((a, b) => label(a).localeCompare(label(b)));
-    const options = ["", ...candidates];
-    if (current && !options.includes(current)) options.push(current);
-
-    const sig = options.join("|");
-    if (sel.dataset.sig !== sig) {
-      sel.dataset.sig = sig;
-      sel.innerHTML = options
-        .map((eid) => {
-          if (!eid) return `<option value="">Heater's own sensor</option>`;
-          return `<option value="${escapeHtml(eid)}">${escapeHtml(`${label(eid)} (${eid})`)}</option>`;
-        })
-        .join("");
-    }
-    sel.value = current;
-    sel.disabled = !info || !info.supported || this._room.busy;
-
-    const setting = " This is a heater setting: it applies right away, on every dashboard.";
-    let text;
-    if (!climate) text = "Pick the heater first.";
-    else if (this._room.error) text = this._room.note;
-    else if (!info) text = "Checking the heater…";
-    else if (!info.supported) {
-      text =
-        info.reason === "no_action"
-          ? "The heater is offline, or its ESPHome YAML is older than Librevee 0.3.0 and lacks the set_room_temperature action."
-          : "Only heaters running the Librevee ESPHome firmware can use a room sensor; the stock Govee firmware always uses its own.";
-    } else if (this._room.busy) text = "Saving…";
-    else if (current) {
-      text = `${this._room.note}Auto heats until ${label(current)} reaches the target. If it stops reporting, the heater uses its own sensor.${setting}`;
-    } else {
-      text = `${this._room.note}Auto uses the heater's own sensor, which reads several degrees warmer than the room while heating.${setting}`;
-    }
-    note.textContent = text;
-  }
-
-  async _loadRoom(climate) {
-    try {
-      const info = await this._hass.callWS({ type: "librevee/room_sensor/get", entity_id: climate });
-      if (this._room.climate === climate) this._room.info = info;
-    } catch (_err) {
-      if (this._room.climate === climate) {
-        this._room.error = true;
-        this._room.note = "Needs the Librevee integration (0.3.0 or newer) in Home Assistant.";
-      }
-    }
-    this._render();
-  }
-
-  async _setRoomSensor(value) {
-    const climate = this._room.climate;
-    if (!climate || this._room.busy) return;
-    this._room.busy = true;
-    this._room.error = false;
-    this._room.note = "";
-    this._render();
-    try {
-      const info = await this._hass.callWS({
-        type: "librevee/room_sensor/set",
-        entity_id: climate,
-        sensor_entity_id: value || null,
-      });
-      if (this._room.climate === climate) {
-        this._room.info = info;
-        this._room.note = "Saved. ";
-      }
-    } catch (err) {
-      if (this._room.climate === climate) {
-        this._room.error = true;
-        this._room.note = `Not saved: ${err?.message || err}`;
-      }
-    }
-    this._room.busy = false;
-    this._render();
   }
 }
 

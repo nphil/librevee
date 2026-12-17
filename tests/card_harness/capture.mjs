@@ -52,11 +52,12 @@ async function shot({ name, query, width, vh }) {
   q.set("log", "0");
   const rm = q.get("rm") === "1";
   // A workspace is a dialog sized to the viewport, so those shots keep a fixed viewport; card shots grow to the page.
-  const fixed = Boolean(q.get("ws") || (q.get("tab") && q.get("tab") !== "light"));
+  const fixed = Boolean(q.get("ws") || q.get("sheet") || (q.get("tab") && q.get("tab") !== "light"));
   const startH = vh || (width < 600 ? 844 : 900);
   await send("Emulation.setDeviceMetricsOverride", { width, height: startH, deviceScaleFactor: 1, mobile: width < 600 });
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: rm ? "reduce" : "no-preference" }] });
-  await send("Page.navigate", { url: `${BASE}/tests/card_harness/index.html?${q}` });
+  const page = q.get("card") === "heater" ? "heater.html" : "index.html";
+  await send("Page.navigate", { url: `${BASE}/tests/card_harness/${page}?${q}` });
   for (let i = 0; i < 100; i++) { await sleep(150); if (await ev("document.body && document.body.dataset.ready === '1'")) break; if (i === 99) throw new Error(`${name}: not ready`); }
   await sleep(300);
   const pageH = Number(await ev("Math.ceil(document.body.getBoundingClientRect().bottom)"));
@@ -67,12 +68,62 @@ async function shot({ name, query, width, vh }) {
   const png = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   const file = `${name}.png`;
   writeFileSync(join(OUT, file), Buffer.from(png.data, "base64"));
-  return { name, query: q.toString().replace(/&?log=0/, ""), width, file, viewportHeight: height, capped: !fixed && pageH + 16 > CAP, cards: info.m, errors: info.errors };
+  return { name, query: q.toString().replace(/&?log=0/, ""), width, file, viewportHeight: height, capped: !fixed && pageH + 16 > CAP, cards: [].concat(info.m), errors: info.errors };
 }
 
 const results = [];
 try {
-  if (arg("review", false)) {
+  if (arg("review", false) && arg("card", "") === "heater") {
+    // Heater card review matrix: states, widths, themes, both heaters, with and without the thermostat link, every sheet.
+    const plan = [];
+    const add = (name, query, width, vh) => plan.push({ name, query: `card=heater&${query}`, width, vh });
+    const g = "theme=glass&heater=esphome&link=1";
+    for (const state of ["heating", "idle", "off", "fan", "cooldown", "limit", "unavailable"]) add(`390-glass-${state}`, `${g}&state=${state}`, 390);
+    for (const fault of ["overheat", "tip", "sensor", "guard", "inhibited", "shutdown24", "offline"]) add(`390-glass-fault-${fault}`, `${g}&state=fault&fault=${fault}`, 390);
+    for (const rm of ["Auto", "On", "Off"]) add(`390-glass-run-${rm}`, `${g}&state=heating&runmode=${rm}`, 390);
+    add("390-glass-run-Off-idle", `${g}&state=off&runmode=Off`, 390);
+    for (const state of ["heating", "off", "fan", "cooldown", "fault"]) {
+      add(`390-glass-nolink-${state}`, `theme=glass&heater=esphome&link=0&state=${state}`, 390);
+      add(`390-glass-stock-${state}`, `theme=glass&heater=stock&link=1&state=${state}`, 390);
+      add(`390-glass-stock-nolink-${state}`, `theme=glass&heater=stock&link=0&state=${state}`, 390);
+    }
+    for (const w of [300, 320, 360, 390, 500, 768]) add(`${w}-glass-heating`, `${g}&state=heating`, w);
+    for (const w of [640, 760, 1000]) {
+      add(`wide-${w}-glass-heating`, `${g}&state=heating&w=${w}`, w + 40);
+      add(`wide-${w}-light-fault`, `theme=light&heater=esphome&link=1&state=fault&w=${w}`, w + 40);
+    }
+    add("wide-760-glass-nolink-off", "theme=glass&heater=esphome&link=0&state=off&w=760", 800);
+    for (const th of ["glass", "light", "dark", "contrast"]) {
+      add(`390-${th}-heating`, `theme=${th}&heater=esphome&link=1&state=heating`, 390);
+      add(`390-${th}-off`, `theme=${th}&heater=esphome&link=1&state=off&runmode=Off`, 390);
+      add(`390-${th}-fault`, `theme=${th}&heater=esphome&link=1&state=fault`, 390);
+      add(`390-${th}-limit`, `theme=${th}&heater=esphome&link=1&state=limit`, 390);
+    }
+    add("390-glass-black", `${g}&state=heating&finish=black`, 390);
+    add("390-light-black", "theme=light&heater=esphome&link=1&state=heating&finish=black", 390);
+    for (const sheet of ["night", "timer", "gear"]) {
+      for (const th of ["glass", "light"]) add(`sheet-${sheet}-390-${th}`, `theme=${th}&heater=esphome&link=1&state=heating&sheet=${sheet}`, 390, 844);
+      add(`sheet-${sheet}-768-glass`, `${g}&state=heating&sheet=${sheet}&w=700`, 768, 900);
+      add(`sheet-${sheet}-320-glass`, `${g}&state=heating&sheet=${sheet}`, 320, 700);
+    }
+    add("sheet-gear-390-stock", "theme=glass&heater=stock&link=0&state=heating&sheet=gear", 390, 844);
+    add("sheet-gear-390-fault", `${g}&state=fault&sheet=gear`, 390, 844);
+    add("sheet-night-390-dark", "theme=dark&heater=esphome&link=1&state=heating&sheet=night", 390, 844);
+    add("sheet-gear-390-contrast", "theme=contrast&heater=esphome&link=1&state=heating&sheet=gear", 390, 844);
+    add("long-320", `${g}&state=heating&long=1`, 320);
+    add("long-390-fault", `${g}&state=fault&long=1`, 390);
+    for (const n of [1, 2, 3]) add(`390-glass-tiles-${n}`, `${g}&state=heating&tiles=${n}`, 390);
+    add("390-glass-reduced", `${g}&state=heating&rm=1`, 390);
+    const only = arg("only", "");
+    for (const p of plan) {
+      if (only && !new RegExp(String(only)).test(p.name)) continue;
+      try {
+        const r = await shot(p); results.push(r);
+        console.log(r.name.padEnd(34), r.cards.map((c) => `${c.height}${c.overflowX ? ` OVERFLOW${c.overflowX}` : ""}${c.small.length ? ` small:${c.small.length}` : ""}`).join(" "), r.errors.length ? `ERRORS ${r.errors.length}` : "");
+      } catch (e) { console.log(p.name, "FAILED", e.message); }
+    }
+    writeFileSync(join(OUT, "metrics.json"), JSON.stringify(results, null, 1));
+  } else if (arg("review", false)) {
     // The review matrix: card heights at every width, both lamps and both together, then each workspace on phone and wide.
     const base = "patched=1&state=on&theme=dark";
     const plan = [];
