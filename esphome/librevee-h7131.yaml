@@ -39,6 +39,9 @@ logger:
 api:
   encryption:
     key: !secret api_encryption_key
+  # Never reboot because Home Assistant is unreachable: the default (15 min) restarts the heater
+  # every 15 minutes during an outage, and each restart pauses Auto heat for about a minute.
+  reboot_timeout: 0s
   # Room temperature for Auto mode. The Librevee Home Assistant integration calls this with
   # every new reading of the room sensor chosen in the card settings (in °C; NaN = none).
   actions:
@@ -145,6 +148,10 @@ sensor:
     warnings_raw:
       id: warnings_raw_sensor
       name: "Warnings Bitmask"
+  # Shows unexpected restarts in Home Assistant.
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
 
 binary_sensor:
   - platform: librevee_h7131
