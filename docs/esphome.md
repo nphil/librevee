@@ -16,7 +16,7 @@ This guide walks through compiling [`esphome/librevee-h7131.yaml`](../esphome/li
      name: librevee-h7131
      friendly_name: "Space Heater"
    ```
-   Make sure `wifi_ssid`, `wifi_password` and `api_encryption_key` exist in your ESPHome `secrets.yaml` (generate a key with `openssl rand -base64 32`). The key encrypts both the Home Assistant API and wireless firmware updates, so nobody else on your network can switch the heater on or reflash it. The fallback hotspot is left open on purpose as the emergency way back in.
+   Make sure `wifi_ssid`, `wifi_password` and `api_encryption_key` exist in your ESPHome `secrets.yaml` (generate a key with `openssl rand -base64 32`). The key encrypts both the Home Assistant API and wireless firmware updates, so nobody else on your network can switch the heater on or reflash it. The **H7131** YAML still ships an **open** fallback hotspot (no password) as the emergency way back in; anyone in range can join it and open the captive portal while the heater has lost your Wi-Fi. This is unchanged and flagged: add `password: !secret fallback_ap_password` under `ap:` if you want it protected (the lamp YAMLs already do, see [`devices/esphome-lamps.md`](devices/esphome-lamps.md#boot-guard)).
 4. *(Optional, after install)* To make Auto regulate to a room temperature sensor in Home Assistant instead of the heater's own sensor (which reads several degrees warm while heating), pick it under **Room temperature sensor** in the Librevee card's settings. See [Room temperature sensor](#room-temperature-sensor).
 5. Click **Install -> Manual download** and download **Application Image** (`image_firmware_is.0x00C000.bin`).
    - On LibreTiny `1.14.0` + ESPHome `2026.11.3`, `image_firmware_is.0x00C000.bin` is **already** a complete AmebaZ2 OTA image signed with the public default HMAC-SHA256 key, trailing `sum32` checksum, and a LibreTiny timestamp serial (`> 10030`). Run `tools/prepare_esphome_ota.py` on it to verify all hashes/size/checksum (and extract `md5[8:24]`).
@@ -70,7 +70,7 @@ python3 tools/prepare_esphome_ota.py firmware/H7131_SW1.00.30_LOCAL.bin
 Your heater already polls `http://govee-local.nateshome.net/ota` at boot — no `app.govee.com` override is needed!
 
 1. Temporarily point `govee-local.nateshome.net` to the LAN IP of the machine running the flasher (e.g. `192.168.1.75`) — or stage the image directly via Librevee's `/ota` endpoint.
-2. Start `tools/ota_and_mqtt_server.py` offering `1.00.40` specifically to `1.00.30`:
+2. Start `tools/ota_and_mqtt_server.py` (`--bind-ip` is required: the LAN IPv4 of the machine running it; there is no default) offering `1.00.40` specifically to `1.00.30`:
    ```bash
    python3 tools/ota_and_mqtt_server.py \
      --bind-ip 192.168.1.75 \
