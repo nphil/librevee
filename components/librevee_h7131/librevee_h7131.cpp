@@ -1,4 +1,5 @@
 #include "librevee_h7131.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 #ifdef USE_WIFI
@@ -260,7 +261,7 @@ void LibreveeH7131::flush_tx_queue_(uint32_t now) {
       // Whatever is still unread was sent before this poll, so throw it away: only an
       // answer that arrives from here on may confirm the OFF.
       uint8_t stale;
-      while (this->available() > 0 && this->read_byte(&stale)) {
+      while (this->read_rx_byte_(&stale)) {
       }
       this->reset_rx_();
       this->off_poll_txd_ = true;
@@ -270,12 +271,11 @@ void LibreveeH7131::flush_tx_queue_(uint32_t now) {
     return;
   }
 
-  if (this->tx_count_ == 0) {
+  uint8_t pos = 0;
+  if (!this->tx_pick_(now, &pos)) {
     return;
   }
-  TxFrame frame = this->tx_queue_[this->tx_head_];
-  this->tx_head_ = (this->tx_head_ + 1) % TX_QUEUE_CAPACITY;
-  this->tx_count_--;
+  TxFrame frame = this->tx_take_(pos);
 
   if (frame.cmd == CMD_MODE) {
     this->mode_tx_queued_ = false;
@@ -306,6 +306,7 @@ void LibreveeH7131::flush_tx_queue_(uint32_t now) {
   if (frame.cmd == CMD_POWER) {
     this->power_on_unconfirmed_ = true;
     this->power_on_sent_ms_ = now;
+    this->power_on_ever_sent_ = true;
   } else if (frame.cmd == CMD_AUTO_OUTPUT) {
     this->gear_last_tx_ = arg;
   }
@@ -319,6 +320,45 @@ void LibreveeH7131::flush_tx_queue_(uint32_t now) {
     this->mode_status_seen_ = false;
     this->poll_tx_due_ = true;
   }
+}
+
+// Heartbeat, polls, version query and the Wi-Fi LED never decide anything the user waits
+// for, so a command goes ahead of them (the MCU tolerates seconds without a heartbeat: the
+// stock firmware sends one every 15 s). Order among commands, and among routine frames,
+// is kept. A mode frame is not eligible until MODE_AFTER_ON_MS after an ON frame.
+bool LibreveeH7131::tx_pick_(uint32_t now, uint8_t *pos) const {
+  const bool mode_held = this->power_on_ever_sent_ && now - this->power_on_sent_ms_ < MODE_AFTER_ON_MS;
+  bool have_routine = false;
+  uint8_t routine_pos = 0;
+  for (uint8_t i = 0; i < this->tx_count_; i++) {
+    const uint8_t cmd = this->tx_queue_[(this->tx_head_ + i) % TX_QUEUE_CAPACITY].cmd;
+    if (cmd == CMD_MODE && mode_held) {
+      continue;
+    }
+    const bool routine = cmd == CMD_HEARTBEAT || cmd == CMD_STATUS_POLL || cmd == CMD_TEMP_POLL ||
+                         cmd == CMD_WIFI_LED || cmd == CMD_MCU_VERSION;
+    if (!routine) {
+      *pos = i;
+      return true;
+    }
+    if (!have_routine) {
+      have_routine = true;
+      routine_pos = i;
+    }
+  }
+  *pos = routine_pos;
+  return have_routine;
+}
+
+TxFrame LibreveeH7131::tx_take_(uint8_t pos) {
+  TxFrame frame = this->tx_queue_[(this->tx_head_ + pos) % TX_QUEUE_CAPACITY];
+  for (uint8_t i = pos; i > 0; i--) {  // close the gap: everything ahead of it moves back one slot
+    this->tx_queue_[(this->tx_head_ + i) % TX_QUEUE_CAPACITY] =
+        this->tx_queue_[(this->tx_head_ + i - 1) % TX_QUEUE_CAPACITY];
+  }
+  this->tx_head_ = (this->tx_head_ + 1) % TX_QUEUE_CAPACITY;
+  this->tx_count_--;
+  return frame;
 }
 
 void LibreveeH7131::send_off_now_(uint32_t now) {
@@ -528,6 +568,18 @@ void LibreveeH7131::reset_rx_() {
   this->rx_idx_ = 0;
 }
 
+// One byte from the UART ring. LibreTiny's RingBufferN keeps its element count in a plain
+// int that the RX interrupt increments and read_char() decrements (load, subtract, store)
+// with no lock. An interrupt landing between the load and the store loses its increment, and
+// the reader then stays one byte behind: the last byte of a frame (its checksum) is held
+// back until the next frame starts, so status arrives up to a second late. Masking
+// interrupts for the available()/read_byte() pair makes the decrement atomic. (Lamp fix
+// 8a7ab65; the heater runs at 9600 baud, so it is rarer here, but it is the same driver.)
+bool LibreveeH7131::read_rx_byte_(uint8_t *byte) {
+  InterruptLock lock;
+  return this->available() > 0 && this->read_byte(byte);
+}
+
 void LibreveeH7131::poll_rx_(uint32_t now) {
   if (this->rx_state_ != RX_WAIT_AA && (now - this->rx_last_byte_ms_ > RX_PARTIAL_TIMEOUT_MS)) {
     ESP_LOGW(TAG, "RX partial frame timed out in state %u; resetting parser",
@@ -536,10 +588,7 @@ void LibreveeH7131::poll_rx_(uint32_t now) {
   }
 
   uint8_t byte = 0;
-  while (this->available() > 0) {
-    if (!this->read_byte(&byte)) {
-      break;
-    }
+  while (this->read_rx_byte_(&byte)) {
     this->rx_last_byte_ms_ = now;
 
     switch (this->rx_state_) {
@@ -1360,6 +1409,7 @@ void LibreveeH7131Climate::control(const climate::ClimateCall &call) {
     const float tgt = *call.get_target_temperature();
     this->parent_->set_target_temp_c(tgt, true);
     this->target_temperature = this->parent_->get_target_temp_c();
+    this->target_dirty_ = true;
   }
 
   // Handle horizontal oscillation / swing
@@ -1508,9 +1558,14 @@ void LibreveeH7131Climate::sync_from_hub() {
       (std::isnan(this->target_temperature) != std::isnan(next_tgt)) ||
       (!std::isnan(next_tgt) && std::fabs(this->target_temperature - next_tgt) >= 0.05f);
 
+  // A target the user just set is published even though control() already copied it into
+  // this->target_temperature (so tgt_changed is false): ClimateCall::perform() publishes
+  // nothing, and Home Assistant would otherwise keep showing the old target until some
+  // unrelated value moved (and a restart would restore the old one).
   const bool changed = this->mode != next_mode || this->action != next_action ||
                        !this->fan_mode.has_value() || *this->fan_mode != next_fan ||
-                       this->swing_mode != next_swing || cur_changed || tgt_changed;
+                       this->swing_mode != next_swing || cur_changed || tgt_changed || this->target_dirty_;
+  this->target_dirty_ = false;
 
   this->mode = next_mode;
   this->action = next_action;

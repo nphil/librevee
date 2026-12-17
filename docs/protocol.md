@@ -155,8 +155,9 @@ Used by ESPHome (`components/librevee_h7131`) over `PA14` (TX) / `PA13` (RX) at 
 | **MCU -> Wi-Fi (RX)** | `0xAA` | `0x10` | `cmd` | `len_hi`, `len_lo` (BE16, `<= 20`) | `payload[0..len-1]` | `sum8(bytes[0..4+len])` |
 
 - **Checksum:** 8-bit additive sum `sum(frame[:-1]) & 0xFF` (**not** XOR).
-- **TX pacing:** Minimum **150 ms** spacing between frames; queue capacity 16 frames, one pending frame per command. Power OFF (`01 00`), Auto "stop heating" (`09 00`) and the status polls that verify an OFF or a mode change bypass the queue, in that order, and take the next TX slot.
+- **TX pacing:** Minimum **150 ms** spacing between frames; queue capacity 16 frames, one pending frame per command. Power OFF (`01 00`), Auto "stop heating" (`09 00`) and the status polls that verify an OFF or a mode change bypass the queue, in that order, and take the next TX slot. Within the queue, commands go ahead of routine frames (heartbeat `F0`, polls `F1`/`16`, version `F7`, Wi-Fi LED `F3`), which only wait; order among commands and among routine frames is kept. A mode frame (`02`) is not sent within 300 ms of an ON frame.
 - **RX timeout:** Reset partial frame state machine if idle > **10 s**.
+- **RX buffer:** 9600 baud is 1.04 ms per byte, so the 256-byte default UART ring of LibreTiny holds only ~270 ms of back-to-back frames. The heater build reads it under an `InterruptLock` (the ring's index update is not atomic against the RX interrupt) with a 1024-byte ring (`rx_buffer_size: 1024` plus `-DLT_SERIAL_BUFFER_SIZE=1024`, which sets the Arduino-layer ring; both must be set), so a ~1 s stall of the main loop loses and corrupts nothing.
 
 ### Command Table
 
@@ -214,7 +215,7 @@ Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame
 - An `F1` poll is answered with `F2`, 0.1–1.1 s later. Unsolicited `F2` pushes arrive on changes (for example each minute of the 24 h countdown).
 - Power: `01 01` / `01 00` are echoed within about 0.3 s, and the next status shows the new state. While the heater is off, a status poll is enough to confirm it; no `01 00` is needed.
 - The Auto heat gear (`09`) is accepted and echoed while the heater is off, and **stays latched in the MCU across power off** (`F2[2]` keeps its value). The MCU wakes up in the mode it was last used in. `librevee_h7131` therefore sends `09 00` before every `01 01`, and gives no Auto heat while another mode is requested but not confirmed.
-- A mode frame that arrives while the MCU is still handling a power-on (about 0.2 s) can be ignored: the echo then reports the old mode. The mode retry repairs this within a second.
+- A mode frame that arrives while the MCU is still handling a power-on (about 0.2 s) can be ignored: the echo then reports the old mode. `librevee_h7131` holds the first mode frame back until 300 ms after the ON frame (`MODE_AFTER_ON_MS`), so it lands the first time; the 0.8 s retry stays as a backstop. The simulated MCU is deaf for 250 ms after an ON.
 - After a firmware update of the Wi-Fi module (heater running in Auto when it started), the heater was **off** once the new firmware had booted. Seen once; which side switches it off was not traced. Expect the heater to be off after an update.
 
 ### What the Stock Wi-Fi Firmware Sends (`1.00.29`, disassembly, 2026-12-14)
