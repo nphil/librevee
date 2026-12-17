@@ -80,10 +80,9 @@ class CardContractTest(unittest.TestCase):
         self.assertIn("this._updateBasic()", CARD)  # `_update` hands basic models to their own updater
 
     def test_patch2_custom_firmware_drawer_contract(self) -> None:
-        """Patched controller controls stay inside Routines & lamp settings and stay hidden on stock."""
-        self.assertIn('const CARD_VERSION = "0.6.0";', CARD)
+        """Patched controller controls stay inside the Settings workspace and stay hidden on stock."""
+        self.assertIn('const CARD_VERSION = "1.0.0";', CARD)
         self.assertIn("Boolean(a.controller_patched)", CARD)
-        self.assertIn("isPatched && (hasMic || hasRf)", CARD)
         self.assertIn('_call("librevee", "set_microphone"', CARD)
         self.assertIn("librevee_rf_remote", CARD)
         self.assertIn("Object.hasOwn(RF_KEY_LABELS,", CARD)
@@ -94,7 +93,7 @@ class CardContractTest(unittest.TestCase):
         self.assertIn("this._rtMicOpt = null;", call_block)
         self.assertLess(call_block.index("this._rtMicOpt = null;"), call_block.index("this._render(true);"))
         mic_block = CARD[CARD.index("  async _toggleMic() {") : CARD.index("  _updateMusic(")]
-        self.assertIn("if (this._v) this._updateRoutines(this._v);", mic_block)
+        self.assertIn("if (this._v) this._renderRoutines(this._v);", mic_block)
         self.assertNotIn("fw.micEnabled = !next;", mic_block)
         # Peak marker offset avoids clipping at 100%
         self.assertIn("calc(${pkNum.toFixed(1)}% - ${((2 * pkNum) / 100).toFixed(2)}px)", CARD)
@@ -156,8 +155,8 @@ class CardContractTest(unittest.TestCase):
             self.assertIn(f'["{mode}",', CARD)
         for cue in ("Ultra-slow drift", "Standard", "Fast"):
             self.assertIn(cue, CARD)
-        # Custom firmware drawer on H60B0: pill, button press event, power budget safety note
-        self.assertIn("Custom Uplighter · 2% floor · 5-ch ripple", CARD)
+        # Custom firmware rows on H60B0: pill, button press event, power budget safety note
+        self.assertIn("Custom Uplighter, 2% floor, 5-channel ripple", CARD)
         self.assertIn("librevee_button", CARD)
         self.assertIn("3-zone power budget", CARD)
         self.assertIn("Default 100% (stock 24 W).", CARD)
@@ -211,7 +210,7 @@ class CardContractTest(unittest.TestCase):
         self.assertIn('if (this._layer === "bottom" && kelvin != null)', layer_col_block)
         self.assertIn("this._hdApplyThrottled();", layer_col_block)
         anim_block = CARD[CARD.index("  _animFrame(k) {") : CARD.index("  _editLook(kind, name) {")]
-        self.assertIn("const botWash = wb ? hdWhiteBlendWash(wb.warm, wb.cold) : null;", anim_block)
+        self.assertIn("const botWash = wb ? hdWhiteBlendWash(wb.warm, wb.cold, MODELS[this._model].kelvin) : null;", anim_block)
         self.assertIn("glowB = cssRgb(botWash.rgb, 0.34 * downStrength(botBri));", anim_block)
 
 

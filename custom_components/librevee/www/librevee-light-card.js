@@ -7,8 +7,9 @@
  *     and a white downlight. The lamp lights at most two of the three zones.
  *
  * Design note (Lucent, Operate mode)
- *   - Job: stop opening the Govee app, and make it better. Everything the app did is one tap or two
- *     away: power, colour, zones, scenes, saved looks, music. On top of that, a Studio to compose looks.
+ *   - Job: stop opening the Govee app, and make it better. The card is one screen: header and power,
+ *     the lamp, brightness, zones, colours and a few scenes. Four dock buttons (Scenes, Create, Music,
+ *     Settings) open a workspace for everything bigger.
  *   - Hero: a hardware-authentic SVG of the real lamp that mirrors live state. It sits on a night-room
  *     stage so light reads the same in light and dark themes. Tapping the drawing selects zones and segments.
  *     H60B0: the head is one parametric model (uplGeom, a surface of revolution measured from the
@@ -19,7 +20,7 @@
  *     registered `--ll-glow-a/b` colour properties so it fades smoothly. Off means no cone at all.
  *   - Segment editor (H60B0 Studio): tapping a segment, or the Side layer, eases the camera (520 ms,
  *     instant with reduced motion) to a three-quarter view from 32 degrees where all 8 segments are
- *     tappable (44px+, keyboard focusable, number on focus or selection, "1 is the top · clockwise" cue).
+ *     tappable (44px+, keyboard focusable, number on focus or selection, "1 is the top, clockwise" cue).
  *     It leaves by Done, "Whole lamp", a tap on empty stage, Escape or the device back gesture (a
  *     history entry); never on a timer. A one-time hint is remembered in localStorage
  *     (librevee-seg-hint). Edits are live, so Done only closes.
@@ -28,25 +29,24 @@
  *     tiny boundary ticks beside the pole. A picked zone blooms briefly with a name pill. Hit areas are
  *     invisible; hover (mouse only) brightens the light under it; a thin ring shows for keyboard focus only.
  *     With the side light off the ring editor shows the segments as dark smoky glass.
- *   - Narrow cards (<640 px): when the stage scrolls up under the top bar, a ~96 px mini preview (live
- *     lamp from the same CSS variables, name, state, scene chip) docks there on the theme's card surface
- *     and blur; tapping it scrolls back to the stage. Wide cards keep the stage itself sticky.
+ *   - Workspaces: one permanent <dialog class="ll-ws"> opened with showModal(). On a phone it is a full-screen
+ *     sheet with the real stage node re-parented into a band under the header; wider than 680 px it is a
+ *     centred window with the stage on the left. Opening pushes a history entry (llWs), Escape and the
+ *     back gesture close it, focus returns to the dock button. Sheets (previews, palettes) stack above it.
  *   - One accent (the HA theme's primary colour, with a contrast-picked ink) for selection and primary actions; all other colour comes from the lamp. Surfaces, text, borders, radii and blur come from HA theme variables; the card adds no border or shadow of its own.
- *   - Four tabs keep a phone calm: Light, Explore, Studio, Music. Wide cards put the drawing beside them.
- *     Light reads in the order people use it: brightness, a Scenes rail (Surprise me first, then the
- *     running scene, favourites, recent, a few more; "See all" opens Explore), zones, then colour.
- *   - Explore is a gallery with sources: Govee scenes (catalogue categories, pictures when the
- *     integration provides them), My looks (saved, with rename, replace, delete) and Palettes
- *     (free online colour palettes and gradients, tried live on the lamp with a motion choice, saved as a look).
- *   - Studio is the creator. Every change plays on the lamp at once (the lamp is the preview). H60B0:
- *     pick a layer (ripple, side ring, bottom), colour it, set ripple speed, paint ring segments.
- *     Both lamps: gradients, palette ideas made from your colour, reverse and shift. Then name it
- *     and save. Saved looks can be reopened in Studio and saved again.
- *   - Two paths into Studio. Simple: "Start here" has Surprise me, a mood field, ideas that fit the
- *     day (a holiday that is close, the hour, the season) and colours from a photo. A result lands in
- *     the editor below, already on the lamp, with Save, Try another and Undo. Deep: the manual
- *     editor, folded behind "Build it by hand" (it opens when a segment or zone is tapped in the drawing). Themes (moods, seasons, holidays) are a rail in Explore with matching Govee scenes,
- *     ready-made palettes and "Make me one".
+ *   - The card (depth 0): header with the power button, the stage with one status chip, a fat brightness
+ *     bar that names its target, three zone chips (Uplighter), one colour row (two whites, then colours as
+ *     wide as the card allows, then "+" Adjust), an inline Adjust panel (target, Colour or White, ripple
+ *     speed and motor), a Scenes rail (Surprise me first) and the dock. Wide cards use two columns.
+ *   - Scenes workspace: sources Govee, My looks and Palettes, search, one Play or Preview switch, the
+ *     Try unlocked features and Themes rails, filter chips, a grid that loads more near its end, stars.
+ *   - Create workspace: sub-tabs Ideas, Colours, Motion and Rooms, each shown only when it has content.
+ *     Every change plays on the lamp at once (the lamp is the preview). A sticky footer names and saves
+ *     the look. Saved looks reopen here and can be saved again.
+ *   - Ideas: Surprise me, a mood field, ideas that fit the day and colours from a photo. A result is already
+ *     on the lamp, with Save, Try another and Undo. Themes (moods, seasons, holidays) are a rail in Scenes.
+ *   - Music and Settings workspaces: music mode, styles, sensitivity and the hardware microphone; then flat
+ *     expanding rows for sunrise wake, sleep fade, eye care, power budget, remote and buttons, and About.
  *   - AI is optional. The card asks the integration over WebSocket `librevee/ai/generate` (see
  *     docs/ai-effects.md) with apply: false, mode surprise|theme|prompt, and plays the answer itself
  *     through the same services the editor uses, so it is always editable and undoable. It reads
@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "0.7.0";
+const CARD_VERSION = "1.0.0";
 const CARD_TAG = "librevee-light-card";
 
 const HD_MOTIONS = [
@@ -441,7 +441,7 @@ const ZONES = [
   { key: "side", label: "Side ring", hint: "Glowing ring around the head", sw: "swSide", light: "lSide", rgb: true },
   { key: "bottom", label: "Bottom", hint: "White light towards the floor", sw: "swBottom", light: "lBottom", rgb: false },
 ];
-const ZONE_LABEL = { ripple: "ripple", side: "side ring", bottom: "bottom light" };
+const ZONE_SHORT = { ripple: "Ripple", side: "Ring", bottom: "Bottom" };
 // When all three would be lit, switching on a zone switches this one off (lamp firmware rule).
 const ZONE_LOSER = { ripple: "bottom", side: "bottom", bottom: "ripple" };
 
@@ -491,6 +491,8 @@ const SWATCHES = [
   ["Pink", "#ff4fa3"],
   ["Magenta", "#e83bd2"],
 ];
+// The colour row of the basic card: five picks fit a 320 px card next to the Adjust button.
+const BASIC_COLOURS = ["Red", "Orange", "Yellow", "Green", "Blue"].map((n) => SWATCHES.find((s) => s[0] === n));
 const WHITES = [
   ["Candle", 2200],
   ["Warm", 2700],
@@ -509,12 +511,6 @@ const GRADIENTS = [
   { name: "Candy", stops: ["#ff7ac6", "#ff9bd7", "#b693ff", "#7fd3ff"] },
 ];
 
-const TABS = [
-  { key: "light", label: "Light", icon: "sliders" },
-  { key: "scenes", label: "Explore", icon: "compass" },
-  { key: "studio", label: "Studio", icon: "brush" },
-  { key: "music", label: "Music", icon: "music" },
-];
 
 const ICONS = {
   power: '<path d="M12 3v8M6.4 6.6a8 8 0 1 0 11.2 0"/>',
@@ -783,24 +779,71 @@ function hdGradientCss(stops, smooth, dir = "to right") {
   return `linear-gradient(${dir}, ${entries.map((e) => `${cssRgb(e.color)} ${(e.off * 100).toFixed(2)}%`).join(", ")})`;
 }
 
-// Subtle warm/cool ambient wash colour and normalized strength (0..1) for the Lyra stage.
-function hdWhiteBlendWash(warm, cold) {
+// Ambient wash colour and strength (0..1) for the white-blend pair. The endpoints are the lamp's own warm and
+// cold ends (the same kelvinToRgb the rest of the card uses); the strength follows warm + cold together, so
+// 100/100 reads brighter than 50/50 while 100/0 and 50/50 read alike.
+function hdWhiteBlendWash(warm, cold, range = [2700, 6500]) {
   const w = clamp(Number(warm) || 0, 0, 100);
   const c = clamp(Number(cold) || 0, 0, 100);
   const total = w + c;
   if (total <= 0) return null;
-  const ww = [255, 200, 134];
-  const cw = [214, 234, 255];
+  const ww = kelvinToRgb(range[0]);
+  const cw = kelvinToRgb(range[1]);
   const rw = w / total;
   const rc = c / total;
   return {
-    rgb: [
-      Math.round(ww[0] * rw + cw[0] * rc),
-      Math.round(ww[1] * rw + cw[1] * rc),
-      Math.round(ww[2] * rw + cw[2] * rc),
-    ],
-    strength: clamp(Math.max(w, c) / 100, 0, 1),
+    rgb: [0, 1, 2].map((k) => Math.round(ww[k] * rw + cw[k] * rc)),
+    strength: clamp((total + Math.max(w, c)) / 200, 0, 1),
   };
+}
+
+// The controller's own power limits, ported from the integration (integer maths on 0..255 bytes) so the drawing
+// shows what the lamp will really emit. Caps come first; brightness is applied afterwards by the stage.
+function capPixel(c, cap) {
+  const s = c[0] + c[1] + c[2];
+  return s > cap ? c.map((v) => Math.floor((v * cap) / s)) : c;
+}
+
+// H6072: every pixel at most 490 (r+g+b), then the whole strip is scaled by its total load (pixels plus the
+// warm and cold white drives, given here as percentages).
+function limitH6072(px, wb) {
+  let ww = wb ? Math.min(2399, Math.round(wb.warm * 23.99)) : 0;
+  let cw = wb ? Math.min(2399, Math.round(wb.cold * 23.99)) : 0;
+  if (ww + cw > 3118) {
+    const s = ww + cw;
+    ww = Math.floor((ww * 3118) / s);
+    cw = Math.floor((cw * 3118) / s);
+  }
+  let out = px.map((c) => capPixel(c, 490));
+  if (out.length === 132) {
+    const rgb = out.reduce((t, c) => t + c[0] + c[1] + c[2], 0);
+    const load = Math.floor((rgb * 1024) / (132 * 490)) + Math.floor(((ww + cw) * 1024) / 3118);
+    if (load > 1024) {
+      out = out.map((c) => c.map((v) => Math.floor((v * 1024) / load)));
+      ww = Math.floor((ww * 1024) / load);
+      cw = Math.floor((cw * 1024) / load);
+    }
+  }
+  return { px: out, wb: wb ? { warm: ww / 23.99, cold: cw / 23.99 } : null };
+}
+
+// H60B0: ring pixels at most 150, ripple colour at most 204, then ring, ripple and downlight share the supply
+// (the power budget, 100 to 150 percent of the stock 24 W).
+function limitH60B0(ring, ripple, bottom, budget) {
+  let r = ring.map((c) => capPixel(c, 150));
+  let rp = ripple ? ripple.map((c) => capPixel(c, 204)) : null;
+  const bw = bottom ? Math.min(255, Math.round((bottom.warm + bottom.cold) * 2.55)) : 0;
+  const wRing = Math.floor((r.reduce((t, c) => t + c[0] + c[1] + c[2], 0) * 512) / 1200);
+  const wRip = rp ? Math.floor(((rp[0][0] + rp[0][1] + rp[0][2]) * 512) / 204) : 0;
+  const total = wRing + wRip + Math.floor((bw * 512) / 255);
+  const psu = Math.floor((clamp(budget, 100, 150) * 1024) / 100);
+  let k = 1;
+  if (total > psu) {
+    k = psu / total;
+    r = r.map((c) => c.map((v) => Math.floor(v * k)));
+    if (rp) rp = rp.map((c) => c.map((v) => Math.floor(v * k)));
+  }
+  return { ring: r, ripple: rp, bottom: bottom ? { warm: bottom.warm * k, cold: bottom.cold * k } : null };
 }
 
 function normHdMotion(m) {
@@ -865,30 +908,10 @@ function glowStrength(pct) {
   return 0.16 + 0.84 * Math.pow(clamp(pct, 0, 100) / 100, 0.8);
 }
 
-// The colour of the white downlight at a colour temperature: the point on the Planckian locus
-// (Kim et al. 2002 cubic fit, CIE 1931 xy), adapted to a 5000 K neutral (Bradford) and converted to
-// sRGB, brightest channel at full. So 2700 K reads amber, 4000 K warm white, 5000 K neutral and
-// 6500 K the cool blue-white a daylight bulb looks like next to warm light. The lamp floors at 2700 K.
-const CCT_TO_RGB = [
-  [3.12565, -1.64847, -0.48517],
-  [-0.98688, 1.9382, 0.03507],
-  [0.07051, -0.226, 1.34053],
-];
+// The colour of the white downlight at a colour temperature: the same kelvinToRgb as every other white in
+// the card (it matches Home Assistant's own conversion). The lamp floors at 2700 K.
 function cctTint(kelvin) {
-  const t = clamp(Number(kelvin) || 2700, 2700, 6500);
-  const x = t <= 4000
-    ? -0.2661239e9 / t ** 3 - 0.2343589e6 / t ** 2 + 0.8776956e3 / t + 0.17991
-    : -3.0258469e9 / t ** 3 + 2.1070379e6 / t ** 2 + 0.2226347e3 / t + 0.24039;
-  const y = t <= 4000
-    ? -0.9549476 * x ** 3 - 1.37418593 * x ** 2 + 2.09137015 * x - 0.16748867
-    : 3.081758 * x ** 3 - 5.8733867 * x ** 2 + 3.75112997 * x - 0.37001483;
-  const xyz = [x / y, 1, (1 - x - y) / y];
-  const lin = CCT_TO_RGB.map((row) => Math.max(0, row[0] * xyz[0] + row[1] * xyz[1] + row[2] * xyz[2]));
-  const top = Math.max(...lin);
-  return lin.map((v) => {
-    const c = v / top;
-    return Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055));
-  });
+  return kelvinToRgb(clamp(Number(kelvin) || 2700, 2700, 6500));
 }
 // Downlight opacity: dim at 1%, full at 100% (the other zones keep a higher floor).
 function downStrength(pct) {
@@ -1299,7 +1322,7 @@ function heroUplighter() {
     glass += `<path ${at(`seg${i}`)}/>`;
     // Selection is drawn with light: a soft bloom along the segment's own shape, plus (in the editor) a brighter core.
     sels += `<g class="ll-sel" data-sel="${i}"><path ${at(`sel${i}`)} fill="none" style="stroke:var(--c${i})" stroke-width="7" stroke-linejoin="round" filter="url(#llSelHalo)" opacity=".8"/><path ${at(`sel${i}`)} style="fill:var(--c${i})" filter="url(#llSelHalo)" opacity=".8"/><path class="ll-sel-core" ${at(`sel${i}`)} style="fill:var(--c${i})"/><path class="ll-sel-core" ${at(`sel${i}`)} fill="#fff" opacity=".22"/></g>`;
-    hits += `<g class="ll-segg" data-seg="${i}"><path class="ll-hit" data-act="seg" data-i="${i}" tabindex="0" role="button" aria-label="Side segment ${i + 1}" ${at(`hit${i}`)}/><text class="ll-lbl ll-lbl-c" ${at(`lbl${i}`)}>${i + 1}</text></g>`;
+    hits += `<g class="ll-segg" data-seg="${i}"><path class="ll-hit" data-act="seg" data-i="${i}" tabindex="-1" role="button" aria-label="Side segment ${i + 1}" ${at(`hit${i}`)}/><text class="ll-lbl ll-lbl-c" ${at(`lbl${i}`)}>${i + 1}</text></g>`;
   }
   return `<svg class="ll-art" viewBox="0 0 320 520" role="img" aria-label="Uplighter floor lamp">
   <defs>
@@ -1428,14 +1451,19 @@ function heroUplighter() {
 
 // ---------- reusable controls ----------
 
-function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange, ms = 170 }) {
+function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange, ms = 170, fat = false }) {
   const el = document.createElement("div");
-  el.className = "ll-slider";
-  el.innerHTML = cue
-    ? `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><span class="ll-slider-top-r"><span class="ll-slider-cue"></span><output class="ll-slider-val"></output></span></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`
-    : `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><output class="ll-slider-val"></output></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`;
+  el.className = fat ? "ll-slider ll-fat" : "ll-slider";
+  // The fat bar draws its label and value twice: once in the text colour on the track, once in the ink colour
+  // on the fill, clipped to the fill, so both stay readable at any level.
+  el.innerHTML = fat
+    ? `<div class="ll-fat-base"><span class="ll-fat-l">${esc(label)}</span><output class="ll-slider-val"></output></div><div class="ll-fat-ink" aria-hidden="true"><span class="ll-fat-l">${esc(label)}</span><output class="ll-fat-v"></output></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`
+    : cue
+      ? `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><span class="ll-slider-top-r"><span class="ll-slider-cue"></span><output class="ll-slider-val"></output></span></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`
+      : `<div class="ll-slider-top"><span class="ll-slider-label">${esc(label)}</span><output class="ll-slider-val"></output></div><input type="range" min="${min}" max="${max}" step="${step}" aria-label="${esc(label)}">`;
   const input = el.querySelector("input");
   const out = el.querySelector("output");
+  const out2 = el.querySelector(".ll-fat-v");
   const cueEl = el.querySelector(".ll-slider-cue");
   let fmt = format || ((v) => String(v));
   let cueFn = cue || null;
@@ -1445,8 +1473,11 @@ function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange,
     const lo = Number(input.min);
     const hi = Number(input.max);
     const val = Number(input.value);
-    input.style.setProperty("--fill", `${hi > lo ? ((val - lo) / (hi - lo)) * 100 : 0}%`);
+    const pct = `${hi > lo ? ((val - lo) / (hi - lo)) * 100 : 0}%`;
+    input.style.setProperty("--fill", pct);
+    if (fat) el.style.setProperty("--fill", pct);
     out.textContent = fmt(val);
+    if (out2) out2.textContent = out.textContent;
     if (cueEl && cueFn) cueEl.textContent = cueFn(val);
   };
   const live = throttle((v) => onInput && onInput(v), ms);
@@ -1493,6 +1524,10 @@ function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange,
     format(fn) {
       fmt = fn;
       paint();
+    },
+    label(text) {
+      for (const n of el.querySelectorAll(".ll-fat-l")) n.textContent = text;
+      input.setAttribute("aria-label", text);
     },
   };
 }
@@ -1581,7 +1616,7 @@ function makeMotorControl(cb) {
 const HUE_TRACK = "linear-gradient(to right,#ff0000,#ffff00,#00ff00,#00ffff,#0000ff,#ff00ff,#ff0000)";
 
 // Colour / white picker. Emits cb.color([r,g,b]) or cb.white(kelvin).
-function makePicker(cb) {
+function makePicker(cb, { swatches = true } = {}) {
   const el = document.createElement("div");
   el.className = "ll-picker";
   el.innerHTML = `
@@ -1592,10 +1627,14 @@ function makePicker(cb) {
     <div class="ll-pmode" data-ppanel="color">
       <div class="ll-hue"></div>
       <div class="ll-sat"></div>
-      <div class="ll-swatches" role="group" aria-label="Colours">
+      ${
+        swatches
+          ? `<div class="ll-swatches" role="group" aria-label="Colours">
         ${SWATCHES.map(([n, hx]) => `<button type="button" class="ll-sw" data-hex="${hx}" style="--sw:${hx}" aria-label="${n}" title="${n}"></button>`).join("")}
         <label class="ll-sw ll-sw-custom" title="Pick any colour"><input type="color" aria-label="Pick any colour" value="#ffffff">${icon("plus", 16)}</label>
-      </div>
+      </div>`
+          : ""
+      }
     </div>
     <div class="ll-pmode" data-ppanel="white" hidden>
       <div class="ll-kelvin"></div>
@@ -1630,7 +1669,7 @@ function makePicker(cb) {
   el.querySelector(".ll-hue").appendChild(hue.el);
   el.querySelector(".ll-sat").appendChild(sat.el);
   el.querySelector(".ll-kelvin").appendChild(kel.el);
-  const custom = el.querySelector('input[type="color"]');
+  const custom = el.querySelector('input[type="color"]') || document.createElement("input");
   const emitColor = (h, s) => {
     const rgb = hsvToRgb(Number(h), Number(s) / 100, 1);
     self.hsv = [Number(h), Number(s) / 100];
@@ -1750,7 +1789,7 @@ const STYLES = `
   --ll-surface-2: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 9%, transparent);
   --ll-border: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 13%, transparent);
   --ll-track: color-mix(in srgb, var(--primary-text-color, #e5e7eb) 20%, transparent);
-  --ll-fg2: var(--secondary-text-color, #9ca3af);
+  --ll-fg2: color-mix(in srgb, var(--secondary-text-color, #9ca3af) 80%, var(--primary-text-color, #e5e7eb));
   --ll-warn: color-mix(in srgb, var(--warning-color, #f59e0b) 72%, var(--primary-text-color, #e5e7eb));
   --ll-fault: color-mix(in srgb, var(--error-color, #ef4444) 82%, var(--primary-text-color, #e5e7eb));
   --ll-radius: var(--ha-card-border-radius, 12px);
@@ -1784,39 +1823,7 @@ ha-card {
   max-width: 100%;
   overflow-x: clip;
 }
-.ll-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
-/* Docked mini preview (narrow cards only; see the container query). It wears the theme's own card surface. */
-.ll-mini-dock { display: none; }
-.ll-mini {
-  pointer-events: auto; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 96px; padding: 8px 14px 8px 10px; text-align: left;
-  /* The theme's card surface, over a veil of the theme's page colour so text stays legible on see-through glass themes. */
-  background:
-    linear-gradient(var(--ha-card-background, var(--card-background-color, #1c1c1e)), var(--ha-card-background, var(--card-background-color, #1c1c1e))),
-    color-mix(in srgb, var(--primary-background-color, #111318) 72%, transparent);
-  -webkit-backdrop-filter: var(--ha-card-backdrop-filter, blur(16px) saturate(1.2));
-  backdrop-filter: var(--ha-card-backdrop-filter, blur(16px) saturate(1.2));
-  border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color, var(--ll-border)));
-  border-radius: var(--ll-radius);
-  box-shadow: var(--ha-card-box-shadow, none), 0 10px 28px -8px rgba(0, 0, 0, 0.45);
-  opacity: 0; visibility: hidden; transform: translateY(-10px) scale(0.97); transform-origin: top center;
-  transition: opacity 200ms ease, transform 320ms var(--ll-ease), visibility 0s linear 320ms;
-}
-.ll[data-mini="1"] .ll-mini { opacity: 1; visibility: visible; transform: none; transition: opacity 220ms ease, transform 360ms var(--ll-ease), visibility 0s; }
-.ll-mini-lamp { position: relative; flex: none; width: 64px; height: 80px; border-radius: var(--ll-r-in); overflow: hidden; background: radial-gradient(ellipse 80% 50% at 50% 30%, var(--ll-glow-a, transparent), transparent 75%), radial-gradient(ellipse 90% 45% at 50% 100%, var(--ll-glow-b, transparent), transparent 80%), linear-gradient(var(--ll-stage-tint), var(--ll-stage-tint)); }
-.ll-mini-lamp i { position: absolute; display: block; }
-.ll-mini-lamp .m-rip { left: 4px; right: 4px; top: 2px; height: 22px; border-radius: 50%; background: var(--rip-a); opacity: calc(var(--rip-op) * 0.8); filter: blur(5px); }
-.ll-mini-lamp .m-pole { left: 31px; width: 2px; top: 34px; bottom: 6px; background: linear-gradient(#59606b, #2a2f37); }
-.ll-mini-lamp .m-cone { left: 14px; right: 14px; top: 36px; bottom: 2px; background: linear-gradient(var(--bot), transparent); clip-path: polygon(34% 0, 66% 0, 100% 100%, 0 100%); opacity: calc(var(--bot-op) * 0.55); filter: blur(2px); }
-.ll-mini-lamp .m-head { left: 18px; width: 28px; top: 26px; height: 10px; border-radius: 3px 3px 14px 14px; background: linear-gradient(#2a2f38, #12151b); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2); }
-.ll-mini-lamp .m-band { left: 18px; width: 28px; top: 27px; height: 7px; border-radius: 3px 3px 12px 12px; background: linear-gradient(90deg, var(--c6), var(--c5), var(--c4), var(--c3), var(--c2)); opacity: var(--side-op); box-shadow: 0 0 10px 2px color-mix(in srgb, var(--c4) 60%, transparent); }
-.ll-mini-lamp .m-aura { left: 14px; right: 14px; top: 8px; bottom: 12px; opacity: var(--aura); filter: blur(8px); }
-.ll[data-model="h6072"] .ll-mini-lamp .m-pole { left: 30px; width: 4px; top: 6px; bottom: 6px; border-radius: 2px; }
-.ll-mini-lamp .m-line { left: 31px; width: 2px; top: 10px; bottom: 14px; border-radius: 1px; opacity: var(--bar-op); }
-.ll-mini-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.ll-mini-name { font-size: 15px; font-weight: 650; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ll-mini-sub { font-size: 13px; color: var(--ll-fg2); line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ll-mini-chip { flex: none; max-width: 38%; padding: 5px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 600; background: var(--ll-accent-soft); color: var(--ll-accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ll-mini-up { flex: none; color: var(--ll-fg2); }
+.ll-head { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 52px; }
 .ll-title { flex: 1; min-width: 0; }
 .ll-title h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ll-sub { margin-top: 2px; font-size: 13px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1832,35 +1839,28 @@ ha-card {
 .ll-power[aria-pressed="true"] { background: var(--ll-accent); color: var(--ll-accent-ink); border-color: var(--ll-accent); }
 .ll-power:disabled { opacity: 0.45; }
 .ll-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+.ll-col-stage { min-width: 0; }
+.ll-stage-slot { height: 232px; min-width: 0; }
+.ll[data-model="h6072"] .ll-stage-slot { height: 304px; }
 .ll-side { display: grid; gap: 12px; min-width: 0; align-content: start; }
-
-@container (min-width: 640px) {
+.ll-pane.ll-light { gap: 12px; }
+@container (min-width: 620px) {
   .ll { padding: 18px; gap: 14px; }
-  .ll-main { grid-template-columns: minmax(230px, 0.72fr) minmax(0, 1.28fr); gap: 20px; align-items: start; }
-  .ll-art { height: 392px !important; }
-  .ll[data-model="h60b0"] .ll-art { height: 450px !important; }
-  .ll[data-model="h60b0"][data-ring="1"] .ll-art { height: 340px !important; }
-  .ll-stage { min-height: 410px !important; }
-  .ll-col-stage { position: sticky; top: calc(var(--header-height, 0px) + 8px); }
-}
-@container (max-width: 639px) {
-  /* Narrow cards: once the lamp scrolls away a compact live preview docks under the top bar (no band behind the stage). */
-  .ll-mini-dock { display: block; position: sticky; top: calc(var(--header-height, 0px) + 8px); z-index: 8; height: 0; margin-bottom: -12px; pointer-events: none; }
-  .ll[data-tab="studio"] .ll-stage { min-height: 0; padding-top: 6px; }
-  .ll[data-tab="studio"] .ll-art { height: 168px; }
-  .ll[data-ring="1"] .ll-art { height: 236px; }
-  .ll[data-tab="studio"] .ll-assumed { display: none; }
-}
-@container (min-width: 960px) {
-  .ll-main { grid-template-columns: minmax(300px, 0.8fr) minmax(0, 1.2fr); }
+  .ll-main { grid-template-columns: minmax(230px, 0.8fr) minmax(0, 1.2fr); gap: 20px; }
+  .ll-main { min-height: 336px; }
+  .ll-side { display: flex; flex-direction: column; }
+  .ll-side > .ll-pane.ll-light { flex: 1; display: flex; flex-direction: column; }
+  .ll-dockslot { margin-top: auto; }
+  .ll-col-stage { position: relative; }
+  .ll-stage-slot, .ll[data-model="h6072"] .ll-stage-slot { position: absolute; inset: 0; height: auto; }
 }
 
 /* Stage */
 .ll-stage {
   position: relative; display: flex; align-items: flex-end; justify-content: center;
-  min-height: 292px; padding: 14px 8px 0; overflow: hidden; border-radius: var(--ll-r-in);
+  height: 100%; min-height: 0; padding: 10px 8px 0; overflow: hidden; border-radius: var(--ll-r-in);
   border: 1px solid var(--ll-border);
-  /* a dim room laid over whatever the theme paints (flat, glass or raised): the lamp glows best on dark.
+  /* a dim room laid over whatever the theme paints: the lamp glows best on dark.
      The upper glow follows the ripple; the lower one is the downlight lighting the floor end of the room. */
   background:
     radial-gradient(ellipse 70% 52% at 50% 36%, var(--ll-glow-a), transparent 74%),
@@ -1868,9 +1868,9 @@ ha-card {
     linear-gradient(var(--ll-stage-tint), var(--ll-stage-tint));
   transition: --ll-glow-a 600ms ease, --ll-glow-b 600ms ease, padding 520ms cubic-bezier(0.65, 0, 0.35, 1);
 }
-.ll[data-ring="1"] .ll-stage { padding-top: 58px; }
-.ll[data-ring="1"][data-hint="1"] .ll-stage { padding-bottom: 44px; }
-.ll[data-ring="1"] .ll-stage-top { visibility: hidden; }
+.ll-stage[data-ring="1"] { padding-top: 58px; }
+.ll-stage[data-ring="1"][data-hint="1"] { padding-bottom: 44px; }
+.ll-stage[data-ring="1"] .ll-stage-top { visibility: hidden; }
 .ll-ringbar { position: absolute; top: 8px; left: 8px; right: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; z-index: 3; }
 .ll-ringbar[hidden], .ll-ring-hint[hidden] { display: none; }
 .ll-ring-back { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; padding: 0 14px 0 6px; border-radius: 999px; color: #f1f2f8; background: rgba(255,255,255,0.12); backdrop-filter: blur(6px); font-size: 14px; font-weight: 600; }
@@ -1891,8 +1891,7 @@ ha-card {
 .ll-hit:focus { outline: none; }
 /* Keyboard users get a thin ring; touch and mouse never see a shape around a tap target. */
 .ll-hit:focus-visible { stroke: var(--ll-accent); stroke-width: 1.2; stroke-opacity: 0.85; }
-.ll-art { display: block; height: 290px; width: auto; max-width: 100%; overflow: visible; transition: height 520ms cubic-bezier(0.65, 0, 0.35, 1); --aura: 0; --bar-op: 1; --rip-op: 0; --side-op: 0; --bot-op: 0; --rip-dur: 12s; --rip-play: running; }
-.ll[data-model="h60b0"]:not([data-tab="studio"]) .ll-art { height: 400px; }
+.ll-art { display: block; height: 100%; width: auto; max-width: 100%; overflow: visible; --aura: 0; --bar-op: 1; --rip-op: 0; --side-op: 0; --bot-op: 0; --rip-dur: 12s; --rip-play: running; }
 .ll-art text { font: 600 9.5px var(--ha-font-family-body, system-ui, sans-serif); }
 .ll-hit { fill: transparent; pointer-events: all; cursor: pointer; }
 /* Selection is light, never a box: the selected segments bloom and breathe, the rest dim a little while editing. */
@@ -1905,8 +1904,8 @@ ha-card {
 .ll-art.is-ring .ll-sel-core { display: block; }
 .ll-art.has-sel .ll-rseg:not(.is-sel) { opacity: 0.62; }
 .ll-art.has-sel .ll-wallglow { opacity: calc(var(--side-op) * 0.65) !important; }
-.ll[data-model="h6072"] .ll-art.has-sel .ll-aura { opacity: calc(var(--aura) * 0.62) !important; }
-.ll[data-model="h6072"] .ll-art.has-sel .ll-segs { opacity: calc(var(--bar-op) * 0.62) !important; }
+.ll-stage[data-model="h6072"] .ll-art.has-sel .ll-aura { opacity: calc(var(--aura) * 0.62) !important; }
+.ll-stage[data-model="h6072"] .ll-art.has-sel .ll-segs { opacity: calc(var(--bar-op) * 0.62) !important; }
 .ll-ticks { stroke: rgba(255,255,255,0.34); stroke-width: 1; stroke-linecap: round; fill: none; display: none; }
 .ll-art.show-labels .ll-ticks { display: block; }
 /* Zones answer with their own light: a short bloom when picked, a faint one on mouse hover, and a name pill. */
@@ -1927,7 +1926,6 @@ ha-card {
 .ll-lbl-c { text-anchor: middle; }
 .ll-art.show-labels .ll-lbl { display: block; }
 .ll-ceil { stroke: rgba(255,255,255,0.12); stroke-width: 1; stroke-dasharray: 3 5; fill: none; }
-.ll-dividers path { stroke: rgba(8,9,14,0.28); stroke-width: 1; }
 .ll-art[data-lit="0"] .ll-segs, .ll-art[data-lit="0"] .ll-aura { opacity: 0 !important; }
 .ll-art[data-lit="0"] .ll-segs { display: none; }
 .ll-art.is-off-hw { filter: saturate(0.2) brightness(0.8); }
@@ -1959,25 +1957,76 @@ ha-card {
 .ll-chip-stage button { display: inline-grid; place-items: center; min-width: 34px; min-height: 34px; margin: 0 -8px 0 0; border-radius: 50%; color: inherit; }
 .ll-chip-stage button:hover { background: rgba(255,255,255,0.14); }
 .ll-chip-stage.is-bad { background: rgba(239,68,68,0.28); }
-.ll-tag .ll-live { background: currentColor; }
 .ll-live { width: 7px; height: 7px; border-radius: 50%; background: var(--ll-accent); animation: ll-pulse 1.8s ease-in-out infinite; flex: none; }
 @keyframes ll-pulse { 50% { opacity: 0.35; transform: scale(0.8); } }
-.ll-assumed { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; line-height: 1.4; color: var(--ll-fg2); }
-.ll-assumed .ll-i { margin-top: 1px; }
+/* Fat brightness bar: the label and value are drawn twice, the second copy clipped to the fill in the ink colour. */
+.ll-fat { position: relative; height: 44px; border-radius: 14px; overflow: hidden; background: var(--ll-surface-2); border: 1px solid var(--ll-border); isolation: isolate; }
+.ll-fat::before { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--fill, 0%); background: var(--ll-accent); z-index: -1; transition: width 120ms linear; }
+.ll-fat-base, .ll-fat-ink { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 16px; font-size: 15px; font-weight: 600; pointer-events: none; }
+.ll-fat-ink { color: var(--ll-accent-ink); clip-path: inset(0 calc(100% - var(--fill, 0%)) 0 0); }
+.ll-fat .ll-slider-val { color: inherit; font-weight: 600; }
+.ll-fat input[type="range"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; touch-action: pan-y; }
+.ll-fat:has(input:focus-visible) { outline: 2px solid var(--ll-accent); outline-offset: 2px; }
+.ll-fat:has(input:disabled) { opacity: 0.5; }
 
-/* Tabs */
-.ll-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; padding: 4px; border-radius: 14px; background: var(--ll-surface); }
-.ll-tab {
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 54px; border-radius: 10px;
-  font-size: 12.5px; font-weight: 500; color: var(--ll-fg2); min-width: 0; transition: background 180ms, color 180ms;
-}
-.ll-tab span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 2px; }
-.ll-tab:hover { background: var(--ll-surface-2); }
-.ll-tab[aria-selected="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
-.ll-tab[aria-selected="true"] .ll-i { color: var(--ll-accent); }
-@container (min-width: 640px) { .ll-tab { flex-direction: row; gap: 8px; min-height: 46px; font-size: 14px; } }
+/* Zone chips */
+.ll-zones { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ll-zchip { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-content: center; column-gap: 8px; align-items: center; min-height: 60px; padding: 6px 10px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); text-align: left; min-width: 0; transition: background 160ms, border-color 160ms; }
+.ll-zchip:hover:not(:disabled) { background: var(--ll-surface-2); }
+.ll-zchip[aria-pressed="true"] { background: var(--ll-accent-soft); border-color: color-mix(in srgb, var(--ll-accent) 65%, transparent); }
+.ll-zdot { grid-row: 1 / span 2; width: 16px; height: 16px; border-radius: 50%; background: var(--zc, #888); border: 1.5px dashed color-mix(in srgb, var(--primary-text-color) 50%, transparent); }
+ha-card[data-live-zones="1"] .ll-zdot, ha-card[data-live-zones="1"] .ll-layer-dot { border-style: solid; }
+.ll-zchip.is-off .ll-zdot { background: transparent; border: 1.5px solid var(--ll-track); }
+.ll-zname { font-size: 14px; font-weight: 600; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-zsub { font-size: 12px; line-height: 1.2; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-zchip.is-warn .ll-zsub { color: var(--ll-warn); }
+@container (max-width: 360px) { .ll-zchip { padding: 6px 8px; column-gap: 6px; } .ll-zdot { width: 12px; height: 12px; } .ll-zname { font-size: 13.5px; } }
 
-.ll-pane { display: grid; gap: 18px; min-width: 0; container-type: inline-size; container-name: llpane; }
+/* Colour row: never wraps; the swatch count adapts to the width and the last button opens Adjust. */
+.ll-colrow { display: flex; align-items: center; gap: 8px; padding: 4px; min-width: 0; overflow: hidden; }
+.ll-cs { position: relative; flex: none; width: 40px; height: 40px; border-radius: 50%; background: var(--sw, #fff); border: 1px solid color-mix(in srgb, var(--primary-text-color) 25%, transparent); display: grid; place-items: center; transition: transform 160ms var(--ll-ease); }
+.ll-cs:active { transform: scale(0.94); }
+.ll-cs[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 4px var(--ll-accent); }
+.ll-cs-adj { background: conic-gradient(#f33, #fc3, #3d6, #3cf, #63f, #f3c, #f33); color: #fff; }
+.ll-cs-adj .ll-i { filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.7)); }
+.ll-cs-adj[aria-expanded="true"] { box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 4px var(--ll-accent); }
+.ll-cs-cur { display: none; position: absolute; right: -2px; top: -2px; width: 14px; height: 14px; border-radius: 50%; background: var(--cur, transparent); border: 2px solid var(--ll-gapc); }
+.ll-cs-adj.has-cur .ll-cs-cur { display: block; }
+/* White swatches are drawn as pale tints of their kelvin with an inner ring, so they never read as the orange or blue beside them. */
+.ll-cs-w { background: color-mix(in srgb, var(--sw) 48%, #fff); }
+.ll-cs-w::after { content: ""; width: 16px; height: 16px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--sw) 75%, #6b5a40); opacity: 0.8; }
+
+/* Inline Adjust panel */
+.ll-adjust { display: grid; grid-template-rows: 0fr; margin-top: -12px; transition: grid-template-rows 260ms var(--ll-ease), margin-top 260ms var(--ll-ease); }
+.ll-adjust[data-open="1"] { grid-template-rows: 1fr; margin-top: 0; }
+.ll-adjust-clip { overflow: hidden; min-height: 0; }
+.ll-adjust-in { display: grid; gap: 8px; padding: 8px 12px; border-radius: 14px; background: var(--ll-surface); border: 1px solid var(--ll-border); transition: visibility 0s linear 260ms; }
+.ll-adjust-in > div:not(:has(> :not([hidden]))) { display: none; }
+.ll-adjust-in .ll-switch button { min-height: 38px; }
+.ll-adjust-in .ll-picker { gap: 4px; }
+.ll-adjust-in .ll-slider input[type="range"] { height: 36px; }
+.ll-adjust-in > .ll-btn { justify-self: end; }
+.ll-adjust[data-open="0"] .ll-adjust-in { visibility: hidden; }
+.ll-adjust[data-open="1"] .ll-adjust-in { transition-delay: 0s; }
+.ll-tsel button { min-height: 40px; font-size: 13px; padding: 0 4px; white-space: nowrap; }
+.ll-offer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 6px 6px 12px; border-radius: 12px; background: var(--ll-accent-soft); font-size: 13px; }
+
+/* Dock */
+.ll-dockslot { display: grid; }
+.ll-dockslot > * { grid-area: 1 / 1; }
+.ll-dockslot .ll-dockpv { align-self: stretch; z-index: 1; }
+.ll-dockslot .ll-pvbar { min-height: 0; height: 100%; animation: ll-fade 160ms var(--ll-ease); }
+ha-card[data-pv] .ll-dock { visibility: hidden; }
+.ll-dock { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; padding: 4px; border-radius: 16px; background: var(--ll-surface); }
+.ll-dk { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 52px; min-width: 0; border-radius: 12px; font-size: 12.5px; font-weight: 500; color: var(--ll-fg2); transition: background 160ms, color 160ms; }
+.ll-dk:hover { background: var(--ll-surface-2); }
+.ll-dk.is-open { background: var(--ll-accent-soft); color: var(--primary-text-color); }
+.ll-dk-ic { position: relative; display: grid; place-items: center; }
+.ll-dk-dot { display: none; position: absolute; top: -1px; right: -4px; width: 9px; height: 9px; border-radius: 50%; background: var(--ll-accent); border: 1.5px solid var(--ll-gapc); }
+.ll-dk.is-live .ll-dk-dot { display: block; }
+.ll-dk-l { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 2px; }
+@container (min-width: 900px) { .ll-dk { flex-direction: row; gap: 8px; font-size: 14px; } }
+.ll-pane { display: grid; gap: 16px; min-width: 0; container-type: inline-size; container-name: llpane; }
 .ll-section { display: grid; gap: 10px; min-width: 0; }
 .ll-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
 .ll-section-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
@@ -2004,12 +2053,20 @@ ha-card {
 .ll-chip.is-on { background: var(--ll-accent-soft); border-color: color-mix(in srgb, var(--ll-accent) 65%, transparent); font-weight: 600; }
 .ll-chip small { color: var(--ll-fg2); font-size: 12px; }
 .ll-chip i { width: 14px; height: 14px; border-radius: 50%; background: var(--sw, #fff); border: 1px solid var(--ll-border); }
-.ll-rail { display: flex; gap: 8px; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding: 2px 0; }
+.ll-rail { --fl-w: 0px; --fr-w: 0px; display: flex; gap: 8px; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding: 2px 0; -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fl-w), #000 calc(100% - var(--fr-w)), transparent); mask-image: linear-gradient(to right, transparent, #000 var(--fl-w), #000 calc(100% - var(--fr-w)), transparent); }
+.ll-rail[data-fl="1"] { --fl-w: 28px; }
+.ll-rail[data-fr="1"] { --fr-w: 28px; }
 .ll-rail::-webkit-scrollbar { display: none; }
 .ll-rail .ll-chip { flex: none; }
+.ll-more-btn { grid-column: 1 / -1; justify-self: center; }
+.ll-searchrow { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+.ll-searchrow .ll-search { flex: 1 1 168px; align-self: flex-end; }
+.ll-tapmode { flex: none; display: grid; gap: 2px; }
+.ll-tapmode-l { font-size: 11.5px; line-height: 1.2; color: var(--ll-fg2); padding-left: 4px; }
+.ll-tapmode .ll-switch button { min-height: 36px; padding: 0 10px; font-size: 13px; }
 .ll-switch { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; padding: 3px; border-radius: 12px; background: var(--ll-surface); }
 .ll-switch button { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 42px; border-radius: 9px; font-size: 14px; color: var(--ll-fg2); }
-.ll-switch button.is-on, .ll-switch button[aria-selected="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
+.ll-switch button.is-on, .ll-switch button[aria-selected="true"], .ll-switch button[aria-pressed="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
 
 /* Sliders */
 .ll-slider { display: grid; gap: 0; min-width: 0; }
@@ -2024,6 +2081,8 @@ ha-card {
 .ll-slider input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: -8px; border-radius: 50%; background: #fff; border: 3px solid var(--ll-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.35); }
 .ll-slider input[type="range"]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 50%; background: #fff; border: 3px solid var(--ll-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.35); }
 .ll-slider input[type="range"]:disabled { opacity: 0.5; }
+.ll-slider input[type="range"]::-webkit-slider-runnable-track { box-shadow: inset 0 0 0 1px var(--ll-border); }
+.ll-slider input[type="range"]::-moz-range-track { box-shadow: inset 0 0 0 1px var(--ll-border); }
 
 /* Picker */
 .ll-picker { display: grid; gap: 10px; min-width: 0; }
@@ -2036,26 +2095,6 @@ ha-card {
 .ll-sw-custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
 .ll-picker.is-disabled { opacity: 0.45; }
 
-/* Zones */
-.ll-zones { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.ll-zone { display: grid; grid-template-rows: 1fr auto; min-width: 0; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); overflow: hidden; transition: border-color 180ms, background 180ms; }
-.ll-zone.is-target { border-color: var(--ll-accent); background: var(--ll-accent-soft); box-shadow: inset 0 0 0 1px var(--ll-accent); }
-.ll-zone-main { display: grid; gap: 4px; justify-items: start; align-content: start; padding: 12px 10px 8px; text-align: left; min-width: 0; min-height: 96px; }
-.ll-zone-dot { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: var(--zc, #888); color: #fff; border: 1.5px dashed color-mix(in srgb, #fff 55%, transparent); }
-.ll[data-live-zones="1"] .ll-zone-dot, .ll[data-live-zones="1"] .ll-layer-dot { border-style: solid; }
-.ll-zone-dot .ll-i { filter: drop-shadow(0 0 2px rgba(0,0,0,0.65)); }
-.ll-zone.is-off .ll-zone-dot { background: var(--ll-surface-2); color: var(--ll-fg2); border-color: var(--ll-border); }
-.ll-zone.is-off .ll-zone-dot .ll-i { filter: none; }
-.ll-zone-name { font-size: 14px; font-weight: 600; line-height: 1.2; }
-.ll-zone-state { font-size: 12.5px; color: var(--ll-fg2); line-height: 1.3; }
-.ll-zone-act { min-height: 44px; border-top: 1px solid var(--ll-border); font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; padding: 0 6px; text-align: center; gap: 6px; }
-.ll-zone-act:hover:not(:disabled) { background: var(--ll-surface-2); }
-.ll-zone-act[aria-pressed="true"] { color: var(--ll-accent); }
-.ll-zone-hint { font-size: 12px; line-height: 1.25; color: var(--ll-warn); padding: 0 10px 8px; min-height: 0; }
-.ll-zone-hint:empty { display: none; }
-.ll-target { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 36px; font-size: 13.5px; }
-.ll-target b { font-weight: 600; }
-.ll-target .ll-btn { min-height: 36px; padding: 0 12px; font-size: 13px; }
 
 /* Segments */
 .ll-strip-wrap { display: grid; gap: 4px; min-width: 0; }
@@ -2082,32 +2121,17 @@ ha-card {
 .ll-group-h { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 2px 4px; font-size: 13px; font-weight: 600; color: var(--primary-text-color); }
 .ll-group-h small { font-weight: 400; color: var(--ll-fg2); font-size: 12px; }
 .ll-rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
-@container llpane (min-width: 520px) { .ll-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; } }
-.ll-row { display: flex; align-items: stretch; min-width: 0; border-radius: 12px; transition: background 140ms; }
-.ll-row:hover { background: var(--ll-surface); }
-.ll-row.is-active { background: var(--ll-accent-soft); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 60%, transparent); }
-.ll-row-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 4px 6px 12px; text-align: left; border-radius: 12px; }
-.ll-row-text { display: grid; min-width: 0; flex: 1; }
-.ll-row-name { font-size: 14.5px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ll-row-sub { font-size: 12px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ll-row.is-active .ll-row-name { font-weight: 600; }
-.ll-tag { flex: none; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--ll-accent); color: var(--ll-accent-ink); font-weight: 600; display: inline-flex; align-items: center; gap: 5px; }
-.ll-star { flex: none; width: 44px; display: grid; place-items: center; color: var(--ll-fg2); border-radius: 12px; }
-.ll-star:hover { color: var(--primary-text-color); }
-.ll-star[aria-pressed="true"] { color: #f5b301; }
-.ll-star[aria-pressed="true"] svg { fill: currentColor; }
-.ll-empty { padding: 22px 8px; text-align: center; color: var(--ll-fg2); font-size: 14px; line-height: 1.5; }
-.ll-more { width: 100%; }
 .ll-save { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .ll-save input { min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; min-width: 0; }
 .ll-save input:focus { outline: 2px solid var(--ll-accent); outline-offset: 0; border-color: transparent; }
 
 /* Music */
 .ll-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; padding: 4px 4px 4px 14px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); }
+.ll-set .ll-toggle-row { border: 0; background: none; padding-left: 0; }
 .ll-toggle-row > div { min-width: 0; }
 .ll-toggle-row b { font-weight: 600; font-size: 14.5px; }
 .ll-toggle-row small { display: block; color: var(--ll-fg2); font-size: 12.5px; }
-.ll-styles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.ll-styles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); grid-auto-rows: 1fr; gap: 8px; }
 .ll-style { display: grid; align-content: center; gap: 2px; min-height: 64px; padding: 10px 14px; text-align: left; border-radius: var(--ll-r-in); border: 1px solid var(--ll-border); background: var(--ll-surface); transition: background 160ms, border-color 160ms, transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 .ll-style:active { transform: scale(0.98); }
 .ll-style b { font-size: 14px; font-weight: 600; }
@@ -2121,8 +2145,7 @@ ha-card {
 
 .ll-basic-note { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; font-size: 13px; line-height: 1.45; background: color-mix(in srgb, var(--ll-warn) 12%, transparent); border: 1px solid color-mix(in srgb, var(--ll-warn) 35%, transparent); }
 .ll-basic-note .ll-i { flex: none; margin-top: 1px; color: var(--ll-warn); }
-.ll-basic-glow { height: 72px; border-radius: 16px; background: var(--bg, transparent); box-shadow: 0 0 40px -8px var(--glow, transparent); transition: background 300ms ease, box-shadow 300ms ease; }
-.ll-basic-glow.is-off { background: var(--ll-surface); }
+.ll-basic-glow { height: 120px; border-radius: var(--ll-r-in); border: 1px solid var(--ll-border); background: radial-gradient(ellipse 70% 90% at 50% 55%, var(--bg, transparent), transparent 80%), linear-gradient(var(--ll-stage-tint), var(--ll-stage-tint)); transition: background 300ms ease; }
 .ll-offline { padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--ll-fault) 14%, transparent); border: 1px solid color-mix(in srgb, var(--ll-fault) 40%, transparent); font-size: 13.5px; line-height: 1.45; display: flex; gap: 10px; align-items: flex-start; }
 .ll-empty-card { padding: 20px; text-align: center; color: var(--ll-fg2); font-size: 14px; line-height: 1.5; }
 
@@ -2130,9 +2153,12 @@ ha-card {
 .ll-src { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr); gap: 4px; padding: 3px; border-radius: 12px; background: var(--ll-surface); }
 .ll-src button { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 44px; padding: 0 4px; border-radius: 9px; font-size: 13.5px; color: var(--ll-fg2); min-width: 0; }
 .ll-src button svg { flex: none; }
+@container llpane (max-width: 340px) { .ll-src button svg { display: none; } }
 .ll-src button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ll-src button[aria-selected="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
-.ll-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; }
+.ll-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@container llpane (min-width: 560px) { .ll-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container llpane (min-width: 760px) { .ll-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .ll-tile { position: relative; display: grid; grid-template-rows: auto 1fr; min-width: 0; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); overflow: hidden; transition: border-color 160ms, transform 160ms var(--ll-ease); }
 .ll-tile:hover { border-color: color-mix(in srgb, var(--primary-text-color) 28%, transparent); }
 .ll-tile.is-active { border-color: var(--ll-accent); box-shadow: 0 0 0 1px var(--ll-accent); }
@@ -2187,7 +2213,7 @@ ha-card {
 .ll-act.danger { color: var(--ll-fault); }
 .ll-act:disabled { opacity: 0.45; }
 .ll-field { display: grid; gap: 6px; font-size: 13px; }
-.ll-field input, .ll-field-in { width: 100%; min-height: 46px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; }
+.ll-field input { width: 100%; min-height: 46px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--primary-text-color); font: inherit; font-size: 15px; }
 .ll-field input:focus { outline: 2px solid var(--ll-accent); outline-offset: 0; border-color: transparent; }
 .ll-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .ll-psrc { margin-top: -4px; }
@@ -2213,17 +2239,22 @@ ha-card {
 .ll-pv i { background: var(--c, #444); transition: background-color 0.8s linear, opacity 0.6s ease; }
 .ll-pv[data-motion="breathe"] { animation: ll-breathe 5s ease-in-out infinite; }
 @keyframes ll-breathe { 50% { opacity: 0.4; } }
-.ll-qrail { gap: 12px; padding: 4px 2px 8px; scroll-snap-type: x proximity; }
-.ll-q { flex: none; display: grid; justify-items: center; align-content: start; gap: 7px; width: 76px; text-align: center; border-radius: 14px; scroll-snap-align: start; transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-.ll-q:active:not(:disabled) { transform: scale(0.95); }
+.ll-qrail { gap: 8px; scroll-snap-type: x proximity; }
+.ll-q { position: relative; flex: none; width: 104px; height: 54px; border-radius: 12px; overflow: hidden; text-align: left; scroll-snap-align: start; border: 1px solid var(--ll-border); background: var(--ll-surface); isolation: isolate; transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.ll-q:active:not(:disabled) { transform: scale(0.96); }
 .ll-q:disabled { opacity: 0.5; }
-.ll-q-art { position: relative; display: grid; place-items: center; width: 64px; height: 64px; overflow: hidden; border-radius: 18px; background: var(--ta, var(--ll-surface)); border: 1px solid var(--ll-border); transition: box-shadow 200ms; }
+.ll-q-art { position: absolute; inset: 0; display: grid; place-items: start end; padding: 7px 8px; background: var(--ta, var(--ll-surface-2)); }
 .ll-q-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.ll-q.is-active .ll-q-art { border-color: transparent; box-shadow: 0 0 0 2px var(--ll-gapc), 0 0 0 4px var(--ll-accent); }
-.ll-q-new .ll-q-art { background: var(--ll-accent); color: var(--ll-accent-ink); border-color: transparent; }
+.ll-q-art::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, rgba(8, 9, 14, 0.74), rgba(8, 9, 14, 0.04) 72%); }
+.ll-q-art .ll-i { position: relative; z-index: 1; }
+.ll-q-name { position: absolute; z-index: 1; left: 8px; right: 8px; bottom: 6px; color: #fff; font-size: 12.5px; font-weight: 600; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-q.is-active { border-color: var(--ll-accent); box-shadow: inset 0 0 0 1.5px var(--ll-accent); }
+.ll-q-new .ll-q-art { background: var(--ll-accent); color: var(--ll-accent-ink); }
+.ll-q-all .ll-q-art { background: var(--ll-surface-2); color: var(--primary-text-color); }
+.ll-q-new .ll-q-art::after, .ll-q-all .ll-q-art::after { display: none; }
+.ll-q-new .ll-q-name { color: var(--ll-accent-ink); }
+.ll-q-all .ll-q-name { color: var(--primary-text-color); }
 .ll-q-new.is-busy .ll-q-art { animation: ll-pulse 1s ease-in-out infinite; }
-.ll-q-name { display: -webkit-box; max-width: 100%; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 12px; line-height: 1.25; }
-.ll-link { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; margin: -14px -8px; padding: 0 8px; font-size: 13px; font-weight: 600; color: color-mix(in srgb, var(--ll-accent) 70%, var(--primary-text-color)); }
 .ll-pane:not([hidden]) { animation: ll-pane-in 280ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 @keyframes ll-pane-in { from { opacity: 0; transform: translateY(8px); } }
 .ll-toast-wrap { position: sticky; bottom: 14px; z-index: 30; height: 0; pointer-events: none; }
@@ -2245,36 +2276,36 @@ ha-card {
 .ll-pvtx b { font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ll-pvbar .ll-btn { padding: 0 14px; }
 .ll-pv-slot:empty { display: none; }
-ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
-.ll-tile-over { position: absolute; left: 0; right: 0; top: 0; aspect-ratio: 16 / 10; display: flex; align-items: flex-end; justify-content: flex-end; padding: 6px; pointer-events: none; }
-.ll-tile-pv { position: relative; pointer-events: auto; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 11px 0 8px; border-radius: 999px; color: #fff; background: rgba(8,9,14,0.62); backdrop-filter: blur(4px); font-size: 12.5px; font-weight: 600; }
-.ll-tile-pv::after { content: ""; position: absolute; inset: -6px -4px; }
-.ll-tile-pv:hover { background: rgba(8,9,14,0.82); }
+.ll-ws-win[data-pv] > .ll-toast-wrap { bottom: 86px; }
 
 /* Studio */
 .ll-editing { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--ll-accent-soft); border: 1px solid color-mix(in srgb, var(--ll-accent) 45%, transparent); font-size: 13.5px; }
 .ll-editing span { min-width: 0; overflow-wrap: anywhere; }
 .ll-layers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.ll-layer { display: grid; justify-items: start; gap: 4px; min-height: 76px; padding: 10px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); text-align: left; min-width: 0; transition: border-color 160ms, background 160ms; }
+.ll-layer { display: grid; align-content: center; gap: 2px; min-height: 56px; padding: 6px 10px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); text-align: left; min-width: 0; transition: border-color 160ms, background 160ms; }
 .ll-layer[aria-selected="true"] { border-color: var(--ll-accent); background: var(--ll-accent-soft); box-shadow: inset 0 0 0 1px var(--ll-accent); }
 .ll-layer-top { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
-.ll-layer-dot { width: 20px; height: 20px; border-radius: 50%; flex: none; background: var(--zc, #888); border: 1.5px dashed color-mix(in srgb, var(--primary-text-color) 50%, transparent); }
+.ll-layer-dot { width: 16px; height: 16px; border-radius: 50%; flex: none; background: var(--zc, #888); border: 1.5px dashed color-mix(in srgb, var(--primary-text-color) 50%, transparent); }
 .ll-layer.is-off .ll-layer-dot { background: transparent; border-style: solid; border-color: var(--ll-track); }
 .ll-layer-name { font-size: 14px; font-weight: 600; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ll-layer-state { font-size: 12.5px; color: var(--ll-fg2); }
-@container (max-width: 480px) { .ll-layer-top { flex-direction: column; align-items: flex-start; gap: 6px; } }
-.ll-layer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-height: 44px; }
-.ll-layer-bar > div { min-width: 0; font-size: 13.5px; }
-.ll-layer-bar small { display: block; font-size: 12px; color: var(--ll-warn); }
+.ll-layer-state { padding-left: 24px; font-size: 12px; line-height: 1.2; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-layer-bar { display: grid; gap: 2px; min-height: 0; }
+.ll-lb-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ll-lb-row h3 { margin: 0; display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
+.ll-mini-sw { position: relative; flex: none; width: 46px; height: 28px; border-radius: 14px; background: var(--ll-track); transition: background 160ms; }
+.ll-mini-sw::before { content: ""; position: absolute; inset: -8px -2px; }
+.ll-mini-sw i { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.35); transition: transform 160ms var(--ll-ease); }
+.ll-mini-sw[aria-checked="true"] { background: var(--ll-accent); }
+.ll-mini-sw[aria-checked="true"] i { transform: translateX(18px); }
+.ll-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.ll-btn.primary:disabled { opacity: 1; background: var(--ll-surface); color: var(--ll-fg2); border-color: var(--ll-border); box-shadow: none; }
+.ll-btn.primary:not(:disabled) { box-shadow: none; }
 .ll-tools { display: flex; flex-wrap: wrap; gap: 8px; }
 .ll-ideas { display: grid; grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: 8px; }
 .ll-subhead { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--ll-fg2); }
-.ll-savebar { display: grid; gap: 10px; padding: 14px; border-radius: 14px; border: 1px solid var(--ll-border); background: var(--ll-surface); }
-.ll-savebar h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .ll-tile-new { border-style: dashed; background: transparent; }
 .ll-tile-new .ll-tile-art { display: grid; place-items: center; color: var(--ll-accent); background: var(--ll-accent-soft); }
 .ll-btn.ghost { background: transparent; border-color: transparent; color: var(--ll-fg2); }
-.ll-more small { font-weight: 400; color: var(--ll-fg2); }
 .ll-chip small { font-size: 11.5px; color: var(--ll-fg2); font-weight: 400; }
 
 /* Quick start */
@@ -2304,33 +2335,20 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-made { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--ll-border); font-size: 11.5px; color: var(--ll-fg2); }
 .ll-draft-tx small { font-size: 12.5px; color: var(--ll-fg2); line-height: 1.4; }
 .ll-draft-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.ll-hand { border-radius: var(--ll-r-in); border: 1px solid var(--ll-border); background: var(--ll-surface); min-width: 0; max-width: 100%; }
-.ll-hand > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 52px; padding: 10px 14px; list-style: none; cursor: pointer; font-size: 14px; font-weight: 600; border-radius: inherit; }
-.ll-hand > summary::-webkit-details-marker { display: none; }
-.ll-hand > summary > svg:last-child { margin-left: auto; color: var(--ll-fg2); transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-.ll-hand[open] > summary > svg:last-child { transform: rotate(90deg); }
-.ll-hand-body { display: grid; gap: 18px; padding: 4px 14px 16px; min-width: 0; max-width: 100%; }
-.ll-hand-body .ll-savebar { padding: 0; border: 0; background: none; }
-.ll-hand > summary .ll-sum-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; margin-right: 4px; }
-.ll-hand > summary .ll-sum-badge { padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: color-mix(in srgb, var(--ll-accent) 16%, transparent); color: var(--primary-text-color); white-space: nowrap; }
-.ll-hand > summary .ll-sum-badges + svg { margin-left: 0; }
-.ll-rt-card { display: grid; gap: 12px; padding: 12px; border-radius: 12px; border: 1px solid var(--ll-border); background: var(--card-background-color, var(--ll-surface)); min-width: 0; max-width: 100%; }
 .ll-rt-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .ll-rt-row label { font-size: 13px; color: var(--ll-fg2); }
-.ll-rt-row input[type="range"] { touch-action: pan-y; }
 .ll-rt-time { min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: inherit; font: inherit; font-size: 14px; font-weight: 600; }
 .ll-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; min-width: 0; }
-.ll-day { min-height: 36px; border-radius: 9px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-fg2); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; padding: 0; }
+.ll-day { min-height: 40px; border-radius: 9px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-fg2); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; padding: 0; }
 .ll-day.is-on { background: var(--ll-accent); color: var(--ll-accent-ink, #111); border-color: transparent; }
 .ll-pills { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.ll-pill { min-height: 34px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: inherit; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.ll-pill { min-height: 40px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--ll-border); background: var(--ll-surface); color: inherit; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.ll-pills.eq { display: grid; grid-template-columns: repeat(var(--n, 4), minmax(0, 1fr)); }
+.ll-pills.eq .ll-pill { padding: 0 4px; white-space: nowrap; }
+.ll-rt-pills { display: grid; gap: 6px; }
+.ll-rt-lbl { font-size: 13px; color: var(--ll-fg2); }
 .ll-pill.is-on { background: var(--ll-accent); color: var(--ll-accent-ink, #111); border-color: transparent; }
 .ll-rgb-gains { display: grid; gap: 8px; min-width: 0; }
-.ll-gain { display: grid; grid-template-columns: 44px minmax(0, 1fr) 40px; align-items: center; gap: 8px; font-size: 12.5px; }
-.ll-gain input[type="range"] { width: 100%; accent-color: var(--ll-accent); min-height: 32px; touch-action: pan-y; }
-.ll-gain span:last-child { text-align: right; color: var(--ll-fg2); font-variant-numeric: tabular-nums; }
-.ll-fw-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.ll-fw-head b { font-size: 14px; }
 .ll-fw-pill { padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--ll-accent-soft); color: var(--primary-text-color); border: 1px solid color-mix(in srgb, var(--ll-accent) 28%, transparent); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ll-mic-meter { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
 .ll-mic-bar { position: relative; flex: 1; min-width: 0; height: 8px; border-radius: 999px; background: var(--ll-track); overflow: hidden; }
@@ -2338,13 +2356,10 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-mic-peak { position: absolute; top: 0; bottom: 0; width: 2px; left: 0%; background: var(--primary-text-color); opacity: 0.65; transition: left 120ms ease-out; }
 .ll-mic-beat { flex: none; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-fg2); transition: background 100ms ease, color 100ms ease, border-color 100ms ease; }
 .ll-mic-beat.is-on { background: var(--ll-accent); color: var(--ll-accent-ink, #111); border-color: transparent; }
-.ll-rf-block { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--ll-border); min-width: 0; max-width: 100%; }
 .ll-rf-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .ll-rf-label { font-size: 13px; font-weight: 600; }
 .ll-rf-pill { padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--ll-border); background: var(--ll-surface); color: var(--ll-fg2); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ll-rf-pill.is-set { background: var(--ll-accent-soft); color: var(--primary-text-color); border-color: color-mix(in srgb, var(--ll-accent) 28%, transparent); }
-.ll-rf-hint { font-size: 12px; color: var(--ll-fg2); line-height: 1.35; overflow-wrap: anywhere; }
-.ll-rf-hint code { font-family: var(--ha-font-family-code, ui-monospace, SFMono-Regular, monospace); font-size: 11.5px; padding: 1px 5px; border-radius: 5px; background: var(--ll-surface-2); color: var(--primary-text-color); }
 
 /* 132-LED HD Studio (patched H6072) */
 .ll-hd-pane { display: grid; gap: 18px; min-width: 0; max-width: 100%; }
@@ -2412,8 +2427,6 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-motor-osc-in { overflow: hidden; min-height: 0; }
 .ll-upl-stream { display: grid; gap: 16px; padding-top: 12px; border-top: 1px solid var(--ll-border); min-width: 0; max-width: 100%; }
 .ll-upl-wb-group { display: grid; gap: 6px; min-width: 0; max-width: 100%; }
-.ll-budget-val { font-size: 13px; font-weight: 600; color: var(--primary-text-color); }
-.ll-budget-range { width: 100%; accent-color: var(--ll-accent); min-height: 34px; margin: 0; touch-action: pan-y; }
 
 /* Cross-room synced effects (2+ patched lamps) */
 .ll-sync-sec { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--ll-border); min-width: 0; max-width: 100%; }
@@ -2459,11 +2472,53 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 .ll-theme-hero::before { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(to top, rgba(8, 9, 14, 0.74), rgba(8, 9, 14, 0.08) 75%); }
 .ll-theme-hero h3 { margin: 0; font-size: 22px; font-weight: 650; }
 .ll-theme-hero p { margin: 2px 0 0; font-size: 13px; }
+/* Workspaces: one dialog, a centred window on wide screens and a full-screen sheet on phones */
+.ll-ws { border: 0; padding: 0; margin: auto; width: min(960px, 94vw); height: min(760px, 90dvh); max-width: none; max-height: none; background: transparent; color: var(--primary-text-color); font-family: inherit; overflow: visible; }
+.ll-ws::backdrop { background: rgba(6, 7, 12, 0.72); animation: ll-fade 160ms ease-out; }
+.ll-ws[open] { display: block; }
+.ll-ws-win { position: relative; display: grid; grid-template-columns: 38% minmax(0, 1fr); width: 100%; height: 100%; border-radius: 18px; overflow: hidden; container-type: inline-size; background: var(--ha-dialog-surface-background, var(--card-background-color, #1c1c1e)); border: 1px solid var(--ll-border); animation: ll-rise 240ms var(--ll-ease); }
+.ll-ws-stage { min-width: 0; min-height: 0; display: grid; padding: 12px; }
+.ll-ws-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ll-ws-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 14px 16px 10px; }
+.ll-ws-ttl { flex: 1; min-width: 0; }
+.ll-ws-ttl h2 { margin: 0; font-size: 18px; font-weight: 650; line-height: 1.25; }
+.ll-ws-lamp { display: block; font-size: 13px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-ws-done { padding: 0 20px; }
+.ll-subtabs { flex: none; display: flex; gap: 4px; margin: 0 16px 4px; padding: 4px; border-radius: 12px; background: var(--ll-surface); }
+.ll-subtab { flex: 1 1 0; min-width: 0; min-height: 44px; border-radius: 9px; font-size: 14px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-subtab[aria-selected="true"] { background: var(--ll-accent-soft); color: var(--primary-text-color); font-weight: 600; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ll-accent) 55%, transparent); }
+.ll-ws-body { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 12px 16px 20px; }
+.ll-ws-foot { flex: none; display: grid; gap: 8px; padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--ll-border); background: var(--ha-dialog-surface-background, var(--card-background-color, #1c1c1e)); }
+.ll-foot-note { margin: 0; font-size: 12.5px; line-height: 1.4; color: var(--ll-fg2); }
+.ll-ws-win > .ll-toast-wrap, .ll-ws-win > .ll-pv-wrap, .ll-dlg > .ll-toast-wrap { position: absolute; left: 0; right: 0; bottom: 14px; height: 0; }
+.ll-ws-win:has(.ll-ws-foot:not([hidden])) > .ll-pv-wrap, .ll-ws-win:has(.ll-ws-foot:not([hidden])) > .ll-toast-wrap { bottom: 118px; }
+@media (max-width: 680px) {
+  .ll-ws { width: 100%; height: 100dvh; max-height: 100dvh; margin: 0; }
+  .ll-ws-win { display: flex; flex-direction: column; border-radius: 0; border: 0; }
+  .ll-ws-main { display: contents; }
+  .ll-ws-head { order: 1; padding-top: calc(10px + env(safe-area-inset-top)); }
+  .ll-ws-stage { order: 2; flex: none; height: min(22dvh, 170px); padding: 0 12px 8px; transition: height 420ms cubic-bezier(0.65, 0, 0.35, 1); }
+  .ll-ws-win[data-grow="1"] .ll-ws-stage { height: 40dvh; }
+  .ll-subtabs { order: 3; }
+  .ll-ws-body { order: 4; }
+  .ll-ws-foot { order: 5; }
+}
+
+/* Settings: flat rows that open one at a time */
+.ll-set { border-bottom: 1px solid var(--ll-border); }
+.ll-set > summary { display: flex; align-items: center; gap: 10px; min-height: 56px; list-style: none; cursor: pointer; border-radius: 10px; }
+.ll-set > summary::-webkit-details-marker { display: none; }
+.ll-set-t { flex: none; max-width: 60%; font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-set-v { flex: 1; min-width: 0; text-align: right; font-size: 13.5px; color: var(--ll-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-set > summary > svg { flex: none; color: var(--ll-fg2); transition: transform 220ms var(--ll-ease); }
+.ll-set[open] > summary > svg { transform: rotate(90deg); }
+.ll-set-b { display: grid; gap: 14px; min-width: 0; padding: 4px 2px 18px; }
+
 @media (prefers-reduced-motion: reduce) {
-  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-sheet-back, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-pvbar, .ll-q-art, .ll-ring-hint, .ll-sel, .ll-bloom { animation: none !important; }
+  .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-pvbar, .ll-ring-hint, .ll-sel, .ll-bloom, .ll-ws-win, .ll-ws::backdrop { animation: none !important; }
   * { transition-duration: 0.01ms !important; }
   .ll-tile-hit:active { transform: none; }
-  .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active, .ll-hd-ibtn:active { transform: none; }
+  .ll-power:active, .ll-style:active, .ll-pt:active, .ll-q:active, .ll-cs:active, .ll-hd-ibtn:active { transform: none; }
   .ll-theme:active, .ll-surprise:active, .ll-unlock:active { transform: none; }
   .ll-stop:hover .ll-stop-dot, .ll-stop.is-sel .ll-stop-dot { transform: none; }
 }
@@ -2472,6 +2527,18 @@ ha-card[data-pv] .ll-toast-wrap { bottom: 86px; }
 // ---------- the card ----------
 
 const SCENE_CHUNK = 40;
+// Invisible marker at the end of a long list: when it scrolls near the view, the next chunk loads.
+// The card's own slider markup for the routine inputs: same track, thumb and label + value row as makeSlider.
+const rtSlider = (id, key, label, valKey, min, max, extra = "") =>
+  `<div class="ll-slider ll-rt-slider"><div class="ll-slider-top"><label class="ll-slider-label" for="${id}">${label}</label><output class="ll-slider-val" data-rt-txt="${valKey}"></output></div><input id="${id}" type="range" min="${min}" max="${max}" ${extra} data-rt="${key}" aria-label="${label}"></div>`;
+const rtFill = (el) => {
+  const lo = Number(el.min);
+  const hi = Number(el.max);
+  el.style.setProperty("--fill", `${hi > lo ? ((Number(el.value) - lo) / (hi - lo)) * 100 : 0}%`);
+};
+
+// "Show more" stays hidden while scrolling can do the job; _moreCheck reveals it when the list is too short to scroll.
+const MORE_MARK = '<button type="button" class="ll-btn ll-more-btn" data-more data-act="more" hidden>Show more</button>';
 const PREVIEW_SECONDS = 20;
 
 // The two side colours of a ripple, derived from its main colour (a hue shift, or lighter / darker for greys).
@@ -2818,7 +2885,8 @@ class LibreveeLightCard extends HTMLElement {
     this._entRef = null;
     this._model = "h6072";
     this._segN = 8;
-    this._tab = "light";
+    this._tab = "light"; // "light" while the workspace is closed, otherwise the open workspace: scenes, studio, music or settings
+    this._ws = { open: false, sub: "ideas", opener: null, hist: 0 };
     this._zone = "all";
     this._layer = "side";
     this._sel = new Set();
@@ -2840,6 +2908,7 @@ class LibreveeLightCard extends HTMLElement {
       toastTimer: null,
       theme: "",
       busy: "",
+      tapMode: "play",
     };
     this._pal = { status: "idle", items: [], source: "colorhunt", sort: "popular", tag: "", page: 1, more: false, req: 0, timer: null };
     this._editing = null;
@@ -2854,6 +2923,8 @@ class LibreveeLightCard extends HTMLElement {
     this._aiState = "unknown";
     this._ideasKey = "";
     this._reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this._phoneMq = typeof matchMedia === "function" ? matchMedia("(max-width: 680px)") : null;
+    this._phoneMq?.addEventListener("change", () => this._paintArtView());
     this._hd = null;
     this._hdBeforePreview = undefined;
     this._hdDragging = null;
@@ -2891,14 +2962,10 @@ class LibreveeLightCard extends HTMLElement {
     if (!["auto", "h6072", "h60b0", "h6095"].includes(model)) throw new Error("model must be auto, h6072, h60b0 or h6095");
     const order = String(config.segment_order ?? "top").toLowerCase();
     if (order !== "bottom" && order !== "top") throw new Error("segment_order must be top or bottom");
-    if (config.tab !== undefined && !TABS.some((t) => t.key === config.tab)) {
-      throw new Error("tab must be light, scenes, studio or music");
-    }
     if (config.entities !== undefined && (typeof config.entities !== "object" || config.entities === null || Array.isArray(config.entities))) {
       throw new Error("entities must be a map of role to entity id");
     }
     this._config = { ...config, model, segment_order: order };
-    this._tab = config.tab || "light";
     this._map = null;
     this._entRef = null;
     this._built = false;
@@ -2944,8 +3011,8 @@ class LibreveeLightCard extends HTMLElement {
     if (this._anim) this._anim.key = "";
     this._io?.disconnect();
     this._io = null;
-    this._miniIo?.disconnect();
-    this._miniIo = null;
+    this._colRo?.disconnect();
+    if (this._ws.open) this._closeWs(true);
     this._optTimer = null;
     if (this._onPop) window.removeEventListener("popstate", this._onPop);
     this._onPop = null;
@@ -3100,8 +3167,6 @@ class LibreveeLightCard extends HTMLElement {
   // and Music would call commands that model refuses.
   _buildBasic() {
     this._animStop();
-    this._miniIo?.disconnect();
-    this._miniIo = null;
     this.shadowRoot.innerHTML = `<style>${STYLES}</style>
     <ha-card>
       <div class="ll ll-basic" data-model="${this._model}">
@@ -3113,15 +3178,18 @@ class LibreveeLightCard extends HTMLElement {
           <div data-r="offline"></div>
           <div class="ll-basic-note" role="note">${icon("info", 18)}<span><b>Untested model.</b> This lamp was added from research and has not been run yet. Only power, brightness and colour are sent; scenes, looks and music are not available.</span></div>
           <div class="ll-pane" data-r="body">
-            <section class="ll-section">
-              <div class="ll-section-head"><h3>Light</h3></div>
-              <div class="ll-basic-glow" data-r="glow" aria-hidden="true"></div>
-              <div data-r="briSlot"></div>
-            </section>
-            <section class="ll-section">
-              <div class="ll-section-head"><h3>Colour</h3></div>
-              <div data-r="pickSlot"></div>
-            </section>
+            <div class="ll-basic-glow" data-r="glow" aria-hidden="true"></div>
+            <div data-r="briSlot"></div>
+            <div class="ll-colrow" role="group" aria-label="Colour">
+              ${BASIC_COLOURS.map(([n, hx]) => `<button type="button" class="ll-cs" data-act="basic-col" data-hex="${hx}" style="--sw:${hx}" aria-label="${n}" aria-pressed="false"></button>`).join("")}
+              <button type="button" class="ll-cs ll-cs-adj" data-act="basic-adjust" aria-expanded="false" aria-label="Adjust colour">${icon("plus", 18)}</button>
+            </div>
+            <div class="ll-adjust" data-r="adjust" data-open="0">
+              <div class="ll-adjust-clip"><div class="ll-adjust-in" data-r="adjustIn" role="group" aria-label="Adjust colour" inert>
+                <div data-r="pickSlot"></div>
+                <button type="button" class="ll-btn sm" data-act="basic-adjust">Done</button>
+              </div></div>
+            </div>
           </div>
         </div></div>
       </div>
@@ -3135,25 +3203,37 @@ class LibreveeLightCard extends HTMLElement {
       offline: q('[data-r="offline"]'),
       body: q('[data-r="body"]'),
       glow: q('[data-r="glow"]'),
-      tabs: [],
-      panes: [],
+      adjust: q('[data-r="adjust"]'),
+      adjustIn: q('[data-r="adjustIn"]'),
     };
     this._briLight = makeSlider({
       label: "Brightness",
       min: 1,
       max: 100,
+      fat: true,
       format: (v) => this._briText(v),
       onInput: (v) => this._setBrightness(v),
       onChange: (v) => this._setBrightness(v),
     });
-    this._pickLight = makePicker({
-      color: (rgb) => this._setColour(rgb, null),
-      white: () => {},
-    });
+    this._pickLight = makePicker(
+      {
+        color: (rgb) => this._setColour(rgb, null),
+        white: () => {},
+      },
+      { swatches: false }
+    );
     q('[data-r="briSlot"]').appendChild(this._briLight.el);
     q('[data-r="pickSlot"]').appendChild(this._pickLight.el);
     root.addEventListener("click", (e) => {
       if (e.target.closest('[data-act="power"]')) this._power();
+      const col = e.target.closest('[data-act="basic-col"]');
+      if (col) this._setColour(hexToRgb(col.dataset.hex), null);
+      if (e.target.closest('[data-act="basic-adjust"]')) {
+        const open = this._r.adjust.dataset.open !== "1";
+        this._r.adjust.dataset.open = open ? "1" : "0";
+        this._r.adjustIn.inert = !open;
+        root.querySelector(".ll-cs-adj").setAttribute("aria-expanded", String(open));
+      }
     });
     this._built = true;
     this._lastRefs = null;
@@ -3187,38 +3267,38 @@ class LibreveeLightCard extends HTMLElement {
     return this._briOff && v <= 1 ? "Off" : `${Math.round(v)}%`;
   }
 
-  _tabsAvailable() {
-    return TABS.filter((t) => t.key !== "music" || this._map.musicMode || this._map.musicSwitch);
+  _hasMusic() {
+    return Boolean(this._map.musicMode || this._map.musicSwitch);
   }
 
   _build() {
     const M = MODELS[this._model];
     const n = this._segN;
-    const tabs = this._tabsAvailable();
-    if (!tabs.some((t) => t.key === this._tab)) this._tab = "light";
+    if (this._ws?.open) this._closeWs(true);
     this._loadStore();
     const art = this._model === "h60b0" ? heroUplighter() : heroLyra(n, this._config.segment_order);
-    // The docked mini preview reuses the stage's colour variables, so it stays live without its own drawing code.
-    const lineStops = Array.from({ length: n }, (_, pos) => `var(--c${this._config.segment_order === "top" ? pos : n - 1 - pos})`).join(",");
-    const miniLamp = this._model === "h60b0"
-      ? `<i class="m-rip"></i><i class="m-pole"></i><i class="m-cone"></i><i class="m-head"></i><i class="m-band"></i>`
-      : `<i class="m-aura" style="background:linear-gradient(${lineStops})"></i><i class="m-pole"></i><i class="m-line" style="background:linear-gradient(${lineStops})"></i>`;
-    const zoneTiles = ZONES.map(
-      (z) => `
-        <div class="ll-zone" data-zone="${z.key}">
-          <button type="button" class="ll-zone-main" data-act="zone" data-zone="${z.key}" aria-pressed="false">
-            <span class="ll-zone-dot">${icon(z.key === "ripple" ? "wave" : z.key === "side" ? "ring" : "down", 18)}</span>
-            <span class="ll-zone-name">${z.label}</span>
-            <span class="ll-zone-state" data-zs></span>
-          </button>
-          <div class="ll-zone-hint" data-zh></div>
-          <button type="button" class="ll-zone-act" data-act="zone-toggle" data-zone="${z.key}" aria-pressed="false"></button>
-        </div>`
+    const zoneChips = ZONES.map(
+      (z) =>
+        `<button type="button" class="ll-zchip" data-act="zone-toggle" data-zone="${z.key}" aria-pressed="false"><i class="ll-zdot"></i><span class="ll-zname">${ZONE_SHORT[z.key]}</span><span class="ll-zsub" data-zs></span></button>`
     ).join("");
+    const targetBtns = [["all", "Whole lamp"], ...ZONES.map((z) => [z.key, ZONE_SHORT[z.key]])]
+      .map(([k, l]) => `<button type="button" data-act="target" data-zone="${k}" aria-pressed="${k === "all"}">${l}</button>`)
+      .join("");
+    const dock = [
+      ["scenes", "Scenes", "compass"],
+      ["studio", "Create", "brush"],
+      ["music", "Music", "music"],
+      ["settings", "Settings", "sliders"],
+    ]
+      .map(
+        ([k, l, ic]) =>
+          `<button type="button" class="ll-dk" data-act="ws-open" data-tab="${k}"><span class="ll-dk-ic">${icon(ic, 22)}<i class="ll-dk-dot" aria-hidden="true"></i></span><span class="ll-dk-l">${l}</span></button>`
+      )
+      .join("");
     const layerTabs = ZONES.map(
       (z) => `
         <button type="button" role="tab" class="ll-layer" data-act="layer" data-layer="${z.key}" aria-selected="false">
-          <span class="ll-layer-top"><i class="ll-layer-dot"></i><span class="ll-layer-name">${z.label.replace(" ring", "")}</span></span>
+          <span class="ll-layer-top"><i class="ll-layer-dot"></i><span class="ll-layer-name">${ZONE_SHORT[z.key]}</span></span>
           <span class="ll-layer-state" data-ls></span>
         </button>`
     ).join("");
@@ -3245,90 +3325,88 @@ class LibreveeLightCard extends HTMLElement {
     const srcBtn = (key, ic, label) =>
       `<button type="button" role="tab" data-act="src" data-src="${key}" aria-selected="false">${icon(ic, 18)}<span>${label}</span></button>`;
 
-    this._miniIo?.disconnect();
-    this._miniIo = null;
     this.shadowRoot.innerHTML = `<style>${STYLES}</style>
     <ha-card>
       <div class="ll" data-model="${this._model}">
-        <div class="ll-mini-dock">
-          <button type="button" class="ll-mini" data-act="mini" data-r="mini" aria-label="Show the lamp" tabindex="-1">
-            <span class="ll-mini-lamp" aria-hidden="true">${miniLamp}</span>
-            <span class="ll-mini-text"><span class="ll-mini-name" data-r="miniName"></span><span class="ll-mini-sub" data-r="miniSub"></span></span>
-            <span class="ll-mini-chip" data-r="miniChip" hidden></span>
-            <span class="ll-mini-up">${icon("chevU", 20)}</span>
-          </button>
-        </div>
         <div class="ll-head">
           <div class="ll-title"><h2 data-r="name"></h2><div class="ll-sub" data-r="sub"></div></div>
           <button type="button" class="ll-power" data-act="power" data-r="power" aria-pressed="false" aria-label="Power">${icon("power", 24)}</button>
         </div>
         <div class="ll-main">
-          <div class="ll-side ll-col-stage">
-            <div class="ll-stage" data-r="stage">
-              <div class="ll-stage-top"><div data-r="chipL"></div><div data-r="chipR"></div></div>
-              <div class="ll-ringbar" data-r="ringBar" hidden>
-                <button type="button" class="ll-ring-back" data-act="ring-exit">${icon("chevL", 20)}<span>Whole lamp</span></button>
-                <button type="button" class="ll-ring-done" data-act="ring-exit">Done</button>
+          <div class="ll-col-stage">
+            <div class="ll-stage-slot" data-r="stageSlot">
+              <div class="ll-stage" data-r="stage" data-model="${this._model}">
+                <div class="ll-stage-top"><div data-r="chipL"></div><div data-r="chipR"></div></div>
+                <div class="ll-ringbar" data-r="ringBar" hidden>
+                  <button type="button" class="ll-ring-back" data-act="ring-exit">${icon("chevL", 20)}<span>Whole lamp</span></button>
+                  <button type="button" class="ll-ring-done" data-act="ring-exit">Done</button>
+                </div>
+                <div class="ll-ring-hint" data-r="ringHint" hidden>Tap slices to colour them, then press Done</div>
+                ${art}
               </div>
-              <div class="ll-ring-hint" data-r="ringHint" hidden>Tap segments to colour them · Done to finish</div>
-              ${art}
             </div>
-            <div class="ll-assumed" data-r="assumedNote" title="The lamp cannot report its scene, zones or segments, so these show what was last set.">${icon("history", 15)}<span>Scenes and zones show what was last set.</span></div>
           </div>
           <div class="ll-side">
             <div data-r="offline"></div>
-            <div class="ll-tabs" role="tablist" aria-label="Lamp controls">
-              ${tabs.map((t) => `<button type="button" role="tab" class="ll-tab" data-act="tab" data-tab="${t.key}" aria-selected="false" id="llt-${t.key}">${icon(t.icon, 20)}<span>${t.label}</span></button>`).join("")}
-            </div>
 
-            <div class="ll-pane" data-pane="light" role="tabpanel" aria-labelledby="llt-light">
-              <section class="ll-section">
-                <div class="ll-section-head"><h3 data-r="lightTitle">Light</h3></div>
-                <div class="ll-target" data-r="target" hidden></div>
-                <div data-r="briSlot"></div>
-              </section>
-              <section class="ll-section">
-                <div class="ll-section-head"><h3>Scenes</h3><button type="button" class="ll-link" data-act="tab" data-tab="scenes" data-r="qMore">See all${icon("chevR", 16)}</button></div>
-                <div class="ll-rail ll-qrail" data-r="qRail" role="group" aria-label="Quick scenes"></div>
-              </section>
-              ${
-                M.zones
-                  ? `<section class="ll-section">
-                <div class="ll-section-head"><h3>Zones</h3><span class="ll-last" data-r="zonesLast" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
-                <div class="ll-zones" data-r="zones">${zoneTiles}</div>
-                <p class="ll-note" data-r="rule">The lamp lights at most two zones at once.</p>
-                <div data-r="motorLightSlot"></div>
-                <div data-r="speedSlot"></div>
-              </section>`
-                  : ""
-              }
-              <section class="ll-section">
-                <div class="ll-section-head"><h3>Colour</h3></div>
-                <div data-r="pickSlot"></div>
-              </section>
-              <details class="ll-hand" data-r="routines">
-                <summary>${icon("sun", 18)}<span>Routines &amp; lamp settings</span><span class="ll-sum-badges" data-r="rtBadges"></span>${icon("chevR", 16)}</summary>
-                <div class="ll-hand-body" data-r="rtBody"></div>
-              </details>
+            <div class="ll-pane ll-light" data-pane="light">
+              <div data-r="briSlot"></div>
+              ${M.zones ? `<div class="ll-zones" data-r="zones" role="group" aria-label="Lamp zones">${zoneChips}</div>` : ""}
+              <div class="ll-colrow" data-r="colRow" role="group" aria-label="Colour"></div>
+              <div class="ll-adjust" data-r="adjust" data-open="0">
+                <div class="ll-adjust-clip">
+                  <div class="ll-adjust-in" data-r="adjustIn" role="group" aria-label="Adjust colour" inert>
+                    ${M.zones ? `<div class="ll-switch ll-tsel" data-r="target" role="group" aria-label="What to change">${targetBtns}</div><div class="ll-offer" data-r="offer" hidden></div>` : ""}
+                    <div data-r="pickSlot"></div>
+                    ${M.zones ? `<div data-r="speedSlot"></div><div data-r="motorLightSlot"></div>` : ""}
+                    <button type="button" class="ll-btn sm" data-act="adjust-close">Done</button>
+                  </div>
+                </div>
+              </div>
+              <div class="ll-rail ll-qrail" data-r="qRail" role="group" aria-label="Scenes"></div>
             </div>
+            <div class="ll-dockslot"><nav class="ll-dock" data-r="dock" aria-label="Lamp tools">${dock}</nav><div class="ll-dockpv" data-r="dockPv" hidden></div></div>
+          </div>
+        </div>
+      </div>
+      <dialog class="ll-ws" data-r="ws" aria-labelledby="ll-ws-title">
+        <div class="ll-ws-win" data-r="wsWin">
+          <div class="ll-ws-stage" data-r="wsStage"></div>
+          <div class="ll-ws-main">
+            <header class="ll-ws-head">
+              <div class="ll-ws-ttl"><h2 id="ll-ws-title" data-r="wsTitle"></h2><span class="ll-ws-lamp" data-r="wsLamp"></span></div>
+              <button type="button" class="ll-btn primary ll-ws-done" data-act="ws-close" autofocus>Done</button>
+            </header>
+            <div class="ll-subtabs" role="tablist" aria-label="Create" data-r="subTabs" hidden></div>
+            <div class="ll-ws-body" data-r="wsBody">
 
-            <div class="ll-pane" data-pane="scenes" role="tabpanel" aria-labelledby="llt-scenes" hidden>
+            <div class="ll-pane" data-pane="scenes" hidden>
               <div class="ll-src" role="tablist" aria-label="Where to look">
                 ${srcBtn("govee", "sparkle", "Govee")}${srcBtn("looks", "bookmark", "My looks")}${srcBtn("palettes", "palette", "Palettes")}
               </div>
               <div class="ll-src ll-psrc" data-r="palSrc" role="group" aria-label="Palette source" hidden></div>
               <div class="ll-section">
-                <div class="ll-search">${icon("search", 20)}<input type="search" data-r="q" placeholder="Search scenes" aria-label="Search" autocomplete="off" enterkeyhint="search"><button type="button" data-act="qclear" aria-label="Clear search" hidden>${icon("close", 18)}</button></div>
+                <div class="ll-searchrow">
+                  <div class="ll-search">${icon("search", 20)}<input type="search" data-r="q" placeholder="Search" aria-label="Search scenes" autocomplete="off" enterkeyhint="search"><button type="button" data-act="qclear" aria-label="Clear search" hidden>${icon("close", 18)}</button></div>
+                  <div class="ll-tapmode" data-r="tapMode" hidden>
+                    <span class="ll-tapmode-l" id="ll-tap-l">Tap a scene to</span>
+                    <div class="ll-switch" role="group" aria-labelledby="ll-tap-l">
+                      <button type="button" data-act="tapmode" data-v="play" aria-pressed="true" class="is-on">Play</button>
+                      <button type="button" data-act="tapmode" data-v="preview" aria-pressed="false" title="Preview for ${PREVIEW_SECONDS} seconds">Preview</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="ll-rail" data-r="chips" role="group" aria-label="Filters"></div>
                 <div class="ll-unlock-wrap" data-r="unlocked" hidden></div>
                 <div class="ll-themes" data-r="themes" hidden></div>
-                <div class="ll-rail" data-r="chips" role="group" aria-label="Filters"></div>
                 <div data-r="grid"></div>
                 <div data-r="gridFoot"></div>
               </div>
             </div>
 
-            <div class="ll-pane" data-pane="studio" role="tabpanel" aria-labelledby="llt-studio" hidden>
+            <div class="ll-pane" data-pane="studio" hidden>
               <div class="ll-editing" data-r="editing" hidden></div>
+              <div data-sub="ideas">
               <section class="ll-section ll-quick" aria-label="Quick start">
                 <div class="ll-section-head"><h3>Start here</h3></div>
                 <button type="button" class="ll-surprise" data-act="surprise" data-r="surprise" aria-busy="false">
@@ -3346,26 +3424,25 @@ class LibreveeLightCard extends HTMLElement {
                   <div class="ll-draft-row"><button type="button" class="ll-btn" data-act="again" data-r="again">${icon("refresh", 16)}Try another</button><button type="button" class="ll-btn ghost" data-act="draft-undo" data-r="draftUndo">${icon("history", 16)}Undo</button></div>
                 </div>
               </section>
-              <details class="ll-hand" data-r="hand"><summary>${icon("sliders", 18)}<span>Build it by hand</span>${icon("chevR", 16)}</summary><div class="ll-hand-body">
+              </div>
+              <div data-sub="colours">
               ${
                 M.zones
                   ? `<section class="ll-section">
-                <div class="ll-section-head"><h3>Layers</h3><span class="ll-last" data-r="layersLast" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span></div>
                 <div class="ll-layers" role="tablist" aria-label="Lamp layer" data-r="layers">${layerTabs}</div>
                 <div class="ll-layer-bar" data-r="layerBar"></div>
               </section>`
                   : ""
               }
               <section class="ll-section" data-r="panelLight" hidden>
-                <div class="ll-section-head"><h3 data-r="panelLightTitle">Colour</h3></div>
+                <div class="ll-section-head ll-sr" ><h3 data-r="panelLightTitle">Colour</h3></div>
                 <div data-r="lBriSlot"></div>
                 <div data-r="lPickSlot"></div>
-                <div data-r="motorStudioSlot"></div>
                 <div data-r="lSpeedSlot"></div>
               </section>
               <div class="ll-pane" data-r="panelSeg" style="gap:18px">
                 <section class="ll-section">
-                  <div class="ll-section-head"><h3>${M.segLabel}</h3><span class="ll-last" title="The lamp cannot report segment colours">${icon("history", 14)}Last set</span></div>
+                  ${M.zones ? "" : `<div class="ll-section-head"><h3>${M.segLabel}</h3><span class="ll-last" title="The lamp cannot report segment colours">${icon("history", 14)}Last set</span></div>`}
                   <p class="ll-note" data-r="segHelp"></p>
                   <div class="ll-strip-wrap">
                     <div class="ll-strip" data-r="strip" style="--cols:${n <= 8 ? n : Math.ceil(n / 2)}">${cells}</div>
@@ -3423,8 +3500,16 @@ class LibreveeLightCard extends HTMLElement {
                   <div data-r="hdPickSlot"></div>
                 </section>
                 <section class="ll-section">
+                  <div class="ll-section-head"><h3>Ready-made colours</h3></div>
+                  <div class="ll-palettes">${GRADIENTS.map((g) => `<button type="button" class="ll-pal" data-act="hd-preset" data-name="${g.name}"><i style="--g:linear-gradient(to right,${g.stops.join(",")})"></i>${g.name}</button>`).join("")}</div>
+                </section>
+              </div>
+              </div>
+              <div data-sub="motion">
+              <div class="ll-hd-pane" data-r="panelHdMotion" hidden>
+                <section class="ll-section">
                   <div class="ll-section-head"><h3>Motion</h3></div>
-                  <div class="ll-rail" data-r="hdMotionRail" role="group" aria-label="Motion">
+                  <div class="ll-chips" data-r="hdMotionRail" role="group" aria-label="Motion">
                     ${HD_MOTIONS.map(([k, l]) => `<button type="button" class="ll-chip" data-act="hd-motion" data-v="${k}" aria-pressed="${k === "still"}">${l}</button>`).join("")}
                   </div>
                   <div class="ll-hd-mic-note" data-r="hdMicNote" role="status" hidden>
@@ -3440,17 +3525,13 @@ class LibreveeLightCard extends HTMLElement {
                     <div data-r="hdColdSlot"></div>
                   </div>
                 </section>
-                <section class="ll-section">
-                  <div class="ll-section-head"><h3>Ready-made colours</h3></div>
-                  <div class="ll-palettes">${GRADIENTS.map((g) => `<button type="button" class="ll-pal" data-act="hd-preset" data-name="${g.name}"><i style="--g:linear-gradient(to right,${g.stops.join(",")})"></i>${g.name}</button>`).join("")}</div>
-                </section>
               </div>
               ${
                 M.zones
                   ? `<div class="ll-upl-stream" data-r="panelUplStream" hidden>
                 <section class="ll-section">
                   <div class="ll-section-head"><h3>Motion</h3></div>
-                  <div class="ll-rail" data-r="uplMotionRail" role="group" aria-label="Motion">
+                  <div class="ll-chips" data-r="uplMotionRail" role="group" aria-label="Motion">
                     ${HD_MOTIONS.map(([k, l]) => `<button type="button" class="ll-chip" data-act="upl-motion" data-v="${k}" aria-pressed="${k === "still"}">${l}</button>`).join("")}
                   </div>
                   <div class="ll-hd-mic-note" data-r="uplMicNote" role="status" hidden>
@@ -3477,8 +3558,12 @@ class LibreveeLightCard extends HTMLElement {
               </div>`
                   : ""
               }
+              <section class="ll-section" data-r="motorSec" hidden><div data-r="motorStudioSlot"></div></section>
+              </div>
+              <div data-sub="rooms">
               <section class="ll-section ll-sync-sec" data-r="syncPanel" hidden>
                 <div class="ll-section-head"><h3>Sync rooms</h3><span class="ll-last ll-hd-count" data-r="syncBadge" hidden></span></div>
+                <p class="ll-note">Pick the other lamps to copy this lamp's lights and motion to. They follow live until you stop the sync.</p>
                 <div class="ll-sync-chips" data-r="syncSiblings" role="group" aria-label="Rooms to sync"></div>
                 <div class="ll-sync-opts" data-r="syncOpts" hidden>
                   <div class="ll-switch ll-sync-modes" data-r="syncModes" role="group" aria-label="Sync mode">
@@ -3494,26 +3579,31 @@ class LibreveeLightCard extends HTMLElement {
                   </div>
                 </div>
               </section>
-              <section class="ll-savebar">
-                <h3 data-r="saveTitle">Save as a look</h3>
-                <p class="ll-note" data-r="saveNote"></p>
-                <button type="button" class="ll-btn primary wide" data-act="save-changes" data-r="saveChanges" hidden></button>
-                <div class="ll-save">
-                  <input type="text" data-r="lookName" placeholder="Name your look" aria-label="Look name" maxlength="40" autocomplete="off" enterkeyhint="done">
-                  <button type="button" class="ll-btn primary" data-act="save-look" data-r="saveBtn">${icon("bookmark", 18)}Save look</button>
-                </div>
-              </section>
-              </div></details>
+              </div>
             </div>
 
-            <div class="ll-pane" data-pane="music" role="tabpanel" aria-labelledby="llt-music" hidden>
+            <div class="ll-pane" data-pane="music" hidden>
               <section class="ll-section" data-r="musicBody"></section>
+              <section class="ll-section" data-r="musicMic" hidden></section>
             </div>
+            <div class="ll-pane" data-pane="settings" hidden>
+              <div class="ll-rows" data-r="rtBody"></div>
+            </div>
+            </div>
+            <footer class="ll-ws-foot" data-r="wsFoot" hidden>
+              <button type="button" class="ll-btn primary wide" data-act="save-changes" data-r="saveChanges" hidden></button>
+              <p class="ll-foot-note" data-r="saveNote" id="ll-save-note" hidden></p>
+              <div class="ll-save">
+                <input type="text" data-r="lookName" placeholder="Name your look" aria-label="Look name" aria-describedby="ll-save-note" maxlength="40" autocomplete="off" enterkeyhint="done">
+                <button type="button" class="ll-btn primary" data-act="save-look" data-r="saveBtn">${icon("bookmark", 18)}Save look</button>
+              </div>
+            </footer>
           </div>
+          <div class="ll-pv-wrap" data-r="wsPv" hidden></div>
+          <div class="ll-toast-wrap" data-r="wsToast"></div>
         </div>
-      </div>
+      </dialog>
       <div data-r="sheet" hidden></div>
-      <div class="ll-pv-wrap" data-r="pv" hidden></div>
       <div class="ll-toast-wrap" data-r="toast"></div>
     </ha-card>`;
 
@@ -3530,18 +3620,31 @@ class LibreveeLightCard extends HTMLElement {
       ringBar: q('[data-r="ringBar"]'),
       ringHint: q('[data-r="ringHint"]'),
       offline: q('[data-r="offline"]'),
-      tabs: [...root.querySelectorAll(".ll-tab")],
-      panes: [...root.querySelectorAll(".ll-pane[data-pane]")],
+      dks: [...root.querySelectorAll(".ll-dk")],
+      panes: [...root.querySelectorAll(".ll-ws .ll-pane[data-pane]")],
+      ws: q('[data-r="ws"]'),
+      wsWin: q('[data-r="wsWin"]'),
+      wsStage: q('[data-r="wsStage"]'),
+      wsTitle: q('[data-r="wsTitle"]'),
+      wsLamp: q('[data-r="wsLamp"]'),
+      wsBody: q('[data-r="wsBody"]'),
+      wsFoot: q('[data-r="wsFoot"]'),
+      subTabs: q('[data-r="subTabs"]'),
+      stageSlot: q('[data-r="stageSlot"]'),
+      adjust: q('[data-r="adjust"]'),
+      adjustIn: q('[data-r="adjustIn"]'),
+      offer: q('[data-r="offer"]'),
+      colRow: q('[data-r="colRow"]'),
+      dock: q('[data-r="dock"]'),
+      tapMode: q('[data-r="tapMode"]'),
+      panelHdMotion: q('[data-r="panelHdMotion"]'),
+      motorSec: q('[data-r="motorSec"]'),
+      musicMic: q('[data-r="musicMic"]'),
       zones: q('[data-r="zones"]'),
-      zonesLast: q('[data-r="zonesLast"]'),
       layersLast: q('[data-r="layersLast"]'),
-      rule: q('[data-r="rule"]'),
       target: q('[data-r="target"]'),
-      lightTitle: q('[data-r="lightTitle"]'),
-      hand: q('[data-r="hand"]'),
       palSrc: q('[data-r="palSrc"]'),
       qRail: q('[data-r="qRail"]'),
-      qMore: q('[data-r="qMore"]'),
       strip: q('[data-r="strip"]'),
       segHelp: q('[data-r="segHelp"]'),
       segTitle: q('[data-r="segTitle"]'),
@@ -3579,14 +3682,8 @@ class LibreveeLightCard extends HTMLElement {
       hdInd: q('[data-r="hdInd"]'),
       lyraGrad: q("#llLine"),
       lyraFloor: q(".ll-lyra-floor"),
-      miniAura: q(".ll-mini-lamp .m-aura"),
-      miniLine: q(".ll-mini-lamp .m-line"),
       gradRow: q('[data-r="gradRow"]'),
-      assumedNote: q('[data-r="assumedNote"]'),
-      routines: q('[data-r="routines"]'),
-      rtBadges: q('[data-r="rtBadges"]'),
       rtBody: q('[data-r="rtBody"]'),
-      saveTitle: q('[data-r="saveTitle"]'),
       saveNote: q('[data-r="saveNote"]'),
       saveChanges: q('[data-r="saveChanges"]'),
       saveBtn: q('[data-r="saveBtn"]'),
@@ -3599,7 +3696,9 @@ class LibreveeLightCard extends HTMLElement {
       srcBtns: [...root.querySelectorAll("[data-src]")],
       sheet: q('[data-r="sheet"]'),
       toast: q('[data-r="toast"]'),
-      pv: q('[data-r="pv"]'),
+      dockPv: q('[data-r="dockPv"]'),
+      wsPv: q('[data-r="wsPv"]'),
+      wsToast: q('[data-r="wsToast"]'),
       draftSaveRow: q('[data-r="draftSaveRow"]'),
       draftUndo: q('[data-r="draftUndo"]'),
       musicBody: q('[data-r="musicBody"]'),
@@ -3621,25 +3720,25 @@ class LibreveeLightCard extends HTMLElement {
       draftNote: q('[data-r="draftNote"]'),
       draftName: q('[data-r="draftName"]'),
       again: q('[data-r="again"]'),
-      mini: q('[data-r="mini"]'),
-      miniName: q('[data-r="miniName"]'),
-      miniSub: q('[data-r="miniSub"]'),
-      miniChip: q('[data-r="miniChip"]'),
     };
 
-    // Light tab: whole lamp or one zone.
+    // Light card: whole lamp or one zone. The fat bar names what it changes.
     this._briLight = makeSlider({
       label: "Brightness",
       min: 1,
       max: 100,
+      fat: true,
       format: (v) => this._briText(v),
       onInput: (v) => this._setBrightness(v),
       onChange: (v) => this._setBrightness(v),
     });
-    this._pickLight = makePicker({
-      color: (rgb) => this._setColour(rgb, null),
-      white: (k) => this._setColour(null, k),
-    });
+    this._pickLight = makePicker(
+      {
+        color: (rgb) => this._setColour(rgb, null),
+        white: (k) => this._setColour(null, k),
+      },
+      { swatches: false }
+    );
     q('[data-r="briSlot"]').appendChild(this._briLight.el);
     q('[data-r="pickSlot"]').appendChild(this._pickLight.el);
 
@@ -3820,7 +3919,10 @@ class LibreveeLightCard extends HTMLElement {
       if (e.target instanceof HTMLImageElement) e.target.remove();
     }, true);
     root.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this._ring && !this._ui.sheet) this._setRing(false);
+      if (e.key === "Escape" && this._ring && !this._ui.sheet) {
+        e.preventDefault();
+        this._setRing(false);
+      }
       if (e.key === "Escape" && this._ui.sheet) this._closeSheet();
       if ((e.key === "Enter" || e.key === " ") && e.target.closest?.(".ll-art [data-act]")) {
         e.preventDefault();
@@ -3845,6 +3947,9 @@ class LibreveeLightCard extends HTMLElement {
       if (this._ui.src === "palettes") this._queuePalettes();
       else this._updateExplore(this._v, true);
     });
+    this._r.wsBody.addEventListener("scroll", () => this._moreCheck(true), { passive: true });
+    this._r.lookName.addEventListener("focus", () => this._updateSave());
+    this._r.lookName.addEventListener("blur", () => this._updateSave());
     this._r.lookName.addEventListener("input", () => {
       this._ui.name = this._r.lookName.value;
       this._updateSave();
@@ -3854,15 +3959,34 @@ class LibreveeLightCard extends HTMLElement {
       this._updateSave();
     });
     this._r.photo.addEventListener("change", () => this._photo(this._r.photo.files?.[0]));
-    this._r.hand?.addEventListener("toggle", () => {
-      if (this._v?.isHd) this._paintLyraHdIndicator(this._v);
+    this._r.ws.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      if (this._ui.sheet) return;
+      if (this._ring) this._setRing(false);
+      else this._closeWs();
     });
-    root.querySelector(".ll-tabs").addEventListener("keydown", (e) => {
+    this._r.subTabs.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
-      const keys = this._tabsAvailable().map((t) => t.key);
-      const next = keys[(keys.indexOf(this._tab) + (e.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length];
-      this._selectTab(next);
-      this._r.tabs.find((b) => b.dataset.tab === next)?.focus();
+      const tabs = [...this._r.subTabs.querySelectorAll('[role="tab"]')];
+      const i = tabs.indexOf(e.target.closest('[role="tab"]'));
+      if (i < 0) return;
+      const next = tabs[(i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+      this._setSub(next.dataset.sub);
+      next.focus();
+    });
+    // Rails fade at whichever edge still has more to scroll to, so an item is never cut off without a hint.
+    root.addEventListener("scroll", (e) => this._fadeRail(e.target), true);
+    this._colRo?.disconnect();
+    this._colRo = typeof ResizeObserver === "function" ? new ResizeObserver(() => this._fitColRow()) : null;
+    this._colRo?.observe(this._r.colRow);
+    this._rtShapeSig = "";
+    this._r.rtBody.addEventListener("input", (e) => {
+      const inp = e.target?.closest?.("[data-rt]");
+      if (inp) this._onRoutineInput(inp, false);
+    });
+    this._r.rtBody.addEventListener("change", (e) => {
+      const inp = e.target?.closest?.("[data-rt]");
+      if (inp) this._onRoutineInput(inp, true);
     });
     this._built = true;
     this._ui.sig = "";
@@ -4009,12 +4133,6 @@ class LibreveeLightCard extends HTMLElement {
     }
     r.sub.textContent = sub;
     r.sub.dataset.tone = tone;
-    r.miniName.textContent = v.name;
-    r.miniSub.textContent = v.offline ? "Offline" : v.on ? `On · ${v.bri}%` : "Off";
-    const chip = v.on ? v.scene || v.look?.name || "" : "";
-    r.miniChip.textContent = chip;
-    r.miniChip.hidden = !chip;
-    this._miniWatch();
     r.power.setAttribute("aria-pressed", v.on ? "true" : "false");
     r.power.setAttribute("aria-label", v.on ? "Turn off" : "Turn on");
     r.power.disabled = v.offline;
@@ -4023,36 +4141,98 @@ class LibreveeLightCard extends HTMLElement {
       ? `<div class="ll-offline">${icon("offline", 20)}<span>The lamp is not answering. Controls are paused until it is back.</span></div>`
       : "";
     this.shadowRoot.querySelectorAll(".ll-pane").forEach((p) => p.classList.toggle("ll-locked", v.offline));
-    r.art.closest(".ll").dataset.liveZones = v.liveZones ? "1" : "0";
-    if (r.zonesLast) r.zonesLast.hidden = v.liveZones;
+    r.ws.parentElement.dataset.liveZones = v.liveZones ? "1" : "0";
     if (r.layersLast) r.layersLast.hidden = v.liveZones;
 
     this._pvSync();
     this._syncReconcileStream(v);
     this._paintStage(v);
     this._paintChips(v);
-    this._paintTabs();
+    this._paintWs();
     this._updateLight(v);
-    this._updateRoutines(v);
+    this._rtState(v);
     this._updateQuickScenes(v);
-    if (this._tab === "studio") this._updateStudio(v);
-    if (this._tab === "scenes") this._updateExplore(v, false);
-    this._updateMusic(v);
+    if (this._ws.open) this._updateWs(v, false);
     this._animSync();
   }
 
-  _paintTabs() {
+  // Dock, workspace title, sub-tabs and which pane shows. Cheap and signature-guarded; runs on every update.
+  _paintWs() {
     const r = this._r;
-    for (const b of r.tabs) {
-      const on = b.dataset.tab === this._tab;
-      b.setAttribute("aria-selected", on ? "true" : "false");
-      b.tabIndex = on ? 0 : -1;
+    const v = this._v;
+    const open = this._ws.open;
+    const tab = this._tab;
+    let shown = 0;
+    for (const b of r.dks) {
+      const k = b.dataset.tab;
+      const gone = k === "music" && !this._hasMusic();
+      b.hidden = gone;
+      if (!gone) shown++;
+      b.classList.toggle("is-open", open && tab === k);
+      b.classList.toggle("is-live", Boolean(v && ((k === "music" && this._musicIsOn()) || (k === "studio" && (v.activeStream || this._sync.active)))));
     }
-    for (const p of r.panes) p.hidden = p.dataset.pane !== this._tab;
-    // Lyra's numbers show in Studio on stock lamps; HD 132-LED lamps use the continuous stop bar instead.
-    const paint = this._tab === "studio" && !MODELS[this._model].zones && !this._v?.isHd;
-    r.art.classList.toggle("show-labels", paint);
-    r.art.closest(".ll").dataset.tab = this._tab;
+    r.dock.dataset.n = String(shown);
+    if (!open) return;
+    r.wsTitle.textContent = { scenes: "Scenes", studio: "Create a look", music: "Music", settings: "Settings" }[tab];
+    r.wsLamp.textContent = v?.name || "";
+    for (const p of r.panes) p.hidden = p.dataset.pane !== tab;
+    r.wsFoot.hidden = tab !== "studio";
+    const subs = tab === "studio" ? this._subTabs(v) : [];
+    if (tab === "studio" && !subs.some(([k]) => k === this._ws.sub)) this._ws.sub = "ideas";
+    const sig = `${tab}|${this._ws.sub}|${subs.map(([k]) => k).join(",")}`;
+    if (r.subTabs.dataset.sig !== sig) {
+      r.subTabs.dataset.sig = sig;
+      r.subTabs.hidden = tab !== "studio";
+      r.subTabs.innerHTML = subs
+        .map(([k, l]) => `<button type="button" role="tab" class="ll-subtab" data-act="sub" data-sub="${k}" aria-selected="${k === this._ws.sub}" tabindex="${k === this._ws.sub ? 0 : -1}">${l}</button>`)
+        .join("");
+      for (const s of r.wsBody.querySelectorAll("[data-sub]")) s.hidden = s.dataset.sub !== this._ws.sub;
+    }
+    r.stage.dataset.tab = tab;
+    // Lyra's numbers show over the drawing in Create > Colours on stock lamps; HD lamps use the continuous stop bar instead.
+    r.art.classList.toggle("show-labels", tab === "studio" && this._ws.sub === "colours" && !MODELS[this._model].zones && !v?.isHd);
+  }
+
+  // The sub-tabs Create offers for this lamp: only those with something to show.
+  _subTabs(v) {
+    const M = MODELS[this._model];
+    const out = [["ideas", "Ideas"], ["colours", "Colours"]];
+    if (v && ((v.isHd && !M.zones) || v.isHdUpl || v.supportsMotor)) out.push(["motion", "Motion"]);
+    if (v && (v.isHd || v.isHdUpl) && this._syncSiblings().length) out.push(["rooms", "Rooms"]);
+    return out;
+  }
+
+  _setSub(sub) {
+    if (this._ws.sub === sub) return;
+    this._ws.sub = sub;
+    if (sub !== "colours") this._setRing(false);
+    this._paintWs();
+    if (this._v) {
+      this._updateStudio(this._v);
+      this._paintLyraHdIndicator(this._v);
+    }
+    this._updateSave();
+    this._r.wsBody.scrollTop = 0;
+    this._scanRails();
+  }
+
+  // Only the open workspace is kept current. Opening one refreshes it (force).
+  _updateWs(v, force) {
+    switch (this._tab) {
+      case "studio":
+        this._updateStudio(v);
+        break;
+      case "scenes":
+        this._updateExplore(v, force);
+        break;
+      case "music":
+        this._updateMusic(v);
+        this._renderRoutines(v);
+        break;
+      case "settings":
+        this._renderRoutines(v);
+        break;
+    }
   }
 
   _paintChips(v) {
@@ -4090,9 +4270,6 @@ class LibreveeLightCard extends HTMLElement {
     }
     const floorSeg = order === "top" ? n - 1 : 0;
     if (this._r.lyraFloor) this._r.lyraFloor.style.fill = `var(--c${floorSeg})`;
-    const lineStops = Array.from({ length: n }, (_, pos) => `var(--c${order === "top" ? pos : n - 1 - pos})`).join(",");
-    if (this._r.miniAura) this._r.miniAura.style.background = `linear-gradient(${lineStops})`;
-    if (this._r.miniLine) this._r.miniLine.style.background = `linear-gradient(${lineStops})`;
   }
 
   // Paint `<linearGradient id="llLine">` with continuous multi-stop SVG stops (or crisp band stops).
@@ -4124,14 +4301,11 @@ class LibreveeLightCard extends HTMLElement {
     if (this._r.lyraFloor && this._r.lyraFloor.style.fill !== bottomColor) {
       this._r.lyraFloor.style.fill = bottomColor;
     }
-    const miniCss = `linear-gradient(to bottom, ${mapped.map((e) => `${cssRgb(e.color)} ${(clamp(e.off, 0, 1) * 100).toFixed(1)}%`).join(", ")})`;
-    if (this._r.miniAura) this._r.miniAura.style.background = miniCss;
-    if (this._r.miniLine) this._r.miniLine.style.background = miniCss;
   }
 
   _paintLyraWhiteWash(warm, cold, st, lit) {
     const art = this._r.art;
-    const wash = lit ? hdWhiteBlendWash(warm, cold) : null;
+    const wash = lit ? hdWhiteBlendWash(warm, cold, MODELS[this._model].kelvin) : null;
     if (!wash) {
       art.style.setProperty("--wb-col", "transparent");
       art.style.setProperty("--wb-op", "0");
@@ -4145,7 +4319,7 @@ class LibreveeLightCard extends HTMLElement {
   _paintLyraHdIndicator(v) {
     const ind = this._r.hdInd;
     if (!ind) return;
-    const show = Boolean(v.isHd && this._model === "h6072" && this._tab === "studio" && this._r.hand?.open && this._hd?.stops?.length);
+    const show = Boolean(v.isHd && this._model === "h6072" && this._tab === "studio" && this._ws.sub === "colours" && this._hd?.stops?.length);
     ind.hidden = !show;
     if (!show) return;
     const sel = this._hd.stops.find((s) => s.id === this._hd.selectedId) || this._hd.stops[0];
@@ -4169,10 +4343,7 @@ class LibreveeLightCard extends HTMLElement {
     art.dataset.lit = lit ? "1" : "0";
     art.classList.toggle("is-off-hw", v.offline);
     art.classList.toggle("is-scene", Boolean(v.scene) && lit && !this._anim?.data);
-    const set = (k, val) => {
-      art.style.setProperty(k, val);
-      r.mini.style.setProperty(k, val);
-    };
+    const set = (k, val) => art.style.setProperty(k, val);
     let glowA = "transparent";
     let glowB = "transparent";
     if (this._model === "h6072") {
@@ -4220,7 +4391,7 @@ class LibreveeLightCard extends HTMLElement {
       const uplSrc = this._uplStreamSource(v);
       const uplStreamLit = Boolean(lit && uplSrc);
       const ringCols = this._uplRingCols(v);
-      const ripWash = uplStreamLit ? hdWhiteBlendWash(uplSrc.ripple_warm_white, uplSrc.ripple_cold_white) : null;
+      const ripWash = uplStreamLit ? hdWhiteBlendWash(uplSrc.ripple_warm_white, uplSrc.ripple_cold_white, MODELS[this._model].kelvin) : null;
       const ripColor = uplStreamLit && uplSrc.ripple_color ? uplSrc.ripple_color : zr.display;
       const ripBase = ripWash ? mixRgb(ripColor, ripWash.rgb, clamp(ripWash.strength * 0.5, 0, 0.6)) : ripColor;
       const ripOn = lit && (zr.on || uplStreamLit);
@@ -4243,7 +4414,7 @@ class LibreveeLightCard extends HTMLElement {
       const sideOn = lit && (zs.on || uplStreamLit);
       const sideBri = uplStreamLit ? clamp(uplSrc.brightness ?? v.bri, 1, 100) : zs.bri;
       set("--side-op", sideOn ? String(glowStrength(sideBri)) : "0");
-      const botWash = uplStreamLit ? hdWhiteBlendWash(uplSrc.warm_white, uplSrc.cold_white) : null;
+      const botWash = uplStreamLit ? hdWhiteBlendWash(uplSrc.warm_white, uplSrc.cold_white, MODELS[this._model].kelvin) : null;
       const botOn = lit && (zb.on || Boolean(botWash));
       // The downlight is white only (2700-6500 K), so its glow always follows the zone's colour temperature.
       const botRgb = botWash ? botWash.rgb : cctTint(zb.kelvin);
@@ -4254,12 +4425,11 @@ class LibreveeLightCard extends HTMLElement {
       if (botOn) glowB = cssRgb(botRgb, 0.34 * downStrength(botBri));
       else if (sideOn) glowB = cssRgb([0, 1, 2].map((ch) => Math.round(ringCols.reduce((s, c) => s + c.rgb[ch], 0) / ringCols.length)), 0.26 * glowStrength(sideBri));
     }
-    for (const el of [r.stage, r.mini]) {
-      el.style.setProperty("--ll-glow-a", glowA);
-      el.style.setProperty("--ll-glow-b", glowB);
-    }
+    r.stage.style.setProperty("--ll-glow-a", glowA);
+    r.stage.style.setProperty("--ll-glow-b", glowB);
     if (!this._hdDragging) this._animApply();
-    const editing = this._tab === "studio" && !v.isHd && this._sel.size > 0;
+    const editing = this._tab === "studio" && this._ws.sub === "colours" && !v.isHd && this._sel.size > 0;
+    r.wsWin.dataset.grow = this._ring || editing ? "1" : "0";
     art.classList.toggle("has-sel", editing);
     art.querySelectorAll(".ll-sel").forEach((n) => n.classList.toggle("is-on", !v.isHd && this._sel.has(Number(n.dataset.sel))));
     art.querySelectorAll(".ll-rseg").forEach((n) => n.classList.toggle("is-sel", this._sel.has(Number(n.dataset.i))));
@@ -4278,50 +4448,48 @@ class LibreveeLightCard extends HTMLElement {
   _updateLight(v) {
     const M = MODELS[this._model];
     const r = this._r;
+    const t = this._target();
     if (M.zones) {
-      const label = (k) => ZONES.find((z) => z.key === k).label;
       for (const z of ZONES) {
         const zv = v.zones[z.key];
-        const tile = r.zones.querySelector(`.ll-zone[data-zone="${z.key}"]`);
-        tile.classList.toggle("is-target", this._zone === z.key);
-        tile.classList.toggle("is-off", !zv.on);
-        tile.style.setProperty("--zc", cssRgb(zv.display));
-        const main = tile.querySelector(".ll-zone-main");
-        main.setAttribute("aria-pressed", this._zone === z.key ? "true" : "false");
-        main.setAttribute("aria-label", `${z.label}, ${zv.on ? "on" : "off"}. Choose to change its colour`);
-        tile.querySelector("[data-zs]").textContent = zv.on ? (v.on ? `On, ${zv.bri}%` : "On when lamp is on") : "Off";
-        const act = tile.querySelector(".ll-zone-act");
-        act.setAttribute("aria-pressed", zv.on ? "true" : "false");
-        act.textContent = zv.on ? "Switch off" : "Switch on";
-        act.setAttribute("aria-label", `${zv.on ? "Switch off" : "Switch on"} ${ZONE_LABEL[z.key]}`);
-        act.disabled = !zv.has;
+        const chip = r.zones.querySelector(`.ll-zchip[data-zone="${z.key}"]`);
         const loser = this._willTurnOff(z.key, v.zones);
-        tile.querySelector("[data-zh]").textContent = loser ? `Turns off ${label(loser)}` : "";
+        chip.style.setProperty("--zc", cssRgb(zv.display));
+        chip.classList.toggle("is-off", !zv.on);
+        chip.classList.toggle("is-warn", Boolean(loser));
+        chip.setAttribute("aria-pressed", zv.on ? "true" : "false");
+        chip.disabled = !zv.has || v.offline;
+        const sub = loser ? `Drops ${ZONE_SHORT[loser]}` : zv.on ? "On" : "Off";
+        const subEl = chip.querySelector("[data-zs]");
+        if (subEl.textContent !== sub) subEl.textContent = sub;
+        const full = `${ZONE_SHORT[z.key]}, ${zv.on ? "on" : "off"}${loser ? `. Switching it on turns off ${ZONE_SHORT[loser]}` : ""}`;
+        chip.setAttribute("aria-label", full);
+        chip.title = full;
       }
-      const lit = ZONES.filter((z) => v.zones[z.key].on).length;
-      r.rule.textContent = v.isHdUpl && v.activeStream
-        ? "3-zone stream is running across ripple, side ring and bottom."
-        : lit >= 2
-          ? "Two zones are on. Switching on the third turns another one off."
-          : "The lamp lights at most two zones at once.";
+      for (const b of r.target.querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.zone === this._zone));
+      const off = t !== "all" && !v.zones[t].on;
+      const offer = off ? `<span>${ZONE_SHORT[t]} is off.</span><button type="button" class="ll-btn sm" data-act="zone-toggle" data-zone="${t}">Switch on</button>` : "";
+      if (r.offer.dataset.h !== offer) {
+        r.offer.dataset.h = offer;
+        r.offer.innerHTML = offer;
+        r.offer.hidden = !offer;
+      }
       const customMotor = v.supportsMotor && v.motorMode !== "stock";
       if (this._motorLight) {
-        this._motorLight.el.hidden = !v.supportsMotor;
+        this._motorLight.el.hidden = !(v.supportsMotor && t === "ripple");
         if (v.supportsMotor) {
           this._motorLight.sync({ mode: v.motorMode, freq: v.motorFreq, oscS: v.motorOscS, disabled: v.offline });
         }
       }
       this._speed.set(toNum(this._st("speed")?.state));
       this._speed.disabled(!this._map.speed);
-      this._speed.el.hidden = !this._map.speed || customMotor;
+      this._speed.el.hidden = t !== "ripple" || !this._map.speed || customMotor;
     }
-    const t = this._target();
     const tv = t === "all" ? { on: v.on, bri: v.bri, mode: v.mode, rgb: v.rgb, kelvin: v.kelvin } : v.zones[t];
-    r.lightTitle.textContent = t === "all" ? (M.zones ? "Whole lamp" : "Light") : `${ZONES.find((z) => z.key === t).label} light`;
-    r.target.hidden = t === "all";
-    if (t !== "all") {
-      const off = !tv.on;
-      r.target.innerHTML = `<span>${off ? `${ZONES.find((z) => z.key === t).label} is off. Changing it switches it on.` : `Changing <b>${ZONES.find((z) => z.key === t).label.toLowerCase()}</b> only`}</span><button type="button" class="ll-btn" data-act="zone-all">Whole lamp</button>`;
+    const lbl = t === "all" ? "Brightness" : `${ZONE_SHORT[t]} brightness`;
+    if (this._briLbl !== lbl) {
+      this._briLbl = lbl;
+      this._briLight.label(lbl);
     }
     this._briOff = !tv.bri;
     this._briLight.set(tv.bri || 1);
@@ -4334,6 +4502,70 @@ class LibreveeLightCard extends HTMLElement {
       range,
       allowColor,
     });
+    this._paintColRow(v, tv, allowColor);
+  }
+
+  // The colour row: two whites, then colours, then "Adjust". It never wraps: _fitColRow hides what does not fit.
+  _paintColRow(v, tv, allowColor) {
+    const r = this._r;
+    if (!r.colRow.firstChild) {
+      const [lo, hi] = MODELS[this._model].kelvin;
+      const whites = [["Warm white", clamp(2700, lo, hi)], ["Daylight", clamp(5000, lo, hi)]];
+      const cols = ["Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Violet", "Pink"].map((n) => SWATCHES.find((s) => s[0] === n));
+      r.colRow.innerHTML =
+        whites.map(([n, k]) => `<button type="button" class="ll-cs ll-cs-w" data-act="col" data-k="${k}" style="--sw:${rgbToHex(kelvinToRgb(k))}" aria-label="${n} ${k} K" title="${n} ${k} K" aria-pressed="false"></button>`).join("") +
+        cols.map(([n, hx]) => `<button type="button" class="ll-cs" data-act="col" data-hex="${hx}" style="--sw:${hx}" aria-label="${n}" title="${n}" aria-pressed="false"></button>`).join("") +
+        `<button type="button" class="ll-cs ll-cs-adj" data-act="adjust" aria-expanded="false" aria-label="Adjust colour"><span class="ll-cs-cur"></span>${icon("plus", 18)}</button>`;
+      this._colSw = [...r.colRow.querySelectorAll(".ll-cs:not(.ll-cs-adj)")];
+      this._fitColRow();
+    }
+    let active = -1;
+    this._colSw.forEach((b, i) => {
+      let on = false;
+      if (b.dataset.k) on = tv.mode === "white" && Math.abs(Number(b.dataset.k) - tv.kelvin) < 150;
+      else if (tv.mode === "color" && tv.rgb) on = hexToRgb(b.dataset.hex).every((c, j) => Math.abs(c - tv.rgb[j]) < 6);
+      if (on) active = i;
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", String(on));
+      b.disabled = v.offline || (!b.dataset.k && !allowColor);
+    });
+    const adj = r.colRow.querySelector(".ll-cs-adj");
+    adj.disabled = v.offline;
+    adj.style.setProperty("--cur", cssRgb(tv.mode === "white" ? kelvinToRgb(tv.kelvin) : tv.rgb || [255, 255, 255]));
+    this._colActive = active;
+    adj.classList.toggle("has-cur", active < 0 || this._colSw[active].hidden);
+  }
+
+  _fitColRow() {
+    const row = this._r?.colRow;
+    if (!row || !this._colSw?.length || !row.clientWidth) return;
+    const n = clamp(Math.floor((row.clientWidth - 8 - 40 - 8) / 48), 2, this._colSw.length);
+    this._colSw.forEach((b, i) => {
+      b.hidden = i >= n;
+    });
+    row.querySelector(".ll-cs-adj")?.classList.toggle("has-cur", this._colActive < 0 || this._colActive >= n);
+  }
+
+  _setAdjust(open, zone) {
+    const r = this._r;
+    if (zone && MODELS[this._model].zones) this._zone = zone;
+    r.adjust.dataset.open = open ? "1" : "0";
+    r.adjustIn.inert = !open;
+    r.colRow.querySelector(".ll-cs-adj")?.setAttribute("aria-expanded", String(open));
+    if (this._v) this._updateLight(this._v);
+    if (open) window.requestAnimationFrame(() => r.adjust.scrollIntoView?.({ block: "nearest", behavior: this._reduced ? "auto" : "smooth" }));
+  }
+
+  // Edge fades for horizontal rails: a hint on whichever side has more to scroll to.
+  _fadeRail(el) {
+    if (!el?.classList?.contains("ll-rail")) return;
+    const max = el.scrollWidth - el.clientWidth;
+    el.dataset.fl = el.scrollLeft > 2 ? "1" : "0";
+    el.dataset.fr = max > 2 && el.scrollLeft < max - 2 ? "1" : "0";
+  }
+
+  _scanRails() {
+    window.requestAnimationFrame(() => this.shadowRoot?.querySelectorAll(".ll-rail").forEach((el) => this._fadeRail(el)));
   }
 
   // ----- studio -----
@@ -4357,7 +4589,6 @@ class LibreveeLightCard extends HTMLElement {
       const sig = `${this._editing.name}`;
       if (r.editing.dataset.sig !== sig) {
         r.editing.dataset.sig = sig;
-        r.hand.open = true;
         r.editing.innerHTML = `<span>Editing <b>${esc(this._editing.name)}</b>. Changes show on the lamp as you make them.</span><button type="button" class="ll-btn sm" data-act="stop-edit">Done</button>`;
       }
     } else {
@@ -4368,6 +4599,7 @@ class LibreveeLightCard extends HTMLElement {
     this._updateQuick(v);
     const hdStudio = Boolean(v.isHd && !M.zones);
     if (r.panelHd) r.panelHd.hidden = !hdStudio;
+    if (r.panelHdMotion) r.panelHdMotion.hidden = !hdStudio;
     let segVisible = !hdStudio;
     if (M.zones) {
       const layer = this._layer;
@@ -4383,9 +4615,8 @@ class LibreveeLightCard extends HTMLElement {
         b.querySelector("[data-ls]").textContent = z.on ? (v.on ? "On" : "On with lamp") : "Off";
       }
       const loser = this._willTurnOff(layer, v.zones);
-      const bar = zv.on
-        ? `<div><b>${lz.label}</b> is on</div><button type="button" class="ll-btn sm" data-act="zone-toggle" data-zone="${layer}">Switch off</button>`
-        : `<div><b>${lz.label}</b> is off${loser ? `<small>Switching it on turns off ${ZONES.find((z) => z.key === loser).label}.</small>` : ""}</div><button type="button" class="ll-btn sm" data-act="zone-toggle" data-zone="${layer}">Switch on</button>`;
+      const hint = loser && !zv.on ? `Switching it on turns off ${ZONES.find((z) => z.key === loser).label}.` : layer === "side" ? "" : layer === "ripple" ? "Colour and speed of the ripple." : "The white downlight.";
+      const bar = `<div class="ll-lb-row"><h3>${lz.label}${v.liveZones ? "" : `<span class="ll-last" title="The lamp cannot report zone states">${icon("history", 14)}Last set</span>`}</h3><button type="button" class="ll-mini-sw" role="switch" aria-checked="${zv.on}" aria-label="${lz.label} ${zv.on ? "on" : "off"}" data-act="zone-toggle" data-zone="${layer}"><i></i></button></div>${hint ? `<p class="ll-note">${hint}</p>` : ""}`;
       if (r.layerBar.dataset.h !== bar) {
         r.layerBar.dataset.h = bar;
         r.layerBar.innerHTML = bar;
@@ -4393,7 +4624,7 @@ class LibreveeLightCard extends HTMLElement {
       r.panelLight.hidden = segVisible;
       r.panelSeg.hidden = !segVisible;
       if (!segVisible) {
-        r.panelLightTitle.textContent = layer === "ripple" ? (v.supportsMotor ? "Ripple colour and motor" : "Ripple colour and speed") : "Bottom white";
+        r.panelLightTitle.textContent = layer === "ripple" ? "Ripple colour and speed" : "Bottom white";
         const uplSrc = this._uplStreamSource(v);
         if (uplSrc) {
           this._briLayer.set(clamp(uplSrc.brightness ?? v.bri, 1, 100));
@@ -4411,19 +4642,16 @@ class LibreveeLightCard extends HTMLElement {
           this._briLayer.set(zv.bri || 1);
           this._pickLayer.sync({ mode: zv.mode, rgb: zv.rgb, kelvin: zv.kelvin, range: M.kelvin, allowColor: lz.rgb });
         }
-        const showMotor = layer === "ripple" && v.supportsMotor;
-        const customMotor = showMotor && v.motorMode !== "stock";
-        if (this._motorStudio) {
-          this._motorStudio.el.hidden = !showMotor;
-          if (showMotor) {
-            this._motorStudio.sync({ mode: v.motorMode, freq: v.motorFreq, oscS: v.motorOscS, disabled: v.offline });
-          }
-        }
+        const customMotor = layer === "ripple" && v.supportsMotor && v.motorMode !== "stock";
         this._speedStudio.el.hidden = layer !== "ripple" || !this._map.speed || customMotor;
         if (layer === "ripple") {
           this._speedStudio.set(toNum(this._st("speed")?.state));
           this._speedStudio.disabled(!this._map.speed);
         }
+      }
+      if (r.motorSec) r.motorSec.hidden = !v.supportsMotor;
+      if (this._motorStudio && v.supportsMotor) {
+        this._motorStudio.sync({ mode: v.motorMode, freq: v.motorFreq, oscS: v.motorOscS, disabled: v.offline });
       }
       if (r.panelUplStream) {
         r.panelUplStream.hidden = !v.isHdUpl;
@@ -4584,6 +4812,16 @@ class LibreveeLightCard extends HTMLElement {
       hydratedFrom: hydratedFrom || (markDirty ? "" : JSON.stringify(raw || {})),
       dirty: Boolean(markDirty),
     };
+    // What the lamp really shows: a rejected apply puts the editor back here.
+    if (!markDirty) this._hdLastOk = JSON.stringify(this._hd);
+  }
+
+  _hdRollback() {
+    if (!this._hdLastOk) return;
+    this._hd = JSON.parse(this._hdLastOk);
+    this._hdLocalUntil = 0;
+    this._hdPaintBar?.();
+    this._update();
   }
 
   _uplStreamSource(v) {
@@ -4728,7 +4966,8 @@ class LibreveeLightCard extends HTMLElement {
         if (this._v && this._tab === "studio") this._syncUpdateUi(this._v);
         return true;
       } catch (err) {
-        if (!this._hdDragging) this._toast(`Could not sync rooms${err?.message ? `: ${err.message}` : ""}`);
+        this._toast(this._errText(err, "Could not sync the rooms."));
+        this._hdRollback();
         return false;
       }
     }
@@ -4739,9 +4978,11 @@ class LibreveeLightCard extends HTMLElement {
         spec,
         ...(name ? { name: String(name).slice(0, 60) } : {}),
       });
+      this._hdLastOk = JSON.stringify({ ...this._hd, dirty: false });
       return true;
     } catch (err) {
-      if (!this._hdDragging) this._toast(`Could not update stream${err?.message ? `: ${err.message}` : ""}`);
+      this._toast(this._errText(err, "Could not update the lamp."));
+      this._hdRollback();
       return false;
     }
   }
@@ -4759,14 +5000,16 @@ class LibreveeLightCard extends HTMLElement {
         await this._hass.callWS({ type: "librevee/stream/sync_stop", entity_id: this._map.primary });
         if (this._v && this._tab === "studio") this._syncUpdateUi(this._v);
         return true;
-      } catch (_e) {
+      } catch (err) {
+        this._toast(this._errText(err, "Could not stop syncing the rooms."));
         return false;
       }
     }
     try {
       await this._hass.callWS({ type: "librevee/stream/stop", entity_id: this._map.primary });
       return true;
-    } catch (_e) {
+    } catch (err) {
+      this._toast(this._errText(err, "Could not stop the effect."));
       return false;
     }
   }
@@ -5107,8 +5350,7 @@ class LibreveeLightCard extends HTMLElement {
       t = clamp((svgY - 30) / (352 - 30), 0, 1);
     }
     const pos = Number((this._config.segment_order === "bottom" ? 1 - t : t).toFixed(3));
-    if (this._tab !== "studio") this._selectTab("studio");
-    if (this._r.hand) this._r.hand.open = true;
+    if (this._tab !== "studio" || this._ws.sub !== "colours") this._selectTab("studio", "colours");
     this._hdEnsureInit(this._v);
     const hd = this._hd;
     const nearest = hd.stops.reduce((best, s) => (Math.abs(s.pos - pos) < Math.abs(best.pos - pos) ? s : best), hd.stops[0]);
@@ -5451,7 +5693,6 @@ class LibreveeLightCard extends HTMLElement {
     const exists = Boolean(name) && existingNames.some((n) => n.toLowerCase() === name.toLowerCase());
     const ed = this._editing;
     const hasSvc = useStreamSave ? typeof this._hass?.callWS === "function" : Boolean(this._hass.services?.librevee?.save_look);
-    r.saveTitle.textContent = ed ? "Keep your changes" : "Save as a look";
     r.saveNote.textContent = hasSvc
       ? isHd
         ? "Saves your 132-LED gradient, motion and white blend to My looks."
@@ -5461,6 +5702,7 @@ class LibreveeLightCard extends HTMLElement {
             ? "Saves what the lamp shows now: layers, colours and ripple speed."
             : "Saves what the lamp shows now: every segment colour."
       : "Saving looks needs the latest Librevee update.";
+    r.saveNote.hidden = !(name || this.shadowRoot.activeElement === r.lookName);
     r.saveChanges.hidden = !ed;
     if (ed) r.saveChanges.textContent = `Save changes to “${ed.name}”`;
     r.saveBtn.innerHTML = `${icon("bookmark", 18)}${exists ? "Replace look" : ed ? "Save as new" : "Save look"}`;
@@ -5911,9 +6153,10 @@ class LibreveeLightCard extends HTMLElement {
         return `<button type="button" class="ll-q${on ? " is-active" : ""}" data-act="tile" data-src="govee" data-name="${esc(n)}" aria-pressed="${on}" aria-label="${esc(n)}${on ? ", running" : ""}"><span class="ll-q-art" style="--ta:${esc(tileArt(n))}">${img}</span><span class="ll-q-name">${esc(n)}</span></button>`;
       })
       .join("");
-    r.qRail.innerHTML = lead + tiles;
+    const all = cat ? `<button type="button" class="ll-q ll-q-all" data-act="ws-open" data-tab="scenes"><span class="ll-q-art">${icon("compass", 24)}</span><span class="ll-q-name">All scenes</span></button>` : "";
+    r.qRail.innerHTML = lead + tiles + all;
     r.qRail.scrollLeft = keep;
-    r.qMore.hidden = !cat;
+    this._scanRails();
   }
 
   _updateQuick(v) {
@@ -6185,34 +6428,14 @@ class LibreveeLightCard extends HTMLElement {
     };
   }
 
-  _updateRoutines(v) {
-    const r = this._r;
-    if (!r.routines || !r.rtBody) return;
+  // The lamp's own settings and custom-firmware facts. Cheap; runs on every update so the rest of the card can rely on it.
+  _rtState(v) {
     const a = v.main?.attributes || {};
-    if (r.assumedNote) {
-      const push = a.state_source === "esphome_push";
-      if (v.isUpl && push) {
-        r.assumedNote.hidden = true;
-      } else {
-        r.assumedNote.hidden = false;
-        r.assumedNote.querySelector("span").textContent = push
-          ? "Power, brightness and colour push live from the lamp."
-          : "Scenes and zones show what was last set.";
-      }
-    }
     const srv = this._normRoutines(a);
     this._rtServer = srv;
-    const hasEye = Boolean(a.supports_eye_protection);
-    const canSync = Boolean(a.can_sync_hardware);
     const isPatched = Boolean(a.controller_patched);
     const patchCaps = Number(a.controller_patch_caps) || 0;
-    const numPixels = toNum(a.controller_num_pixels);
     const hasMic = isPatched && (patchCaps === 0 || Boolean(patchCaps & 0x02));
-    const hasRf = isPatched && !v.isUpl && (patchCaps === 0 || Boolean(patchCaps & 0x10));
-    const hasBtn = isPatched && v.isUpl;
-    const hasBudget = isPatched && v.isUpl && Boolean(a.supports_power_budget);
-    const showFw = (isPatched && (hasMic || hasRf)) || hasBtn || hasBudget;
-
     const srvMic = Boolean(a.microphone_enabled);
     if (this._rtMicOpt && a.microphone_enabled === this._rtMicOpt.val) {
       this._rtMicOpt = null;
@@ -6226,11 +6449,14 @@ class LibreveeLightCard extends HTMLElement {
     this._rtFw = {
       patched: isPatched,
       isHdUpl: Boolean(v.isHdUpl),
-      numPixels,
+      numPixels: toNum(a.controller_num_pixels),
       hasMic,
-      hasRf,
-      hasBtn,
-      hasBudget,
+      hasRf: isPatched && !v.isUpl && (patchCaps === 0 || Boolean(patchCaps & 0x10)),
+      hasBtn: isPatched && v.isUpl,
+      hasBudget: isPatched && v.isUpl && Boolean(a.supports_power_budget),
+      hasEye: Boolean(a.supports_eye_protection),
+      canSync: Boolean(a.can_sync_hardware),
+      push: a.state_source === "esphome_push",
       micEnabled: micOpt !== undefined ? micOpt : srvMic,
       micLevel: clamp(toNum(a.microphone_level) ?? 0, 0, 255),
       micPeak: clamp(toNum(a.microphone_peak) ?? 0, 0, 255),
@@ -6239,18 +6465,6 @@ class LibreveeLightCard extends HTMLElement {
       lastButtonEvent: v.lastButtonEvent,
       powerBudgetPct: budgetOpt !== undefined ? budgetOpt : srvBudget,
     };
-
-    const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
-    const badges = [];
-    if (srv.wake.enabled) badges.push(`Wake ${pad2(srv.wake.hour)}:${pad2(srv.wake.minute)}`);
-    if (srv.sleep.enabled) badges.push(`Sleep ${srv.sleep.duration_minutes}m`);
-    if (hasEye && srv.eye.enabled) badges.push("Eye care");
-    const badgeHtml = badges.map((b) => `<span class="ll-sum-badge">${esc(b)}</span>`).join("");
-    if (r.rtBadges.dataset.h !== badgeHtml) {
-      r.rtBadges.dataset.h = badgeHtml;
-      r.rtBadges.innerHTML = badgeHtml;
-    }
-
     if (!this._rtDraft || !this._rtServerSigs) {
       this._rtDraft = { wake: { ...srv.wake }, sleep: { ...srv.sleep }, eye: { ...srv.eye } };
       this._rtServerSigs = {
@@ -6267,8 +6481,15 @@ class LibreveeLightCard extends HTMLElement {
         }
       }
     }
+  }
 
-    const shapeSig = `${hasEye ? 1 : 0}|${canSync ? 1 : 0}|${isPatched ? 1 : 0}|${hasMic ? 1 : 0}|${hasRf ? 1 : 0}|${hasBtn ? 1 : 0}|${hasBudget ? 1 : 0}`;
+  // Settings rows (flat, one open at a time, each showing its value when closed) and the Music tab's microphone block.
+  // Rendered when the shape of the lamp changes; everything else is patched in place so typing never loses focus.
+  _renderRoutines(v) {
+    const r = this._r;
+    const fw = this._rtFw;
+    if (!fw) return;
+    const shapeSig = [fw.hasEye, fw.canSync, fw.patched, fw.hasMic, fw.hasRf, fw.hasBtn, fw.hasBudget, v.isUpl].map(Number).join("");
     if (this._rtShapeSig !== shapeSig) {
       this._rtShapeSig = shapeSig;
       const dayDefs = [
@@ -6282,150 +6503,125 @@ class LibreveeLightCard extends HTMLElement {
         { label: "Soft amber", r: 100, g: 75, b: 40 },
         { label: "Natural", r: 100, g: 100, b: 100 },
       ];
-      r.rtBody.innerHTML = `
-        ${
-          canSync
-            ? `<div class="ll-rt-row" style="justify-content:space-between">
-                <span class="ll-note" style="margin:0">Read segments, gradient and routines directly from the lamp.</span>
-                <button type="button" class="ll-btn sm" data-act="rt-sync">${icon("refresh", 15)}Sync from lamp</button>
-              </div>`
-            : ""
-        }
-        <div class="ll-rt-card">
-          <div class="ll-toggle-row">
-            <div><b>Sunrise wake</b><small data-rt-txt="wake-sub"></small></div>
-            <button type="button" class="ll-toggle" data-act="rt-wake-toggle" data-rt-el="wake-toggle" aria-pressed="false" aria-label="Sunrise wake"><i></i></button>
-          </div>
+      const row = (id, title, key, inner) =>
+        `<details class="ll-set" name="ll-settings" data-row="${id}"><summary><span class="ll-set-t">${title}</span><span class="ll-set-v" data-rt-txt="${key}"></span>${icon("chevR", 18)}</summary><div class="ll-set-b">${inner}</div></details>`;
+      const toggle = (act, el, label) =>
+        `<div class="ll-toggle-row"><b>${label}</b><button type="button" class="ll-toggle" data-act="${act}" data-rt-el="${el}" aria-pressed="false" aria-label="${label}"><i></i></button></div>`;
+      const rows = [
+        row(
+          "wake",
+          "Sunrise wake",
+          "wake-sub",
+          `${toggle("rt-wake-toggle", "wake-toggle", "Turn on")}
           <div class="ll-rt-row">
             <label for="ll-wake-time">Wake time</label>
             <input id="ll-wake-time" type="time" class="ll-rt-time" data-rt="wake-time">
-            <label for="ll-wake-bri" data-rt-txt="wake-bri-lbl">Target 100%</label>
-            <input id="ll-wake-bri" type="range" min="10" max="100" data-rt="wake-bri" aria-label="Sunrise target brightness" style="flex:1;min-width:90px;accent-color:var(--ll-accent)">
           </div>
-          <div class="ll-pills" role="group" aria-label="Sunrise ramp duration">
-            ${rampOpts.map((m) => `<button type="button" class="ll-pill" data-act="rt-wake-ramp" data-v="${m}">${m} min ramp</button>`).join("")}
-          </div>
+          ${rtSlider("ll-wake-bri", "wake-bri", "Target brightness", "wake-bri-val", 10, 100)}
+          <div class="ll-rt-pills"><span class="ll-rt-lbl">Ramp</span><div class="ll-pills eq" role="group" aria-label="Sunrise ramp duration" style="--n:${rampOpts.length}">
+            ${rampOpts.map((m) => `<button type="button" class="ll-pill" data-act="rt-wake-ramp" data-v="${m}">${m} min</button>`).join("")}
+          </div></div>
           <div class="ll-days" role="group" aria-label="Repeat days">
             ${dayDefs.map(([lbl, full], i) => `<button type="button" class="ll-day" data-act="rt-wake-day" data-i="${i}" aria-label="${full}" aria-pressed="false">${lbl}</button>`).join("")}
           </div>
-          <button type="button" class="ll-btn primary sm" data-act="rt-wake-save">Save sunrise wake</button>
-        </div>
-
-        <div class="ll-rt-card">
-          <div class="ll-toggle-row">
-            <div><b>Sleep fade</b><small data-rt-txt="sleep-sub"></small></div>
-            <button type="button" class="ll-toggle" data-act="rt-sleep-toggle" data-rt-el="sleep-toggle" aria-pressed="false" aria-label="Sleep fade"><i></i></button>
-          </div>
-          <div class="ll-rt-row">
-            <label for="ll-sleep-bri" data-rt-txt="sleep-bri-lbl">Start 50%</label>
-            <input id="ll-sleep-bri" type="range" min="10" max="100" data-rt="sleep-bri" aria-label="Sleep fade start brightness" style="flex:1;min-width:110px;accent-color:var(--ll-accent)">
-          </div>
-          <div class="ll-pills" role="group" aria-label="Sleep fade duration">
+          <button type="button" class="ll-btn primary" data-act="rt-wake-save">Save sunrise wake</button>`
+        ),
+        row(
+          "sleep",
+          "Sleep fade",
+          "sleep-sub",
+          `${toggle("rt-sleep-toggle", "sleep-toggle", "Turn on")}
+          ${rtSlider("ll-sleep-bri", "sleep-bri", "Start brightness", "sleep-bri-val", 10, 100)}
+          <div class="ll-rt-pills"><span class="ll-rt-lbl">Fade</span><div class="ll-pills eq" role="group" aria-label="Sleep fade duration" style="--n:${sleepOpts.length}">
             ${sleepOpts.map((m) => `<button type="button" class="ll-pill" data-act="rt-sleep-dur" data-v="${m}">${m} min</button>`).join("")}
-          </div>
-          <button type="button" class="ll-btn primary sm" data-act="rt-sleep-save">Apply sleep fade</button>
-        </div>
-
-        ${
-          hasEye
-            ? `<div class="ll-rt-card">
-                <div class="ll-toggle-row">
-                  <div><b>Eye protection &amp; tint</b><small data-rt-txt="eye-sub"></small></div>
-                  <button type="button" class="ll-toggle" data-act="rt-eye-toggle" data-rt-el="eye-toggle" aria-pressed="false" aria-label="Eye protection"><i></i></button>
-                </div>
-                <div class="ll-pills" role="group" aria-label="Eye protection presets">
-                  ${eyePresets.map((p) => `<button type="button" class="ll-pill" data-act="rt-eye-preset" data-r-v="${p.r}" data-g-v="${p.g}" data-b-v="${p.b}">${p.label}</button>`).join("")}
-                </div>
-                <div class="ll-rgb-gains">
-                  <div class="ll-gain"><span>Red</span><input type="range" min="0" max="100" data-rt="eye-r" aria-label="Red colour balance"><span data-rt-txt="eye-r-val"></span></div>
-                  <div class="ll-gain"><span>Green</span><input type="range" min="0" max="100" data-rt="eye-g" aria-label="Green colour balance"><span data-rt-txt="eye-g-val"></span></div>
-                  <div class="ll-gain"><span>Blue</span><input type="range" min="0" max="100" data-rt="eye-b" aria-label="Blue colour balance"><span data-rt-txt="eye-b-val"></span></div>
-                </div>
-                <button type="button" class="ll-btn primary sm" data-act="rt-eye-save">Apply colour balance</button>
-              </div>`
-            : ""
-        }
-
-        ${
-          showFw
-            ? `<div class="ll-rt-card" data-rt-el="fw-card">
-                <div class="ll-fw-head">
-                  <b>Custom firmware</b>
-                  <span class="ll-fw-pill" data-rt-txt="fw-pill">Custom firmware</span>
-                </div>
-                ${
-                  hasMic
-                    ? `<div class="ll-toggle-row">
-                        <div><b>Hardware microphone</b><small data-rt-txt="mic-sub"></small></div>
-                        <button type="button" class="ll-toggle" data-act="rt-mic-toggle" data-rt-el="mic-toggle" aria-pressed="false" aria-label="Hardware microphone"><i></i></button>
-                      </div>
-                      <div class="ll-mic-meter" data-rt-el="mic-meter" hidden>
-                        <div class="ll-mic-bar" role="meter" aria-label="Microphone level" aria-valuemin="0" aria-valuemax="255" aria-valuenow="0" data-rt-el="mic-bar">
-                          <div class="ll-mic-fill" data-rt-el="mic-fill"></div>
-                          <div class="ll-mic-peak" data-rt-el="mic-peak"></div>
-                        </div>
-                        <span class="ll-mic-beat" data-rt-el="mic-beat">Beat</span>
-                      </div>`
-                    : ""
-                }
-                ${
-                  hasRf
-                    ? `<div class="ll-rf-block">
-                        <div class="ll-rf-row">
-                          <span class="ll-rf-label">Last RF remote button</span>
-                          <span class="ll-rf-pill" data-rt-el="rf-pill" data-rt-txt="rf-key">None yet</span>
-                        </div>
-                        <small class="ll-rf-hint">Automations can trigger on <code>librevee_rf_remote</code>.</small>
-                      </div>`
-                    : ""
-                }
-                ${
-                  hasBtn
-                    ? `<div class="ll-rf-block">
-                        <div class="ll-rf-row">
-                          <span class="ll-rf-label">Last button press</span>
-                          <span class="ll-rf-pill" data-rt-el="btn-pill" data-rt-txt="btn-event">None yet</span>
-                        </div>
-                        <small class="ll-rf-hint">Automations can trigger on <code>librevee_button</code>.</small>
-                      </div>`
-                    : ""
-                }
-                ${
-                  hasBudget
-                    ? `<div class="ll-rf-block">
-                        <div class="ll-rf-row">
-                          <label for="ll-fw-budget" class="ll-rf-label">3-zone power budget</label>
-                          <output class="ll-slider-val ll-budget-val" data-rt-txt="budget-val">100%</output>
-                        </div>
-                        <input id="ll-fw-budget" type="range" class="ll-budget-range" min="100" max="150" step="1" data-rt="power-budget" aria-label="3-zone power budget">
-                        <small class="ll-rf-hint">Default 100% (stock 24 W). Raise only with an upgraded 24 V supply; each zone stays capped at 100%.</small>
-                      </div>`
-                    : ""
-                }
-              </div>`
-            : ""
-        }`;
-
-      if (!this._rtBound) {
-        this._rtBound = true;
-        r.rtBody.addEventListener("input", (e) => {
-          const inp = e.target?.closest?.("[data-rt]");
-          if (inp) this._onRoutineInput(inp, false);
-        });
-        r.rtBody.addEventListener("change", (e) => {
-          const inp = e.target?.closest?.("[data-rt]");
-          if (inp) this._onRoutineInput(inp, true);
-        });
+          </div></div>
+          <button type="button" class="ll-btn primary" data-act="rt-sleep-save">Apply sleep fade</button>`
+        ),
+      ];
+      if (fw.hasEye) {
+        rows.push(
+          row(
+            "eye",
+            "Eye care",
+            "eye-sub",
+            `${toggle("rt-eye-toggle", "eye-toggle", "Turn on")}
+            <div class="ll-pills" role="group" aria-label="Eye care presets">
+              ${eyePresets.map((p) => `<button type="button" class="ll-pill" data-act="rt-eye-preset" data-r-v="${p.r}" data-g-v="${p.g}" data-b-v="${p.b}">${p.label}</button>`).join("")}
+            </div>
+            <div class="ll-rgb-gains">
+              ${rtSlider("ll-eye-r", "eye-r", "Red", "eye-r-val", 0, 100)}
+              ${rtSlider("ll-eye-g", "eye-g", "Green", "eye-g-val", 0, 100)}
+              ${rtSlider("ll-eye-b", "eye-b", "Blue", "eye-b-val", 0, 100)}
+            </div>
+            <button type="button" class="ll-btn primary" data-act="rt-eye-save">Apply colour balance</button>`
+          )
+        );
       }
+      if (fw.hasBudget) {
+        rows.push(
+          row(
+            "budget",
+            "Power budget",
+            "budget-sum",
+            `${rtSlider("ll-fw-budget", "power-budget", "3-zone power budget", "budget-val", 100, 150, 'step="1"')}
+            <p class="ll-note">Default 100% (stock 24 W). Raise only with an upgraded 24 V supply; each zone stays capped at 100%.</p>`
+          )
+        );
+      }
+      if (fw.hasRf || fw.hasBtn) {
+        rows.push(
+          row(
+            "remote",
+            "Remote and buttons",
+            "remote-sum",
+            `${
+              fw.hasRf
+                ? `<div class="ll-rf-row"><span class="ll-rf-label">Last RF remote button</span><span class="ll-rf-pill" data-rt-el="rf-pill" data-rt-txt="rf-key">None yet</span></div>
+                   <p class="ll-note">Automations can trigger on <code>librevee_rf_remote</code>.</p>`
+                : ""
+            }
+            ${
+              fw.hasBtn
+                ? `<div class="ll-rf-row"><span class="ll-rf-label">Last button press</span><span class="ll-rf-pill" data-rt-el="btn-pill" data-rt-txt="btn-event">None yet</span></div>
+                   <p class="ll-note">Automations can trigger on <code>librevee_button</code>.</p>`
+                : ""
+            }`
+          )
+        );
+      }
+      rows.push(
+        row(
+          "about",
+          "About this lamp",
+          "about-sum",
+          `${fw.patched ? `<span class="ll-fw-pill" data-rt-txt="fw-pill">Custom firmware</span>` : ""}
+          <p class="ll-note" data-rt-txt="about-note"></p>
+          ${fw.canSync ? `<button type="button" class="ll-btn" data-act="rt-sync">${icon("refresh", 16)}Sync from lamp</button>` : ""}`
+        )
+      );
+      r.rtBody.innerHTML = rows.join("");
+      r.musicMic.hidden = !fw.hasMic;
+      r.musicMic.innerHTML = fw.hasMic
+        ? `<div class="ll-toggle-row">
+            <div><b>Hardware microphone</b><small data-rt-txt="mic-sub"></small></div>
+            <button type="button" class="ll-toggle" data-act="rt-mic-toggle" data-rt-el="mic-toggle" aria-pressed="false" aria-label="Hardware microphone"><i></i></button>
+          </div>
+          <div class="ll-mic-meter" data-rt-el="mic-meter" hidden>
+            <div class="ll-mic-bar" role="meter" aria-label="Microphone level" aria-valuemin="0" aria-valuemax="255" aria-valuenow="0" data-rt-el="mic-bar">
+              <div class="ll-mic-fill" data-rt-el="mic-fill"></div>
+              <div class="ll-mic-peak" data-rt-el="mic-peak"></div>
+            </div>
+            <span class="ll-mic-beat" data-rt-el="mic-beat">Beat</span>
+          </div>`
+        : "";
     }
-
     this._patchRoutinesDom();
   }
 
   _patchRoutinesDom() {
-    const body = this._r?.rtBody;
+    const body = this.shadowRoot;
     const d = this._rtDraft;
-    if (!body || !d) return;
+    if (!d || !this._r?.rtBody?.firstChild) return;
     const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
     const active = this.shadowRoot?.activeElement;
     const setTxt = (k, t) => {
@@ -6435,15 +6631,16 @@ class LibreveeLightCard extends HTMLElement {
     const setVal = (k, val) => {
       const el = body.querySelector(`[data-rt="${k}"]`);
       if (el && el !== active && el.value !== String(val)) el.value = String(val);
+      if (el) rtFill(el);
     };
 
     // Sunrise wake
     const w = d.wake;
-    setTxt("wake-sub", w.enabled ? `Ramps to ${w.final_brightness}% at ${pad2(w.hour)}:${pad2(w.minute)}` : "Gentle on-lamp sunrise alarm");
+    setTxt("wake-sub", w.enabled ? `${pad2(w.hour)}:${pad2(w.minute)}, to ${w.final_brightness}%` : "Off");
     body.querySelector('[data-rt-el="wake-toggle"]')?.setAttribute("aria-pressed", String(Boolean(w.enabled)));
     setVal("wake-time", `${pad2(w.hour)}:${pad2(w.minute)}`);
     setVal("wake-bri", w.final_brightness);
-    setTxt("wake-bri-lbl", `Target ${w.final_brightness}%`);
+    setTxt("wake-bri-val", `${w.final_brightness}%`);
     body.querySelectorAll('[data-act="rt-wake-ramp"]').forEach((b) => b.classList.toggle("is-on", Number(b.dataset.v) === w.ramp_minutes));
     body.querySelectorAll('[data-act="rt-wake-day"]').forEach((b) => {
       const on = Boolean((w.repeat_mask >> Number(b.dataset.i)) & 1);
@@ -6453,15 +6650,15 @@ class LibreveeLightCard extends HTMLElement {
 
     // Sleep fade
     const s = d.sleep;
-    setTxt("sleep-sub", s.enabled ? `Fading from ${s.start_brightness}% over ${s.duration_minutes} min` : "Gradual fade to off on the lamp");
+    setTxt("sleep-sub", s.enabled ? `${s.duration_minutes} min from ${s.start_brightness}%` : "Off");
     body.querySelector('[data-rt-el="sleep-toggle"]')?.setAttribute("aria-pressed", String(Boolean(s.enabled)));
     setVal("sleep-bri", s.start_brightness);
-    setTxt("sleep-bri-lbl", `Start ${s.start_brightness}%`);
+    setTxt("sleep-bri-val", `${s.start_brightness}%`);
     body.querySelectorAll('[data-act="rt-sleep-dur"]').forEach((b) => b.classList.toggle("is-on", Number(b.dataset.v) === s.duration_minutes));
 
-    // Eye protection
+    // Eye care
     const e = d.eye;
-    setTxt("eye-sub", e.enabled ? `Hardware RGB balance R${e.r} G${e.g} B${e.b}` : "Reduce blue light or calibrate RGB balance");
+    setTxt("eye-sub", e.enabled ? `R${e.r} G${e.g} B${e.b}` : "Off");
     body.querySelector('[data-rt-el="eye-toggle"]')?.setAttribute("aria-pressed", String(Boolean(e.enabled)));
     setVal("eye-r", e.r);
     setVal("eye-g", e.g);
@@ -6474,21 +6671,18 @@ class LibreveeLightCard extends HTMLElement {
       b.classList.toggle("is-on", on);
     });
 
-    // Custom firmware (patched controller only; patched in-place so mic/RF updates never steal focus)
     const fw = this._rtFw;
-    if (fw && fw.patched) {
-      const fwPill = fw.isHdUpl
-        ? "Custom Uplighter · 2% floor · 5-ch ripple"
-        : fw.numPixels
-          ? `Custom ${fw.numPixels}-LED · 1% floor`
-          : "Custom firmware";
-      setTxt("fw-pill", fwPill);
+    if (!fw) return;
+    setTxt("about-note", fw.push ? "Power, brightness and colour push live from the lamp. Scenes and zones show what was last set." : "Scenes and zones show what was last set. Power, brightness and colour may lag behind the lamp.");
+    setTxt("about-sum", fw.patched ? "Custom firmware" : "Stock firmware");
+    if (fw.patched) {
+      setTxt(
+        "fw-pill",
+        fw.isHdUpl ? "Custom Uplighter, 2% floor, 5-channel ripple" : fw.numPixels ? `Custom ${fw.numPixels}-LED, 1% floor` : "Custom firmware"
+      );
       if (fw.hasMic) {
         const micOn = Boolean(fw.micEnabled);
-        setTxt(
-          "mic-sub",
-          micOn ? "Listening for live sound level and beat" : "Off by default; turn on for live level and beat"
-        );
+        setTxt("mic-sub", micOn ? "Listening for live sound level and beat" : "Off by default; turn on for live level and beat");
         body.querySelector('[data-rt-el="mic-toggle"]')?.setAttribute("aria-pressed", String(micOn));
         const meter = body.querySelector('[data-rt-el="mic-meter"]');
         if (meter) {
@@ -6508,32 +6702,29 @@ class LibreveeLightCard extends HTMLElement {
           }
         }
       }
+      const rfLabel = fw.lastRfKey ? (Object.hasOwn(RF_KEY_LABELS, fw.lastRfKey) ? RF_KEY_LABELS[fw.lastRfKey] : fw.lastRfKey) : "None yet";
+      const btnLabel = formatButtonEvent(fw.lastButtonEvent) || "None yet";
       if (fw.hasRf) {
-        const label = fw.lastRfKey
-          ? Object.hasOwn(RF_KEY_LABELS, fw.lastRfKey)
-            ? RF_KEY_LABELS[fw.lastRfKey]
-            : fw.lastRfKey
-          : "None yet";
-        setTxt("rf-key", label);
-        const pill = body.querySelector('[data-rt-el="rf-pill"]');
-        if (pill) pill.classList.toggle("is-set", Boolean(fw.lastRfKey));
+        setTxt("rf-key", rfLabel);
+        body.querySelector('[data-rt-el="rf-pill"]')?.classList.toggle("is-set", Boolean(fw.lastRfKey));
       }
       if (fw.hasBtn) {
-        const label = formatButtonEvent(fw.lastButtonEvent) || "None yet";
-        setTxt("btn-event", label);
-        const pill = body.querySelector('[data-rt-el="btn-pill"]');
-        if (pill) pill.classList.toggle("is-set", Boolean(formatButtonEvent(fw.lastButtonEvent)));
+        setTxt("btn-event", btnLabel);
+        body.querySelector('[data-rt-el="btn-pill"]')?.classList.toggle("is-set", Boolean(formatButtonEvent(fw.lastButtonEvent)));
       }
+      setTxt("remote-sum", fw.hasRf ? rfLabel : btnLabel);
       if (fw.hasBudget) {
         const pct = clamp(Math.round(fw.powerBudgetPct ?? 100), 100, 150);
         setVal("power-budget", pct);
         setTxt("budget-val", `${pct}%`);
+        setTxt("budget-sum", `${pct}%`);
       }
     }
   }
 
   _onRoutineInput(inp, committed = false) {
     const k = inp.dataset.rt;
+    if (inp.type === "range") rtFill(inp);
     if (k === "power-budget") {
       const pct = clamp(Math.round(Number(inp.value) || 100), 100, 150);
       this._rtBudgetOpt = { val: pct, until: Date.now() + 1500 };
@@ -6572,7 +6763,7 @@ class LibreveeLightCard extends HTMLElement {
       this._toast(`Power budget set to ${pct}%`);
     } else {
       this._rtBudgetOpt = null;
-      if (this._v) this._updateRoutines(this._v);
+      if (this._v) this._renderRoutines(this._v);
     }
   }
 
@@ -6648,8 +6839,16 @@ class LibreveeLightCard extends HTMLElement {
       this._toast(next ? "Hardware microphone turned on" : "Hardware microphone turned off");
     } else {
       this._rtMicOpt = null;
-      if (this._v) this._updateRoutines(this._v);
+      if (this._v) this._renderRoutines(this._v);
     }
+  }
+
+  _musicIsOn() {
+    const sw = this._st("musicSwitch");
+    const mode = this._st("musicMode");
+    if (!sw && !mode) return false;
+    const optOn = this._getOpt("music", sw);
+    return sw ? (optOn !== undefined ? optOn : sw.state === "on") : Boolean(mode && !isNoneOption(mode.state) && isUsable(mode));
   }
 
   _updateMusic(v) {
@@ -6658,8 +6857,7 @@ class LibreveeLightCard extends HTMLElement {
     const mode = this._st("musicMode");
     const sens = this._st("musicSens");
     if (!sw && !mode) return;
-    const optOn = this._getOpt("music", sw);
-    const on = sw ? (optOn !== undefined ? optOn : sw.state === "on") : mode && !isNoneOption(mode.state) && isUsable(mode);
+    const on = this._musicIsOn();
     const opts = (mode?.attributes?.options || []).filter((o) => !isNoneOption(o));
     const cur = mode && isUsable(mode) && !isNoneOption(mode.state) ? mode.state : "";
     const key = [on, cur, opts.join("\u0001"), Boolean(sens)].join("|");
@@ -6667,9 +6865,8 @@ class LibreveeLightCard extends HTMLElement {
       this._musicSig = key;
       this._musicSens = null;
       r.musicBody.innerHTML = `
-        <div class="ll-section-head"><h3>Music mode</h3><span class="ll-last" title="The lamp cannot report its music mode">${icon("history", 14)}Last set</span></div>
         ${sw ? `<div class="ll-toggle-row"><div><b>Lights follow the sound</b><small>${on ? "Music mode is on" : "Music mode is off"}</small></div><button type="button" class="ll-toggle" data-act="music-toggle" aria-pressed="${on}" aria-label="Music mode"><i></i></button></div>` : ""}
-        ${opts.length ? `<div class="ll-section-head"><h3>Style</h3></div><div class="ll-styles" role="group" aria-label="Music style">${opts.map((o) => `<button type="button" class="ll-style${o === cur ? " is-on" : ""}" data-act="music-mode" data-name="${esc(o)}" aria-pressed="${o === cur}"><b>${esc(o)}</b>${MUSIC_HINTS[o.toLowerCase()] ? `<small>${MUSIC_HINTS[o.toLowerCase()]}</small>` : ""}</button>`).join("")}</div>` : ""}
+        ${opts.length ? `<div class="ll-styles" role="group" aria-label="Music style">${opts.map((o) => `<button type="button" class="ll-style${o === cur ? " is-on" : ""}" data-act="music-mode" data-name="${esc(o)}" aria-pressed="${o === cur}"><b>${esc(o)}</b>${o === cur && MUSIC_HINTS[o.toLowerCase()] ? `<small>${MUSIC_HINTS[o.toLowerCase()]}</small>` : ""}</button>`).join("")}</div>` : ""}
         ${sens ? `<div data-r="sensSlot"></div>` : ""}`;
       if (sens) {
         this._musicSens = makeSlider({
@@ -6688,6 +6885,12 @@ class LibreveeLightCard extends HTMLElement {
 
   // ----- commands -----
 
+  // Home Assistant rejects with {code, message}. The toast says it in plain words and the controls fall back to the lamp's real state.
+  _errText(err, fallback = "The lamp did not take that. Try again.") {
+    const m = typeof err === "string" ? err : err?.message;
+    return String(m || "").trim() || fallback;
+  }
+
   _call(domain, service, data) {
     if (!this._hass) return Promise.resolve();
     return Promise.resolve(this._hass.callService(domain, service, data)).then(
@@ -6697,13 +6900,7 @@ class LibreveeLightCard extends HTMLElement {
         this._rtMicOpt = null;
         this._motorOpt = null;
         this._rtBudgetOpt = null;
-        this.dispatchEvent(
-          new CustomEvent("hass-notification", {
-            detail: { message: `The lamp did not accept that: ${err?.message || err}` },
-            bubbles: true,
-            composed: true,
-          })
-        );
+        this._toast(this._errText(err));
         this._render(true);
         return false;
       }
@@ -6785,10 +6982,73 @@ class LibreveeLightCard extends HTMLElement {
     const meta = it.meta
       ? `<span class="ll-tile-meta">${it.meta.map(([ic, t]) => `<span>${icon(ic, 13)}${esc(t)}</span>`).join("")}</span>`
       : `<span class="ll-tile-sub">${esc(it.sub || "")}</span>`;
-    const pv = !it.active && this._pvOk() && (it.src === "govee" || it.src === "looks")
-      ? `<span class="ll-tile-over"><button type="button" class="ll-tile-pv" data-act="pv-tile" data-src="${it.src}" data-kind="${it.kind || ""}" data-name="${esc(it.name)}" aria-label="Preview ${esc(it.name)} on the lamp">${icon("play", 14)}Preview</button></span>`
-      : "";
-    return `<div class="ll-tile${it.active ? " is-active" : ""}"><button type="button" class="ll-tile-hit" ${attrs} aria-label="${esc(it.name)}${it.active ? ", running" : ""}"><span class="ll-tile-art" style="--ta:${esc(it.bg)}">${art}${badge}</span><span class="ll-tile-body"><span class="ll-tile-name">${esc(it.name)}</span>${meta}</span></button>${fab}${pv}</div>`;
+    return `<div class="ll-tile${it.active ? " is-active" : ""}"><button type="button" class="ll-tile-hit" ${attrs} aria-label="${esc(it.name)}${it.active ? ", running" : ""}"><span class="ll-tile-art" style="--ta:${esc(it.bg)}">${art}${badge}</span><span class="ll-tile-body"><span class="ll-tile-name">${esc(it.name)}</span>${meta}</span></button>${fab}</div>`;
+  }
+
+  // "Tap a scene to: Play | Preview" shows only where the lamp's Librevee can preview (not for palettes: they open a sheet).
+  _paintTapMode() {
+    const el = this._r.tapMode;
+    el.hidden = !this._pvOk() || this._ui.src === "palettes";
+    for (const b of el.querySelectorAll("button")) {
+      const on = b.dataset.v === this._ui.tapMode;
+      b.classList.toggle("is-on", on);
+      b.setAttribute("aria-pressed", String(on));
+    }
+  }
+
+  // Long lists (Scenes chunks, remote palette pages) grow only on purpose: one extra page per scroll to the end,
+  // at most two automatic pages when the list is too short to scroll, then a plain "Show more" button.
+  // Never while the workspace is closed or a sheet covers it.
+  _moreOpen() {
+    const r = this._r;
+    return this._ws.open && this._tab === "scenes" && !this._ui.sheet && r.wsBody.clientHeight > 0;
+  }
+
+  _afterExplore() {
+    const m = (this._more ||= { fill: 0, busy: false, last: 0, key: "" });
+    const c = this._pal;
+    const key = [this._ui.src, this._ui.q, this._ui.chip, c.source, c.sort, c.tag].join("|");
+    if (key !== m.key) {
+      m.key = key;
+      m.fill = 0;
+    }
+    window.cancelAnimationFrame(m.raf);
+    m.raf = window.requestAnimationFrame(() => this._moreCheck(false));
+  }
+
+  _moreCheck(user) {
+    const m = this._more;
+    const mark = this._r.gridFoot.querySelector("[data-more]");
+    if (!m || !mark || m.busy || !this._moreOpen()) return;
+    const body = this._r.wsBody;
+    if (user) {
+      const near = body.scrollTop + body.clientHeight >= body.scrollHeight - 320;
+      if (near && Date.now() > m.last + 600) this._loadMore();
+      return;
+    }
+    if (body.scrollHeight > body.clientHeight + 24) {
+      mark.hidden = true;
+      return;
+    }
+    if (m.fill < 2) {
+      m.fill += 1;
+      this._loadMore();
+    } else mark.hidden = false;
+  }
+
+  _loadMore() {
+    const m = this._more;
+    if (m.busy) return;
+    if (this._ui.src === "palettes") {
+      if (!this._pal.more || this._pal.status === "loading") return;
+      m.busy = true;
+      this._pal.page += 1;
+      this._fetchPalettes(true);
+      return;
+    }
+    m.last = Date.now();
+    this._ui.limit += SCENE_CHUNK;
+    this._updateExplore(this._v, true);
   }
 
   _stateHtml(ic, title, text, action) {
@@ -6812,8 +7072,10 @@ class LibreveeLightCard extends HTMLElement {
     if (!v) return;
     const r = this._r;
     const ui = this._ui;
+    this._paintTapMode();
     for (const b of r.srcBtns) b.setAttribute("aria-selected", b.dataset.src === ui.src ? "true" : "false");
-    r.q.placeholder = ui.src === "govee" ? "Search Govee scenes" : ui.src === "looks" ? "Search your looks" : "Search palettes";
+    r.q.placeholder = "Search";
+    r.q.setAttribute("aria-label", ui.src === "govee" ? "Search scenes" : ui.src === "looks" ? "Search your looks" : "Search palettes");
     r.qclear.hidden = !ui.q;
     r.palSrc.hidden = ui.src !== "palettes";
     if (ui.src === "palettes" && this._pal.status === "idle") {
@@ -6853,6 +7115,7 @@ class LibreveeLightCard extends HTMLElement {
     if (ui.src === "govee") this._exploreGovee(v, st, sceneCat);
     else if (ui.src === "looks") this._exploreLooks(v);
     else this._explorePalettes();
+    this._afterExplore();
   }
 
   _exploreGovee(v, st, cat) {
@@ -6879,6 +7142,11 @@ class LibreveeLightCard extends HTMLElement {
     if (recent.length) chips.push({ key: "recent", label: "Recent", n: recent.length });
     if (cat.cats.length > 1) for (const c of cat.cats) chips.push({ key: `c:${c.name}`, label: c.name, n: c.scenes.length });
     if (!chips.some((c) => c.key === ui.chip)) ui.chip = "all";
+    // The two showcase rails belong to the unfiltered list; a category, favourites or a search brings the tiles up.
+    if (ui.chip !== "all" || ui.q.trim()) {
+      if (r.unlocked) r.unlocked.hidden = true;
+      r.themes.hidden = true;
+    }
     r.chips.innerHTML = this._chipsHtml(chips);
 
     const q = ui.q.trim().toLowerCase();
@@ -6926,7 +7194,7 @@ class LibreveeLightCard extends HTMLElement {
     r.grid.innerHTML = html;
     const refreshing = ui.refreshUntil > Date.now();
     r.gridFoot.innerHTML = `
-      ${total > shown ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show ${Math.min(SCENE_CHUNK, total - shown)} more <small>(${total - shown} left)</small></button>` : ""}
+      ${total > shown ? MORE_MARK : ""}
       ${this._map.refresh ? `<button type="button" class="ll-btn ghost wide" data-act="refresh" ${refreshing ? "disabled" : ""}>${icon("refresh", 16)}${refreshing ? "Asking Govee for scenes" : "Refresh scene list"}</button>` : ""}`;
   }
 
@@ -7042,14 +7310,14 @@ class LibreveeLightCard extends HTMLElement {
         <div class="ll-theme-hero" style="--ta:${themeArt(t)}"><h3>${esc(t.label)}</h3><p>${kindName}${near ? `, ${daysText(near.days).toLowerCase()}` : ""}</p></div>
         <button type="button" class="ll-surprise${busy ? " is-busy" : ""}" data-act="theme-make" ${busy || v.offline ? "disabled" : ""} aria-busy="${busy}">
           <span class="ll-surprise-ic">${icon("sparkle", 24)}</span>
-          <span class="ll-surprise-tx"><b>Make me one</b><small>${busy ? "Working on it" : "A new look in this mood, opened in Studio"}</small></span>
+          <span class="ll-surprise-tx"><b>Make me one</b><small>${busy ? "Working on it" : "A new look in this mood, opened in Create"}</small></span>
         </button>
         <div class="ll-group-h">Palettes<small>${t.palettes.length}</small></div>
         <div class="ll-ideas">${t.palettes.map((p, i) => `<button type="button" class="ll-pal" data-act="theme-pal" data-i="${i}" ${busy || v.offline ? "disabled" : ""}><i style="--g:linear-gradient(to right,${p.stops.join(",")})"></i>${esc(p.name)}</button>`).join("")}</div>
         <div class="ll-group-h">Govee scenes<small>${names.length}</small></div>
         ${names.length ? `<div class="ll-tiles">${tiles}</div>` : this._stateHtml("search", "No Govee scenes for this theme", "The palettes and Make me one above still work.")}
       </div>`;
-    r.gridFoot.innerHTML = names.length > shown.length ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show ${Math.min(SCENE_CHUNK, names.length - shown.length)} more <small>(${names.length - shown.length} left)</small></button>` : "";
+    r.gridFoot.innerHTML = names.length > shown.length ? MORE_MARK : "";
   }
 
   _exploreLooks(v) {
@@ -7084,20 +7352,20 @@ class LibreveeLightCard extends HTMLElement {
     const tiles = items.slice(0, ui.limit).map((it) => this._tileHtml(it)).join("");
     const create = q
       ? ""
-      : `<div class="ll-tile ll-tile-new"><button type="button" class="ll-tile-hit" data-act="go-studio" aria-label="Create a new look in Studio"><span class="ll-tile-art">${icon("plus", 28)}</span><span class="ll-tile-body"><span class="ll-tile-name">New look</span><span class="ll-tile-sub">Make one in Studio</span></span></button></div>`;
+      : `<div class="ll-tile ll-tile-new"><button type="button" class="ll-tile-hit" data-act="go-studio" aria-label="Create a new look"><span class="ll-tile-art">${icon("plus", 28)}</span><span class="ll-tile-body"><span class="ll-tile-name">New look</span><span class="ll-tile-sub">Make one in Create</span></span></button></div>`;
     if (!items.length && q) {
       r.grid.innerHTML = this._stateHtml("search", "No looks match", `Nothing for “${ui.q.trim()}”.`);
     } else if (!items.length) {
       r.grid.innerHTML = this._stateHtml(
         "bookmark",
         "No saved looks yet",
-        "Colour your lamp in Studio, then save it here to bring it back with one tap.",
-        `<button type="button" class="ll-btn primary" data-act="go-studio">${icon("brush", 18)}Open Studio</button>`
+        "Colour your lamp in Create, then save it here to bring it back with one tap.",
+        `<button type="button" class="ll-btn primary" data-act="go-studio">${icon("brush", 18)}Open Create</button>`
       );
     } else {
       r.grid.innerHTML = `<div class="ll-tiles">${create}${tiles}</div>`;
     }
-    r.gridFoot.innerHTML = items.length > ui.limit ? `<button type="button" class="ll-btn wide ll-more" data-act="more">Show more <small>(${items.length - ui.limit} left)</small></button>` : "";
+    r.gridFoot.innerHTML = items.length > ui.limit ? MORE_MARK : "";
   }
 
   _explorePalettes() {
@@ -7131,7 +7399,7 @@ class LibreveeLightCard extends HTMLElement {
           return `<button type="button" class="ll-pt" data-act="pal" data-id="${esc(p.id)}" aria-label="${esc(p.title)}"><span class="ll-pt-art" style="--pg:${esc(palCss(p))}"></span><span class="ll-pt-name">${esc(p.title)}</span><span class="ll-pt-sub">${sub}</span></button>`;
         })
         .join("")}</div>`;
-      r.gridFoot.innerHTML = `${c.more ? `<button type="button" class="ll-btn wide ll-more" data-act="pal-more">Show more</button>` : ""}<p class="ll-credit">${esc(cfg.credit)}</p>`;
+      r.gridFoot.innerHTML = `${c.more ? MORE_MARK : ""}<p class="ll-credit">${esc(cfg.credit)}</p>`;
     }
   }
 
@@ -7172,6 +7440,10 @@ class LibreveeLightCard extends HTMLElement {
       if (req !== c.req) return;
       c.status = err?.code === "unknown_command" ? "unsupported" : "error";
     }
+    if (this._more) {
+      this._more.busy = false;
+      this._more.last = Date.now();
+    }
     this._updateExplore(this._v, true);
   }
 
@@ -7194,6 +7466,7 @@ class LibreveeLightCard extends HTMLElement {
     this._r.sheet.hidden = true;
     this._r.sheet.innerHTML = "";
     this._pvPaint();
+    this._afterExplore();
     const o = this._ui.opener;
     this._ui.opener = null;
     if (o && o.isConnected) o.focus();
@@ -7273,7 +7546,7 @@ class LibreveeLightCard extends HTMLElement {
       <div class="ll-sheet-head"><div><h3>${esc(title)}</h3><span class="ll-tile-sub">${esc(sub)}</span></div><button type="button" class="ll-sheet-x" data-act="sheet-close" aria-label="Close">${icon("close", 20)}</button></div>
       <div class="ll-pv-slot" data-r="sheetPv"></div>
       ${art}
-      ${body}</div></dialog>`;
+      ${body}</div><div class="ll-toast-wrap" data-r="sheetToast"></div></dialog>`;
     const dlg = r.sheet.querySelector("dialog");
     dlg.addEventListener("cancel", (e) => {
       e.preventDefault();
@@ -7293,12 +7566,17 @@ class LibreveeLightCard extends HTMLElement {
     });
   }
 
+  // The toast shows on whichever surface is on top: a sheet, the open workspace, or the card.
   _toast(msg, action) {
     const r = this._r;
     window.clearTimeout(this._ui.toastTimer);
-    r.toast.innerHTML = `<div class="ll-toast" role="status"><span>${esc(msg)}</span>${action ? `<button type="button" data-act="${action.act}">${esc(action.label)}</button>` : ""}</div>`;
+    const sheetHost = r.sheet.querySelector("[data-r='sheetToast']");
+    const hosts = [r.toast, r.wsToast, sheetHost].filter(Boolean);
+    const host = sheetHost || (this._ws.open ? r.wsToast : r.toast);
+    for (const h of hosts) h.innerHTML = "";
+    host.innerHTML = `<div class="ll-toast" role="status"><span>${esc(msg)}</span>${action ? `<button type="button" data-act="${action.act}">${esc(action.label)}</button>` : ""}</div>`;
     this._ui.toastTimer = window.setTimeout(() => {
-      r.toast.innerHTML = "";
+      host.innerHTML = "";
     }, 4200);
   }
 
@@ -7738,16 +8016,22 @@ class LibreveeLightCard extends HTMLElement {
     return `<div class="ll-pvbar" role="status"><span class="ll-ringw"><svg class="ll-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="ll-ring-bg" cx="18" cy="18" r="15"/><circle class="ll-ring-fg" cx="18" cy="18" r="15" pathLength="100"/></svg><b class="ll-ring-n" aria-hidden="true"></b></span><span class="ll-pvtx"><small>Previewing</small><b class="ll-pvname"></b></span><button type="button" class="ll-btn ghost" data-act="pv-stop">Stop</button><button type="button" class="ll-btn primary" data-act="pv-keep">Keep</button></div>`;
   }
 
-  // The bar floats at the foot of the card; while a sheet is open (it covers the card) the same bar sits in the sheet.
+  // The bar floats at the foot of the surface on top: the card, the open workspace, or (a sheet covers both) the sheet.
   _pvPaint() {
     const r = this._r;
     const pv = this._pv;
     const slot = r.sheet.querySelector("[data-r='sheetPv']");
     const global = Boolean(pv) && !slot;
-    this.shadowRoot.querySelector("ha-card")?.toggleAttribute("data-pv", global);
-    r.pv.hidden = !global;
-    if (!global) r.pv.innerHTML = "";
-    else if (!r.pv.firstChild) r.pv.innerHTML = this._pvBarHtml();
+    const inWs = this._ws.open;
+    const host = inWs ? r.wsPv : r.dockPv;
+    const other = inWs ? r.dockPv : r.wsPv;
+    this.shadowRoot.querySelector("ha-card")?.toggleAttribute("data-pv", global && !inWs);
+    r.wsWin.toggleAttribute("data-pv", global && inWs);
+    other.hidden = true;
+    other.innerHTML = "";
+    host.hidden = !global;
+    if (!global) host.innerHTML = "";
+    else if (!host.firstChild) host.innerHTML = this._pvBarHtml();
     if (slot) {
       if (!pv) slot.innerHTML = "";
       else if (!slot.firstChild) slot.innerHTML = this._pvBarHtml();
@@ -7918,12 +8202,21 @@ class LibreveeLightCard extends HTMLElement {
     if (!d || !v) return;
     a.last = k;
     const art = this._r.art;
-    const mini = this._r.mini;
-    const set = (key, val) => {
-      art.style.setProperty(key, val);
-      mini.style.setProperty(key, val);
-    };
-    const f = d.frames[k % d.frames.length];
+    const set = (key, val) => art.style.setProperty(key, val);
+    let f = d.frames[k % d.frames.length];
+    let rf = d.ripple ? d.ripple[k % d.ripple.length] : null;
+    let wb = d.whiteBlend || (v.activeStream ? { warm: v.activeStream.warm_white, cold: v.activeStream.cold_white } : null);
+    // The controller's power caps apply to what is sent, so the drawing shows the capped colours (custom firmware only).
+    if (this._model === "h6072" && v.isHd && f.length > 8) {
+      const lim = limitH6072(f, wb);
+      f = lim.px;
+      wb = lim.wb;
+    } else if (this._model === "h60b0" && v.isHdUpl) {
+      const lim = limitH60B0(f, rf, wb, v.powerBudgetPct);
+      f = lim.ring;
+      rf = lim.ripple;
+      wb = lim.bottom;
+    }
     const n = this._segN;
     for (let i = 0; i < n; i++) set(`--c${i}`, cssRgb(f[Math.min(f.length - 1, Math.floor((i * f.length) / n))]));
     const st = glowStrength(v.bri);
@@ -7936,7 +8229,6 @@ class LibreveeLightCard extends HTMLElement {
       if (v.isHd && f.length > 8) {
         const denom = Math.max(1, f.length - 1);
         this._paintLyraHdEntries(f.map((col, idx) => ({ off: idx / denom, color: col })));
-        const wb = d.whiteBlend || (v.activeStream ? { warm: v.activeStream.warm_white, cold: v.activeStream.cold_white } : null);
         const wash = wb ? this._paintLyraWhiteWash(wb.warm, wb.cold, st, true) : this._paintLyraWhiteWash(0, 0, st, false);
         const top = wash ? mixRgb(avg, wash.rgb, clamp(wash.strength * 0.45, 0, 0.55)) : avg;
         glowA = cssRgb(top, clamp(0.28 * st + (wash ? 0.06 * wash.strength * st : 0), 0, 0.38));
@@ -7949,8 +8241,7 @@ class LibreveeLightCard extends HTMLElement {
       }
     } else {
       set("--side-op", String(st));
-      if (d.ripple) {
-        const rf = d.ripple[k % d.ripple.length];
+      if (rf) {
         const [b, c] = rf.length > 2 ? [rf[1], rf[2]] : rippleTriad(rf[0]);
         set("--rip-a", cssRgb(rf[0]));
         set("--rip-b", cssRgb(b));
@@ -7959,8 +8250,7 @@ class LibreveeLightCard extends HTMLElement {
         glowA = cssRgb(rf[0], 0.3 * st);
       }
       // A lit downlight or active 3-zone stream white blend owns the floor end of the room; otherwise the side colours spill down there.
-      const wb = d.whiteBlend || (v.isHdUpl && v.activeStream ? { warm: v.activeStream.warm_white, cold: v.activeStream.cold_white } : null);
-      const botWash = wb ? hdWhiteBlendWash(wb.warm, wb.cold) : null;
+      const botWash = wb ? hdWhiteBlendWash(wb.warm, wb.cold, MODELS[this._model].kelvin) : null;
       const zb = v.zones.bottom;
       if (botWash) {
         const botBri = Math.round(botWash.strength * v.bri);
@@ -7971,10 +8261,8 @@ class LibreveeLightCard extends HTMLElement {
         glowB = (v.on || this._pvActive()) && zb.on ? cssRgb(cctTint(zb.kelvin), 0.34 * downStrength(zb.bri)) : cssRgb(avg, 0.26 * st);
       }
     }
-    for (const el of [this._r.stage, mini]) {
-      el.style.setProperty("--ll-glow-a", glowA);
-      el.style.setProperty("--ll-glow-b", glowB);
-    }
+    this._r.stage.style.setProperty("--ll-glow-a", glowA);
+    this._r.stage.style.setProperty("--ll-glow-b", glowB);
   }
 
   _editLook(kind, name) {
@@ -7986,7 +8274,7 @@ class LibreveeLightCard extends HTMLElement {
     this._ui.name = "";
     this._sel = new Set();
     this._closeSheet();
-    this._selectTab("studio");
+    this._selectTab("studio", "colours");
     this._update();
   }
 
@@ -7996,7 +8284,8 @@ class LibreveeLightCard extends HTMLElement {
   _paintArtView() {
     const art = this._r?.art;
     if (this._model !== "h60b0" || !art) return;
-    const to = this._ring ? { t: UPL.ring, vb: [35, 56, 250, 182] } : { t: UPL.elev, vb: this._tab === "studio" ? [30, 4, 260, 190] : [0, 0, 320, 520] };
+    const crop = this._tab !== "light" && this._phoneMq?.matches;
+    const to = this._ring ? { t: UPL.ring, vb: [35, 56, 250, 182] } : { t: UPL.elev, vb: crop ? [30, 4, 260, 190] : [0, 0, 320, 520] };
     const key = `${to.t}|${to.vb}`;
     const cam = this._cam;
     if (cam?.art === art && cam.key === key) return;
@@ -8035,12 +8324,7 @@ class LibreveeLightCard extends HTMLElement {
     if (want === Boolean(this._ring)) return;
     this._ring = want;
     if (want) {
-      if (!this._onPop) {
-        this._onPop = () => {
-          if (this._ring && !history.state?.llRing) this._setRing(false, true);
-        };
-        window.addEventListener("popstate", this._onPop);
-      }
+      this._listenPop();
       if (!history.state?.llRing) history.pushState({ ...(history.state || {}), llRing: true }, "");
     } else {
       if (!fromHistory && history.state?.llRing) history.back();
@@ -8055,19 +8339,15 @@ class LibreveeLightCard extends HTMLElement {
     this._paintRing();
   }
 
-  // Narrow cards: show the docked mini preview once most of the stage has scrolled up under the top bar.
-  _miniWatch() {
-    if (this._miniIo || typeof IntersectionObserver !== "function" || !this.isConnected) return;
-    const r = this._r;
-    const root = r.mini.closest(".ll");
-    const top = parseFloat(getComputedStyle(this).getPropertyValue("--header-height")) || 0;
-    this._miniIo = new IntersectionObserver((es) => {
-      const e = es[es.length - 1];
-      const gone = e.intersectionRatio < 0.3 && e.boundingClientRect.top < (e.rootBounds?.top ?? top);
-      root.dataset.mini = gone ? "1" : "0";
-      r.mini.tabIndex = gone ? 0 : -1;
-    }, { rootMargin: `-${top}px 0px 0px 0px`, threshold: [0, 0.3, 0.6] });
-    this._miniIo.observe(r.stage);
+  // The device back gesture closes the segment editor first, then the workspace.
+  _listenPop() {
+    if (this._onPop) return;
+    this._onPop = () => {
+      const st = history.state || {};
+      if (this._ring && !st.llRing) this._setRing(false, true);
+      if (this._ws.open && st.llWs !== this._ws.tok) this._closeWs(true);
+    };
+    window.addEventListener("popstate", this._onPop);
   }
 
   // A picked zone answers with its own light (a short bloom) and a name pill near it; no outlines.
@@ -8100,27 +8380,83 @@ class LibreveeLightCard extends HTMLElement {
       }
     }
     this._ringHintOn = hint;
-    const root = r.art.closest(".ll");
-    root.dataset.ring = on ? "1" : "0";
-    root.dataset.hint = hint ? "1" : "0";
+    r.stage.dataset.ring = on ? "1" : "0";
+    r.stage.dataset.hint = hint ? "1" : "0";
+    r.wsWin.dataset.ring = on ? "1" : "0";
     r.ringBar.hidden = !on;
     r.ringHint.hidden = !hint;
     r.art.classList.toggle("is-ring", on);
+    // The ring segments are keyboard stops only while the ring zoom is open; on the card the zone chips do the job.
+    for (const h of r.art.querySelectorAll(".ll-hit")) h.tabIndex = on ? 0 : -1;
     this._paintArtView();
   }
 
-  _selectTab(key) {
+  // The one way to move between the card and the workspaces. "light" closes the open workspace.
+  _selectTab(key, sub) {
+    if (key === "light") {
+      this._closeWs();
+      return;
+    }
+    if (key === "music" && !this._hasMusic()) return;
+    const ws = this._ws;
+    const r = this._r;
+    const was = this._tab;
+    const opening = !ws.open;
     this._tab = key;
-    if (key !== "studio") this._setRing(false);
-    this._paintTabs();
+    if (sub) ws.sub = sub;
+    if (opening) {
+      ws.open = true;
+      ws.opener = this.shadowRoot.activeElement?.closest?.("button") || r.dks.find((b) => b.dataset.tab === key) || null;
+      ws.hist = 1;
+      this._listenPop();
+      // A per-open token: an entry left by an earlier page load or open (same URL, stale llWs) must not keep the new workspace open.
+      ws.tok = `${Date.now()}-${Math.random()}`;
+      history.pushState({ ...(history.state || {}), llWs: ws.tok }, "");
+      r.wsStage.appendChild(r.stage);
+      r.ws.showModal();
+      this._pvPaint();
+    } else if (was === "studio" && key !== "studio") this._setRing(false);
+    this._paintWs();
     this._paintArtView();
     if (this._v) {
-      if (key === "studio") {
-        this._updateStudio(this._v);
-        this._syncFetchStatus();
-      } else if (key === "scenes") this._updateExplore(this._v, false);
+      this._paintStage(this._v);
+      this._paintChips(this._v);
+      this._updateWs(this._v, true);
+      if (key === "studio") this._syncFetchStatus();
+      this._paintLyraHdIndicator(this._v);
+    }
+    if (opening || was !== key) r.wsBody.scrollTop = 0;
+    this._scanRails();
+    if (key === "scenes") this._afterExplore();
+  }
+
+  // Closing from the UI closes the dialog first, then drops our history entries in one step so the
+  // popstate that follows finds nothing left to do. `fromHistory`: the browser already moved.
+  _closeWs(fromHistory = false) {
+    const ws = this._ws;
+    if (!ws.open) return;
+    const r = this._r;
+    if (this._ui.sheet) this._closeSheet();
+    const n = ws.hist + (this._ring && history.state?.llRing ? 1 : 0);
+    ws.open = false;
+    ws.hist = 0;
+    this._tab = "light";
+    this._setRing(false, true);
+    if (r.ws.open) r.ws.close();
+    r.stageSlot.appendChild(r.stage);
+    if (!fromHistory && n) history.go(-n);
+    this._pvPaint();
+    this._paintWs();
+    this._paintArtView();
+    if (this._v) {
+      this._paintStage(this._v);
       this._paintChips(this._v);
     }
+    this._fitColRow();
+    this._scanRails();
+    const op = ws.opener;
+    ws.opener = null;
+    if (op?.isConnected) op.focus?.();
   }
 
   _clearEffect(kind) {
@@ -8143,13 +8479,16 @@ class LibreveeLightCard extends HTMLElement {
   _onClick(e) {
     const t = e.target.closest("[data-act]");
     if (!t) {
+      if (e.target === this._r.ws) {
+        this._closeWs();
+        return;
+      }
       // In the segment editor, a tap on empty stage space (not a segment) closes it.
       if (this._ring && e.composedPath?.().includes(this._r.stage)) this._setRing(false);
       return;
     }
     if (!this._v) return;
     const act = t.dataset.act;
-    if (act === "seg" || act === "layer" || (act === "zone" && t.closest(".ll-art"))) this._r.hand.open = true;
     const sheet = this._ui.sheet;
     switch (act) {
       case "surprise":
@@ -8164,14 +8503,6 @@ class LibreveeLightCard extends HTMLElement {
       case "idea-theme":
         this._pickTheme(t.dataset.theme);
         break;
-      case "pv-tile": {
-        const name = t.dataset.name;
-        const item = t.dataset.src === "govee" ? { type: "scene", name } : { type: "look", name, kind: t.dataset.kind };
-        this._pvStart(item, name).then((res) => {
-          if (res === "unsupported") this._toast("Preview needs a newer Librevee");
-        });
-        break;
-      }
       case "pv-keep":
         this._pvKeep();
         break;
@@ -8298,39 +8629,60 @@ class LibreveeLightCard extends HTMLElement {
       case "rt-mic-toggle":
         this._toggleMic();
         break;
-      case "tab":
+      case "ws-open":
         this._selectTab(t.dataset.tab);
         break;
-      case "zone": {
-        const key = t.dataset.zone;
-        const fromArt = Boolean(t.closest(".ll-art"));
-        if (this._tab === "studio" && fromArt) {
-          this._layer = key;
-          this._bloom(key);
-        } else {
-          this._zone = !fromArt && this._zone === key ? "all" : key;
-          if (fromArt) this._selectTab(this._tab === "studio" ? "studio" : "light");
-          this._bloom(key);
-        }
+      case "ws-close":
+        this._closeWs();
+        break;
+      case "sub":
+        this._setSub(t.dataset.sub);
+        break;
+      case "adjust":
+        this._setAdjust(this._r.adjust.dataset.open !== "1");
+        break;
+      case "adjust-close":
+        this._setAdjust(false);
+        this._r.colRow.querySelector(".ll-cs-adj")?.focus();
+        break;
+      case "target":
+        this._zone = t.dataset.zone;
         this._update();
+        break;
+      case "more":
+        this._loadMore();
+        break;
+      case "tapmode":
+        this._ui.tapMode = t.dataset.v === "preview" ? "preview" : "play";
+        this._paintTapMode();
+        break;
+      case "col":
+        if (t.dataset.k) this._setColour(null, Number(t.dataset.k));
+        else this._setColour(hexToRgb(t.dataset.hex), null);
+        break;
+      case "zone": {
+        // A zone on the drawing: in Create it picks the layer to colour; on the card it opens Adjust for that zone.
+        const key = t.dataset.zone;
+        if (this._tab === "studio") {
+          this._layer = key;
+          this._update();
+        } else if (this._tab === "light") this._setAdjust(true, key);
+        this._bloom(key);
         break;
       }
-      case "zone-all":
-        this._zone = "all";
-        this._update();
+      case "zone-toggle": {
+        const zk = t.dataset.zone;
+        const loser = this._v ? this._willTurnOff(zk, this._v.zones) : null;
+        this._toggleZone(zk);
+        this._bloom(zk);
+        if (loser) this._toast(`${ZONE_SHORT[zk]} on, ${ZONE_SHORT[loser]} off`);
         break;
-      case "zone-toggle":
-        this._toggleZone(t.dataset.zone);
-        this._bloom(t.dataset.zone);
-        break;
+      }
       case "layer":
         this._layer = t.dataset.layer;
         this._bloom(this._layer);
         this._setRing(this._layer === "side");
         this._update();
-        break;
-      case "mini":
-        this._r.stage.scrollIntoView({ behavior: this._reduced ? "auto" : "smooth", block: "center" });
         break;
       case "ring-exit":
         this._setRing(false);
@@ -8342,10 +8694,10 @@ class LibreveeLightCard extends HTMLElement {
         }
         const i = Number(t.dataset.i);
         if (this._model === "h60b0") this._layer = "side";
-        if (this._tab === "studio") this._toggleSeg(i);
+        if (this._tab === "studio" && this._ws.sub === "colours") this._toggleSeg(i);
         else {
           this._sel = new Set([i]);
-          this._selectTab("studio");
+          this._selectTab("studio", "colours");
           this._update();
         }
         this._setRing(true);
@@ -8449,10 +8801,6 @@ class LibreveeLightCard extends HTMLElement {
       case "pal-retry":
         this._fetchPalettes(false);
         break;
-      case "pal-more":
-        this._pal.page += 1;
-        this._fetchPalettes(true);
-        break;
       case "pal": {
         const item = this._pal.items.find((x) => x.id === t.dataset.id);
         const isStream = Boolean(this._v?.isHd || this._v?.isHdUpl);
@@ -8491,14 +8839,16 @@ class LibreveeLightCard extends HTMLElement {
         else this._updateExplore(this._v, true);
         this._r.q.focus();
         break;
-      case "more":
-        this._ui.limit += SCENE_CHUNK;
-        this._updateExplore(this._v, true);
-        break;
       case "tile": {
         const src = t.dataset.src;
-        if (src === "govee") this._selectScene(t.dataset.name);
-        else if (src === "looks") this._playLook(t.dataset.kind, t.dataset.name);
+        const name = t.dataset.name;
+        if (this._ui.tapMode === "preview" && this._pvOk()) {
+          const item = src === "govee" ? { type: "scene", name } : { type: "look", name, kind: t.dataset.kind };
+          this._pvStart(item, name).then((res) => {
+            if (res === "unsupported") this._toast("Preview needs a newer Librevee");
+          });
+        } else if (src === "govee") this._selectScene(name);
+        else if (src === "looks") this._playLook(t.dataset.kind, name);
         break;
       }
       case "fav": {
@@ -8688,15 +9038,6 @@ class LibreveeLightCardEditor extends HTMLElement {
         </select>`,
         "Only used for the Lyra. Change it if the picture's segments are upside down."
       )}
-      ${field(
-        "Opens on",
-        `<select data-k="tab" style="${input}">
-          <option value="light">Light</option>
-          <option value="scenes">Explore</option>
-          <option value="studio">Studio</option>
-          <option value="music">Music</option>
-        </select>`
-      )}
     </div>`;
     this.addEventListener("change", (e) => {
       const el = e.target.closest("[data-k]");
@@ -8704,7 +9045,7 @@ class LibreveeLightCardEditor extends HTMLElement {
       const next = { ...this._config };
       const k = el.dataset.k;
       const val = el.value.trim();
-      if (val === "" || (k === "model" && val === "auto") || (k === "segment_order" && val === "top") || (k === "tab" && val === "light")) delete next[k];
+      if (val === "" || (k === "model" && val === "auto") || (k === "segment_order" && val === "top")) delete next[k];
       else next[k] = val;
       if (!next.type) next.type = `custom:${CARD_TAG}`;
       this._emit(next);
@@ -8743,7 +9084,6 @@ class LibreveeLightCardEditor extends HTMLElement {
     set("name", this._config.name || "");
     set("model", this._config.model || "auto");
     set("segment_order", this._config.segment_order || "top");
-    set("tab", this._config.tab || "light");
   }
 }
 
