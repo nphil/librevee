@@ -18,6 +18,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import struct
 import sys
@@ -706,13 +707,38 @@ class TestProtocolAndInterlocks:
 
         asyncio.run(_run())
 
-    def test_erase_bootguard_log_refuses_bank_a_target_and_check_flag(self) -> None:
+    def test_bank_a_refuses_anything_but_the_factory_image(self) -> None:
+        """Both lamps run Bank B, so the next flash targets Bank A, the BootGuard fallback."""
+
+        async def _run() -> None:
+            chip = FakeH6072OtaChip(running_bank="B", running_version=5)
+            sess = ota.ControllerOtaSession(chip, HANDLES, dry_run=False)
+            chip.session = sess
+            probe = await sess.probe()
+            with pytest.raises(ota.OtaSafetyError, match="factory fallback"):
+                await sess.flash_image(
+                    make_synthetic_image(size=0x4500, fw_ver=0),
+                    probe,
+                    write_chunk_size=240,
+                    read_chunk_size=240,
+                    expect_running_version=5,
+                    expect_target_bank="A",
+                    packet_delay=0,
+                )
+            assert not (set(chip.opcodes_seen) & {0x03, 0x04, 0x09})
+
+        asyncio.run(_run())
+
+    def test_erase_bootguard_log_refuses_bank_a_target_and_check_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         async def _run() -> None:
             chip = FakeH6072OtaChip(running_bank="B", running_version=5)
             sess = ota.ControllerOtaSession(chip, HANDLES, dry_run=False)
             chip.session = sess
             probe = await sess.probe()
             img = make_synthetic_image(size=0x4500, fw_ver=0)
+            monkeypatch.setattr(ota, "STOCK_SHA256", hashlib.sha256(img).hexdigest())
             kwargs = dict(
                 write_chunk_size=240, read_chunk_size=240, expect_running_version=5, packet_delay=0
             )
@@ -733,7 +759,7 @@ class TestProtocolAndInterlocks:
 
         asyncio.run(_run())
 
-    def test_flash_bank_a_uses_0x80000_remap_read_alias(self) -> None:
+    def test_flash_bank_a_uses_0x80000_remap_read_alias(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def _run() -> None:
             chip = FakeH6072OtaChip(running_bank="B", running_version=5)
             sess = ota.ControllerOtaSession(chip, HANDLES, dry_run=False)
@@ -744,6 +770,7 @@ class TestProtocolAndInterlocks:
             assert probe.read_back_base == 0x80000
 
             img = make_synthetic_image(size=0x4500, fw_ver=0)
+            monkeypatch.setattr(ota, "STOCK_SHA256", hashlib.sha256(img).hexdigest())
             res = await sess.flash_image(
                 img,
                 probe,

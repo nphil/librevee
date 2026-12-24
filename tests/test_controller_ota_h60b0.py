@@ -27,6 +27,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import struct
 import sys
@@ -651,7 +652,9 @@ class TestEncryptedProtocolAndInterlocks:
 
         asyncio.run(_run())
 
-    def test_flash_bank_b_direct_and_bank_a_1mib_wrap_with_encrypted_stream(self) -> None:
+    def test_flash_bank_b_direct_and_bank_a_1mib_wrap_with_encrypted_stream(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         async def _run() -> None:
             # Bank A (v2) -> Bank B (v3)
             chip_b = FakeH60B0OtaChip(running_bank="A", running_version=2)
@@ -689,6 +692,15 @@ class TestEncryptedProtocolAndInterlocks:
             assert probe_a.target_bank == "A"
             assert probe_a.read_back_base == 0x100000
 
+            # Bank A is the BootGuard fallback: anything but the factory image is refused.
+            with pytest.raises(ota.OtaSafetyError, match="factory fallback"):
+                await sess_a.flash_image(
+                    img, probe_a, write_chunk_size=240, read_chunk_size=240,
+                    expect_running_version=3, expect_target_bank="A", packet_delay=0,
+                )
+            assert chip_a.erased_ranges == []
+            monkeypatch.setattr(ota, "STOCK_SHA256", hashlib.sha256(img).hexdigest())
+
             res_a = await sess_a.flash_image(
                 img, probe_a, write_chunk_size=240, read_chunk_size=240,
                 expect_running_version=3, expect_target_bank="A", packet_delay=0,
@@ -702,7 +714,9 @@ class TestEncryptedProtocolAndInterlocks:
 
         asyncio.run(_run())
 
-    def test_erase_bootguard_log_recovery_clears_stale_rollback_log(self) -> None:
+    def test_erase_bootguard_log_recovery_clears_stale_rollback_log(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """After a BootGuard rollback the log still ends in 6 unconfirmed 0xFE bytes: a re-flashed Bank B
         would roll back again on its first boot. The opt-in recovery mode must clear exactly that."""
 
@@ -727,6 +741,7 @@ class TestEncryptedProtocolAndInterlocks:
             assert chip.reboot_scheduled is True
 
             # Refused for a Bank A target and together with the all-0xFF pre-check; nothing is erased.
+            monkeypatch.setattr(ota, "STOCK_SHA256", hashlib.sha256(img).hexdigest())
             chip_a = FakeH60B0OtaChip(running_bank="B", running_version=3)
             sess_a = ota.ControllerOtaH60B0Session(chip_a, HANDLES, dry_run=False)
             chip_a.session = sess_a

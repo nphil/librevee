@@ -122,6 +122,8 @@ FW_VERSION_OFFSET = 0x18
 
 STOCK_SIZE = 0x52A0C
 STOCK_CRC = 0xE49531FE
+# The official 1.00.15 file. Compared by hash because the vendor CRC misses most byte changes.
+STOCK_SHA256 = "39fdc8b3edd8a24445b90a910e5d44062ffb4ec1231ae8274d848a01ce8e1234"
 PATCH2_HOOK_SITE_OFF = 0x02D3CE
 PATCH2_BOOTGUARD_E3_SIGNATURE = bytes([2, 4, 0x7F, 0xE8, 0x03])
 PATCH2_LEGACY_E3_SIGNATURE = bytes([2, 2, 0x07, 0xE8, 0x03])
@@ -371,6 +373,12 @@ class GoveeBleCodec:
 
 
 # --- Checksum & Image Validation ---
+
+
+PARTIAL_BANK_A_WARNING = (
+    "\n!!! Bank A (the factory fallback) may be half written. Run this flash again until it verifies, "
+    "before anything else: the boot ROM does not check images, and a BootGuard rollback would start it."
+)
 
 
 def govee_crc(data: bytes) -> int:
@@ -1040,6 +1048,7 @@ class ControllerOtaH60B0Session:
     @staticmethod
     def check_interlocks(
         probe: ProbeResult,
+        image: ImageInfo,
         *,
         expect_running_version: int | None,
         expect_target_bank: str | None,
@@ -1071,6 +1080,14 @@ class ControllerOtaH60B0Session:
                     f"(target Bank {probe.target_bank}, running Bank {probe.running_bank}), "
                     f"expected target Bank {want}. Aborting before erase."
                 )
+
+        # BootGuard only works in Bank B and rolls back into Bank A, so Bank A must stay factory.
+        if probe.target_bank == "A" and image.sha256 != STOCK_SHA256:
+            raise OtaSafetyError(
+                "Bank A holds the factory fallback: only the unmodified factory image may be written "
+                f"there, this one is {image.kind!r}. Flash the factory image to Bank A first; the chip "
+                "then runs Bank A and the next flash targets Bank B. Aborting before erase."
+            )
 
         if check_bootguard_sector:
             if not probe.bootguard_sector_checked:
@@ -1300,6 +1317,7 @@ class ControllerOtaH60B0Session:
             raise OtaSafetyError("--erase-bootguard-log and --check-bootguard-sector are mutually exclusive")
         self.check_interlocks(
             probe,
+            info,
             expect_running_version=expect_running_version,
             expect_target_bank=expect_target_bank,
             check_bootguard_sector=check_bootguard_sector,
@@ -1733,6 +1751,7 @@ async def run_ota(args: argparse.Namespace) -> int:
 
         session.check_interlocks(
             probe,
+            info,
             expect_running_version=args.expect_running_version,
             expect_target_bank=args.expect_target_bank,
             check_bootguard_sector=args.check_bootguard_sector,
@@ -1790,18 +1809,23 @@ async def run_ota(args: argparse.Namespace) -> int:
             f"\n=== FLASHING Target Bank {probe.target_bank} ({probe.storage_base:#x}) ===",
             flush=True,
         )
-        result = await session.flash_image(
-            image_bytes,
-            probe,
-            write_chunk_size=write_chunk,
-            read_chunk_size=read_chunk,
-            expect_running_version=args.expect_running_version,
-            expect_target_bank=args.expect_target_bank,
-            check_bootguard_sector=args.check_bootguard_sector,
-            erase_bootguard_log=args.erase_bootguard_log,
-            packet_delay=args.packet_delay,
-            progress_cb=on_progress,
-        )
+        try:
+            result = await session.flash_image(
+                image_bytes,
+                probe,
+                write_chunk_size=write_chunk,
+                read_chunk_size=read_chunk,
+                expect_running_version=args.expect_running_version,
+                expect_target_bank=args.expect_target_bank,
+                check_bootguard_sector=args.check_bootguard_sector,
+                erase_bootguard_log=args.erase_bootguard_log,
+                packet_delay=args.packet_delay,
+                progress_cb=on_progress,
+            )
+        except BaseException:
+            if probe.target_bank == "A":
+                print(PARTIAL_BANK_A_WARNING, flush=True)
+            raise
         print("\n=== OTA FLASH COMPLETE (H60B0) ===")
         print(f"  target bank:            Bank {result.target_bank} ({result.storage_base:#x})")
         print(f"  erased up to:           {result.erased_end_addr:#x}")
