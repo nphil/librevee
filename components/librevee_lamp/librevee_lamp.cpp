@@ -305,11 +305,15 @@ void LibreveeLamp::on_state_(uint8_t cmd, const uint8_t *p, size_t len, uint32_t
     this->stats_.rx_malformed++;
     return;
   }
+  uint8_t mode;
+  if (cmd == core::RX_STATE && core::decode_lamp_mode(p, len, mode))
+    this->mic_.set_music(core::is_music_mode(*this->profile_, mode));
   if (this->light_.valid) {
     this->state_ms_ = now;
     if (!this->light_.on) {
       this->planner_.stop();
       this->h6072_planner_.stop();
+      this->tx_bytes_ -= core::drop_queued_leases(this->tx_);
       if (this->motor_.valid && this->motor_.mode != 0) {
         this->motor_.mode = 0;
         this->motor_.freq_hz = 0;
@@ -411,8 +415,14 @@ void LibreveeLamp::watch_network_(uint32_t now) {
   bool first = !this->network_seen_;
   this->network_seen_ = true;
   this->network_up_ = up;
-  if (!up)
+  if (!up) {
+    // Join again on a new socket: lwIP gives every join on one socket another of its few
+    // membership slots, and only closing the socket frees them.
     this->multicast_joined_ = false;
+    this->scan_sock_.reset();
+    this->ctl_sock_.reset();
+    this->lan_retry_ms_ = 0;
+  }
   // The controller asked for link-change pushes in 0xCF; Wi-Fi alone is state 1.
   if (!first && this->answer_requests_ && this->service_seen_ && this->service_.push_link_changes)
     this->queue_(core::TX_LINK_STATE, {static_cast<uint8_t>(up ? 1 : 0)});
@@ -462,6 +472,17 @@ void LibreveeLamp::send_epoch_() {
 }
 
 bool LibreveeLamp::queue_(uint8_t cmd, std::vector<uint8_t> payload, bool latest_wins, bool priority) {
+  if (cmd == core::TX_APP_FRAMES || cmd == core::TX_TURN || cmd == core::TX_COLOR) {
+    const uint32_t now = millis();
+    if (cmd == core::TX_APP_FRAMES && core::starts_music(*this->profile_, payload.data(), payload.size())) {
+      // The microphone reports go off ahead of the music command (see MicControl).
+      this->mic_.set_music(true);
+      std::vector<uint8_t> off;
+      if (this->mic_.poll(this->gate_, now, off))
+        this->queue_(core::TXRX_E_MIC_CONTROL, std::move(off));
+    }
+    this->mic_.nudge(now);
+  }
   if (latest_wins && !this->tx_.empty()) {
     // Razer data frames: only the newest unsent B0 packet matters.
     core::Outgoing &last = this->tx_.back();
@@ -884,7 +905,7 @@ void LibreveeLamp::publish_light_() {
     static const uint8_t FALLBACK[] = {0xBB, 0x01, 0x00, 0xB2, 0x00, 0x08};
     std::string pt = core::base64_encode(this->pt_blob_.empty() ? FALLBACK : this->pt_blob_.data(),
                                          this->pt_blob_.empty() ? sizeof(FALLBACK) : this->pt_blob_.size());
-    char jbuf[640];
+    char jbuf[core::MAX_TEXT_STATE + 1];
     size_t n = core::format_state_json(jbuf, sizeof(jbuf), this->light_, pt, this->gate_.patched(), this->gate_.caps(),
                                        this->gate_.num_pixels(), &this->zones_, &this->motor_, this->power_budget_);
     if (n != 0 && this->last_state_json_ != jbuf) {
@@ -923,9 +944,15 @@ void LibreveeLamp::sync_esphome_light_() {
 void LibreveeLamp::publish_pt_reply_(const uint8_t *p, size_t len) {
   if (this->pt_reply_ts_ == nullptr)
     return;
-  std::string encoded = core::format_pt_reply_b64(p, len);
-  if (!encoded.empty())
-    this->pt_reply_ts_->publish_state(encoded);
+  const std::string encoded = core::format_pt_reply_b64(p, len);
+  if (encoded.empty())
+    return;
+  const uint32_t now = millis();
+  if (now - this->last_pt_reply_ms_ >= core::PT_REPLY_BURST_MS)
+    this->pt_reply_burst_.clear();
+  this->last_pt_reply_ms_ = now;
+  core::append_pt_reply(this->pt_reply_burst_, encoded);
+  this->pt_reply_ts_->publish_state(this->pt_reply_burst_);
 }
 
 // --- direct ESPHome control commands --------------------------------------------------------------
@@ -1053,7 +1080,7 @@ void LibreveeLamp::publish_stats_(uint32_t now) {
   if (this->stats_ts_ == nullptr || now - this->last_stats_ms_ < 10000)
     return;
   this->last_stats_ms_ = now;
-  char text[264];
+  char text[core::MAX_TEXT_STATE + 1];  // huge counters truncate rather than lose the whole state
   int n = snprintf(text, sizeof(text),
                    "rx %" PRIu32 " badsum %" PRIu32 " badlen %" PRIu32 " tmo %" PRIu32 " junk %" PRIu32 " unk %" PRIu32
                    " (0x%02X) ign %" PRIu32 " bad %" PRIu32 " | tx %" PRIu32 " drop %" PRIu32 " | lan %" PRIu32
@@ -1127,6 +1154,8 @@ void LibreveeLamp::run_patch_(uint32_t now) {
     case core::BaudManager::Action::NONE:
       break;
   }
+  if (this->mic_.state_due(this->gate_, now))
+    this->queue_(core::TX_STATE_REQUEST, {});
   payload.clear();
   if (this->mic_.poll(this->gate_, now, payload))
     this->queue_(core::TXRX_E_MIC_CONTROL, std::move(payload));
@@ -1175,7 +1204,7 @@ bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len, ui
       return true;
     }
     case core::TXRX_E_MIC_CONTROL:
-      if (this->mic_.on_reply(this->gate_, p, len)) {
+      if (this->mic_.on_reply(this->gate_, now, p, len)) {
         ESP_LOGI(TAG, "Microphone reports %s (controller limit %u/s)", this->mic_.confirmed() ? "on" : "off",
                  this->mic_.max_reports_per_s());
         if (!this->mic_.confirmed())
@@ -1186,7 +1215,7 @@ bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len, ui
       return true;
     case core::RX_E_MIC_REPORT: {
       core::MicReport r;
-      if (this->mic_.decode_report(this->gate_, p, len, r))
+      if (this->mic_.decode_report(this->gate_, now, p, len, r))
         this->publish_microphone_(r.level, r.peak, r.beat);
       else
         this->stats_.rx_ignored++;
@@ -1208,6 +1237,8 @@ bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len, ui
         if (core::decode_rf_key(this->gate_, p, len, this->rf_seq_, ev)) {
           // Controller already released any active E0 lease when an RF remote key was pressed.
           this->h6072_planner_.on_controller_released();
+          this->tx_bytes_ -= core::drop_queued_leases(this->tx_);
+          this->mic_.nudge(now);  // the remote's music key
           this->publish_rf_event_(ev);
         } else {
           this->stats_.rx_ignored++;
@@ -1217,6 +1248,8 @@ bool LibreveeLamp::on_patch_frame_(uint8_t cmd, const uint8_t *p, size_t len, ui
         if (core::decode_button_event(this->gate_, p, len, this->rf_seq_, ev)) {
           // Controller already released any active E0 lease when a physical button was pressed.
           this->planner_.on_controller_released();
+          this->tx_bytes_ -= core::drop_queued_leases(this->tx_);
+          this->mic_.nudge(now);  // the lamp's music button
           this->publish_button_event_(ev);
         } else {
           this->stats_.rx_ignored++;

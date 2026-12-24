@@ -20,6 +20,7 @@
 //                          can lose power mid-operation and reports what changed (flash, fill, image, info,
 //                          cfg, snap, cut, boot, confirm, byte, changed, text)
 #include <cstdio>
+#include <deque>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -175,6 +176,7 @@ int main(int argc, char **argv) {
     PatchGate gate;
     StreamPlanner planner;
     MicControl mic;
+    std::deque<Outgoing> tx;
     uint32_t now = 0;
     bool ready = true;
     std::istringstream lines(input);
@@ -248,16 +250,48 @@ int main(int argc, char **argv) {
           printf("e2 none\n");
         }
       } else if (cmd == "e2") {
-        printf("e2 reply %s confirmed %d\n", mic.on_reply(gate, bytes.data(), bytes.size()) ? "accepted" : "refused",
-               mic.confirmed());
+        const bool taken = mic.on_reply(gate, now, bytes.data(), bytes.size());
+        printf("e2 reply %s confirmed %d\n", taken ? "accepted" : "refused", mic.confirmed());
       } else if (cmd == "e1") {
         MicReport r;
-        if (mic.decode_report(gate, bytes.data(), bytes.size(), r))
+        if (mic.decode_report(gate, now, bytes.data(), bytes.size(), r))
           printf("e1 %u %d %u\n", r.level, r.beat, r.peak);
         else
           printf("e1 refused\n");
       } else if (cmd == "gaveup") {
         printf("gaveup %d\n", mic.gave_up(now));
+      } else if (cmd == "music") {
+        mic.set_music(arg == "1");
+      } else if (cmd == "nudge") {
+        mic.nudge(now);
+      } else if (cmd == "query") {
+        printf("query %s\n", mic.state_due(gate, now) ? "due" : "none");
+      } else if (cmd == "lampmode") {
+        // A state report: what mode it says, and what the adapter makes of an app-frame command.
+        uint8_t lamp_mode = 0;
+        if (decode_lamp_mode(bytes.data(), bytes.size(), lamp_mode))
+          printf("lampmode %02X %d\n", lamp_mode, is_music_mode(*profile, lamp_mode));
+        else
+          printf("lampmode none\n");
+      } else if (cmd == "startsmusic") {
+        printf("startsmusic %d\n", starts_music(*profile, bytes.data(), bytes.size()));
+      } else if (cmd == "queue") {
+        // The adapter's TX queue: a polled E0 (or any payload for another command) waits in it.
+        unsigned command = static_cast<unsigned>(strtoul(arg.c_str(), nullptr, 16));
+        std::string hex;
+        words >> hex;
+        Outgoing item;
+        item.cmd = static_cast<uint8_t>(command);
+        item.payload = from_hex(hex);
+        tx.push_back(item);
+      } else if (cmd == "drop") {
+        const size_t freed = drop_queued_leases(tx);
+        printf("drop %u", static_cast<unsigned>(freed));
+        for (const Outgoing &item : tx) {
+          printf(" %02X:", item.cmd);
+          print_hex(item.payload.data(), item.payload.size());
+        }
+        printf("\n");
       }
     }
   } else if (mode == "guard") {
@@ -469,6 +503,54 @@ int main(int argc, char **argv) {
     char jbuf[640];
     format_state_json(jbuf, sizeof(jbuf), st, "uwEAsgAI", patched, caps, px, &z, &m, budget);
     printf("%s\n", jbuf);
+  } else if (mode == "statemax") {
+    // The longest state_json each case can produce, with the largest pt blob the firmware keeps.
+    const std::vector<uint8_t> blob(128, 0xFF);
+    const std::string pt = base64_encode(blob.data(), blob.size());
+    LightState st;
+    st.valid = true;
+    st.on = true;
+    st.brightness = 100;
+    st.r = st.g = st.b = 255;
+    st.kelvin = 9000;
+    st.mode = 255;
+    Zones z;
+    z.valid = z.master = z.ripple = z.side = z.bottom = true;
+    z.ripple_kelvin = z.bottom_kelvin = 6500;
+    z.ripple_speed = z.bottom_brightness = 100;
+    MotorState m;
+    m.valid = true;
+    m.mode = 3;
+    m.freq_hz = 180;
+    m.osc_period_s = 60;
+    m.dir = 2;
+    char jbuf[640];
+    format_state_json(jbuf, sizeof(jbuf), st, pt, true, 127, 9, &z, &m, 150);  // Uplighter in use
+    printf("%s\n", jbuf);
+    st.kelvin = 65535;
+    st.brightness = 255;
+    z.ripple_kelvin = z.bottom_kelvin = 65535;
+    z.ripple_speed = z.bottom_brightness = 255;
+    m.mode = m.freq_hz = m.osc_period_s = m.dir = 255;
+    format_state_json(jbuf, sizeof(jbuf), st, pt, true, 255, 255, &z, &m, 150);  // every field at its limit
+    printf("%s\n", jbuf);
+    format_state_json(jbuf, sizeof(jbuf), st, pt, true, 255, 132);  // Lyra
+    printf("%s\n", jbuf);
+    z = Zones();
+    z.valid = true;
+    m = MotorState();
+    m.valid = true;
+    m.osc_period_s = 6;
+    format_state_json(jbuf, sizeof(jbuf), st, pt, true, 127, 9, &z, &m, 100);  // everything off
+    printf("%s\n", jbuf);
+  } else if (mode == "ptburst") {
+    // One frame per argument, appended as one burst.
+    std::string burst;
+    for (int i = 2; i < argc; i++) {
+      std::vector<uint8_t> raw = from_hex(argv[i]);
+      append_pt_reply(burst, format_pt_reply_b64(raw.data(), raw.size()));
+      printf("%s\n", burst.c_str());
+    }
   } else if (mode == "ptreply" && argc >= 3) {
     std::vector<uint8_t> raw = from_hex(argv[2]);
     std::string s = format_pt_reply_b64(raw.data(), raw.size());

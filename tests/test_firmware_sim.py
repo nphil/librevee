@@ -99,6 +99,34 @@ def _run(binary: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run([str(binary)], capture_output=True, text=True, check=False)
 
 
+def test_address_guard_scenarios(tmp_path: Path) -> None:
+    """Another computer on the device's address (also one that boots later), proxy ARP, mDNS retries."""
+    compiler = _compiler()
+    if compiler is None:
+        pytest.skip("no C++ compiler (g++, clang++ or zig) available")
+    binary = tmp_path / "sim_ip_guard"
+    build = subprocess.run(
+        [
+            *compiler,
+            "-std=c++20",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{ROOT / 'components' / 'librevee_ip_guard'}",
+            str(FIRMWARE_TESTS / "sim_ip_guard.cpp"),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build.returncode == 0, build.stderr
+    run = _run(binary)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
 def test_firmware_safety_scenarios(tmp_path: Path) -> None:
     run = _run(_build(tmp_path, _yaml_rx_buffer()))
     assert run.returncode == 0, run.stdout + run.stderr

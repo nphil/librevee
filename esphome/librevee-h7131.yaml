@@ -28,8 +28,14 @@ external_components:
       type: git
       url: https://github.com/nphil/librevee
       ref: main
-    components: [librevee_h7131]
+    components: [librevee_h7131, librevee_ip_guard]
     refresh: 1d
+
+# If another computer turns out to use the heater's address, give it up and ask for a new one;
+# also keeps the heater answering mDNS, which is how Home Assistant finds it.
+librevee_ip_guard:
+  status:
+    name: "Network Guard"
 
 # Disable serial logging so log output never collides with the MCU UART on PA14/PA13.
 logger:

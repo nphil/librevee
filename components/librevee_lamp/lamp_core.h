@@ -79,6 +79,7 @@ struct Profile {
   uint8_t service_max_version; // highest 0xCF layout this profile accepts
   bool zones;                  // ripple / side / bottom zones with the two-of-three rule
   bool identity_first;         // boot order: 81 before 82 (Lyra); false: 82 + B3 query, then 81
+  uint8_t music_mode;          // `33 05 <mode>` of the built-in music modes (0x16 is one on both lamps)
   const char *wifi_hard;       // default Wi-Fi hardware version told to the controller
   uint32_t flash_window_end;   // first flash offset after the stock updater's slot write window (boot guard bound)
 };
@@ -86,8 +87,20 @@ struct Profile {
 // Lyra: docs/devices/h6072-wifi.md. Uplighter: docs/devices/h60b0-wifi.md and h60b0-light-controller.md.
 // flash_window_end: the stock updater accepts slot writes only below it (H6072 0x1CC000, observed in
 // FUN_9b029c8c; H60B0 0x3AC000, observed at 0x9b0322bc). User data starts there; the boot guard never writes at or above it.
-static constexpr Profile PROFILE_H6072{"h6072", "H6072", 2000, 9000, 16, 3, false, true, "1.02.00", 0x1CC000};
-static constexpr Profile PROFILE_H60B0{"h60b0", "H60B0", 2700, 6500, 9, 5, true, false, "1.04.01", 0x3AC000};
+static constexpr Profile PROFILE_H6072{"h6072", "H6072", 2000, 9000, 16, 3, false, true, 0x0F, "1.02.00", 0x1CC000};
+static constexpr Profile PROFILE_H60B0{"h60b0", "H60B0", 2700, 6500, 9, 5, true, false, 0x13, "1.04.01", 0x3AC000};
+
+/// The controller's own music modes read the audio buffer themselves; see MicControl.
+inline bool is_music_mode(const Profile &profile, uint8_t mode) { return mode == profile.music_mode || mode == 0x16; }
+
+/// True when an app-frame payload switches the lamp into a built-in music mode.
+inline bool starts_music(const Profile &profile, const uint8_t *p, size_t len) {
+  for (size_t i = 0; i + APP_FRAME_LEN <= len; i += APP_FRAME_LEN) {
+    if (p[i] == 0x33 && p[i + 1] == 0x05 && is_music_mode(profile, p[i + 2]))
+      return true;
+  }
+  return false;
+}
 
 inline const Profile *profile_by_name(const char *name) {
   if (name == nullptr)
@@ -318,6 +331,19 @@ inline bool decode_state(const uint8_t *p, size_t len, LightState &out) {
   out.b = p[10];
   out.kelvin = static_cast<uint16_t>((p[11] << 8) | p[12]);
   return true;
+}
+
+/// The lamp's mode from the `AA 05 <mode>` record a state report may carry after its header.
+inline bool decode_lamp_mode(const uint8_t *p, size_t len, uint8_t &mode) {
+  if (len < 13 || p[0] < 13)
+    return false;
+  for (size_t i = p[0]; i + APP_FRAME_LEN <= len; i += APP_FRAME_LEN) {
+    if (p[i] == 0xAA && p[i + 1] == 0x05) {
+      mode = p[i + 2];
+      return true;
+    }
+  }
+  return false;
 }
 
 /// 0xC2: [0]=report flag, [1]=brightness. Updates only its own field of a valid snapshot.
@@ -975,69 +1001,141 @@ struct MotorState {
   uint8_t dir{0};
 };
 
+/// Home Assistant rejects (and logs an error for) any entity state longer than this.
+static constexpr size_t MAX_TEXT_STATE = 255;
+
+/// What a too long `state_json` gives up, each step keeping the ones before it. Nothing before
+/// `OMIT_NUM_PIXELS` is read by the integration, and the last two are also in `Controller Patch`.
+enum StateJsonOmit : unsigned {
+  OMIT_ZEROS = 1 << 0,        // zone and motor values the integration assumes anyway
+  OMIT_PT = 1 << 1,
+  OMIT_MODE = 1 << 2,
+  OMIT_COLOUR = 1 << 3,       // zone lamp: its zones are read, not r/g/b/kelvin
+  OMIT_DARK_BOTTOM = 1 << 4,  // white settings of an unlit bottom light
+  OMIT_MOTOR_DIR = 1 << 5,
+  OMIT_NUM_PIXELS = 1 << 6,
+  OMIT_PATCH = 1 << 7,
+};
+static constexpr unsigned STATE_JSON_LEVELS = 8;
+
+/// One rendering of the state snapshot; 0 when it does not fit `cap`.
+inline size_t format_state_json_omitting(unsigned omit, char *buf, size_t cap, const LightState &s,
+                                         const std::string &pt_b64, bool patched, uint8_t patch_caps,
+                                         uint8_t num_pixels, const Zones *zones, const MotorState *motor,
+                                         uint8_t power_budget) {
+  size_t pos = 0;
+  bool ok = true;
+  auto put = [&](const char *text) {
+    const size_t len = strlen(text);
+    if (!ok || pos + len >= cap) {
+      ok = false;
+      return;
+    }
+    memcpy(buf + pos, text, len + 1);
+    pos += len;
+  };
+  const char *sep = "{";
+  auto number = [&](const char *key, unsigned value) {
+    char item[40];
+    snprintf(item, sizeof(item), "%s\"%s\":%u", sep, key, value);
+    sep = ",";
+    put(item);
+  };
+  // A zone or motor value; with OMIT_ZEROS not sent when it is what an absent key means.
+  auto setting = [&](const char *key, unsigned value, unsigned absent) {
+    if ((omit & OMIT_ZEROS) == 0 || value != absent)
+      number(key, value);
+  };
+  const bool live_zones = zones != nullptr && zones->valid;
+
+  number("onOff", s.on ? 1 : 0);
+  number("brightness", s.brightness);
+  if (!live_zones || (omit & OMIT_COLOUR) == 0) {
+    number("r", s.r);
+    number("g", s.g);
+    number("b", s.b);
+    number("kelvin", s.kelvin);
+  }
+  if ((omit & OMIT_MODE) == 0)
+    number("mode", s.mode);
+  if ((omit & OMIT_PT) == 0) {
+    put(",\"pt\":\"");
+    put(pt_b64.c_str());
+    put("\"");
+  }
+  if (patched && (omit & OMIT_PATCH) == 0) {
+    number("patched", 1);
+    number("patch_caps", patch_caps);
+    if ((omit & OMIT_NUM_PIXELS) == 0)
+      number("num_pixels", num_pixels);
+  }
+  if (live_zones) {
+    put(",\"zones\":");
+    sep = "{";
+    setting("ripple", zones->ripple ? 1 : 0, 0);
+    setting("side", zones->side ? 1 : 0, 0);
+    setting("bottom", zones->bottom ? 1 : 0, 0);
+    setting("ripple_kelvin", zones->ripple_kelvin, 0);
+    setting("ripple_speed", zones->ripple_speed, 0);
+    if (zones->bottom || (omit & OMIT_DARK_BOTTOM) == 0) {
+      setting("bottom_kelvin", zones->bottom_kelvin, 0);
+      setting("bottom_brightness", zones->bottom_brightness, 0);
+    }
+    put(sep[0] == '{' ? "{}" : "}");
+    sep = ",";
+  }
+  if (motor != nullptr && motor->valid) {
+    put(",\"motor\":");
+    sep = "{";
+    setting("mode", motor->mode, 0);
+    setting("freq_hz", motor->freq_hz, 0);
+    setting("osc_period_s", motor->osc_period_s, 6);
+    if ((omit & OMIT_MOTOR_DIR) == 0)
+      setting("dir", motor->dir, 0);
+    put(sep[0] == '{' ? "{}" : "}");
+    sep = ",";
+  }
+  // Absent means 100 to the integration.
+  if (power_budget >= 100 && power_budget <= 150)
+    setting("power_budget", power_budget, 100);
+  put("}");
+  return ok ? pos : 0;
+}
+
 /// Compact structured state snapshot pushed over the ESPHome API whenever the controller reports
 /// 0xC1 / 0xC2 / 0xC3 / 0x03 / 0xE6. Matches the devStatus keys plus controller mode and cached pt
 /// blob, includes patched-controller metadata once E3 has confirmed a patched controller, includes
 /// H60B0 live `AA 42` zone state whenever `zones->valid` is true (omitted on H6072), and includes
-/// H60B0 Patch 2 motor state whenever `motor->valid` is true.
+/// H60B0 Patch 2 motor state whenever `motor->valid` is true. Never longer than MAX_TEXT_STATE:
+/// see StateJsonOmit for what goes first.
 inline size_t format_state_json(char *buf, size_t cap, const LightState &s, const std::string &pt_b64,
                                 bool patched = false, uint8_t patch_caps = 0, uint8_t num_pixels = 0,
                                 const Zones *zones = nullptr, const MotorState *motor = nullptr,
                                 uint8_t power_budget = 0) {
-  int n = snprintf(buf, cap,
-                   "{\"onOff\":%d,\"brightness\":%u,\"r\":%u,\"g\":%u,\"b\":%u,\"kelvin\":%u,\"mode\":%u,\"pt\":\"%s\"",
-                   s.on ? 1 : 0, s.brightness, s.r, s.g, s.b, s.kelvin, s.mode, pt_b64.c_str());
-  if (n < 0 || static_cast<size_t>(n) >= cap)
-    return 0;
-  size_t pos = static_cast<size_t>(n);
-  if (patched) {
-    n = snprintf(buf + pos, cap - pos, ",\"patched\":true,\"patch_caps\":%u,\"num_pixels\":%u",
-                 static_cast<unsigned>(patch_caps), static_cast<unsigned>(num_pixels));
-    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
-      return 0;
-    pos += static_cast<size_t>(n);
+  if (cap > MAX_TEXT_STATE + 1)
+    cap = MAX_TEXT_STATE + 1;
+  for (unsigned level = 0; level <= STATE_JSON_LEVELS; level++) {
+    const size_t len = format_state_json_omitting((1u << level) - 1, buf, cap, s, pt_b64, patched, patch_caps,
+                                                  num_pixels, zones, motor, power_budget);
+    if (len != 0)
+      return len;
   }
-  if (zones != nullptr && zones->valid) {
-    n = snprintf(buf + pos, cap - pos,
-                 ",\"zones\":{\"ripple\":%s,\"side\":%s,\"bottom\":%s,\"ripple_kelvin\":%u,\"ripple_speed\":%u,"
-                 "\"bottom_kelvin\":%u,\"bottom_brightness\":%u}",
-                 zones->ripple ? "true" : "false", zones->side ? "true" : "false", zones->bottom ? "true" : "false",
-                 static_cast<unsigned>(zones->ripple_kelvin), static_cast<unsigned>(zones->ripple_speed),
-                 static_cast<unsigned>(zones->bottom_kelvin), static_cast<unsigned>(zones->bottom_brightness));
-    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
-      return 0;
-    pos += static_cast<size_t>(n);
-  }
-  if (motor != nullptr && motor->valid) {
-    n = snprintf(buf + pos, cap - pos, ",\"motor\":{\"mode\":%u,\"freq_hz\":%u,\"osc_period_s\":%u,\"dir\":%u}",
-                 static_cast<unsigned>(motor->mode), static_cast<unsigned>(motor->freq_hz),
-                 static_cast<unsigned>(motor->osc_period_s), static_cast<unsigned>(motor->dir));
-    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
-      return 0;
-    pos += static_cast<size_t>(n);
-  }
-  if (power_budget >= 100 && power_budget <= 150) {
-    n = snprintf(buf + pos, cap - pos, ",\"power_budget\":%u", static_cast<unsigned>(power_budget));
-    if (n < 0 || static_cast<size_t>(n) >= cap - pos)
-      return 0;
-    pos += static_cast<size_t>(n);
-  }
-  if (pos + 1 >= cap)
-    return 0;
-  buf[pos++] = '}';
-  buf[pos] = '\0';
-  return pos;
+  return 0;
 }
 
+/// Frames one `pt_reply` state holds: 8 x 28 characters plus commas fit MAX_TEXT_STATE.
+static constexpr size_t MAX_PT_REPLY_FRAMES = 8;
+/// Replies closer together than this are one burst and are published together.
+static constexpr uint32_t PT_REPLY_BURST_MS = 250;
+
 /// Encodes N x 20-byte controller app-reply frames (0x63 / 0x64) as comma-separated base64 strings
-/// (up to 10 frames so the ESPHome text sensor stays bounded). Returns empty if len is not a non-zero
-/// multiple of 20.
+/// (the first MAX_PT_REPLY_FRAMES). Returns empty if len is not a non-zero multiple of 20.
 inline std::string format_pt_reply_b64(const uint8_t *p, size_t len) {
   if (len == 0 || (len % 20) != 0)
     return "";
   size_t count = len / 20;
-  if (count > 10)
-    count = 10;
+  if (count > MAX_PT_REPLY_FRAMES)
+    count = MAX_PT_REPLY_FRAMES;
   std::string out;
   out.reserve(count * 29);
   for (size_t i = 0; i < count; i++) {
@@ -1046,6 +1144,17 @@ inline std::string format_pt_reply_b64(const uint8_t *p, size_t len) {
     out += base64_encode(p + i * 20, 20);
   }
   return out;
+}
+
+/// ESPHome's API batches states and sends only the newest, so replies that arrive together (the
+/// integration asks up to seven questions 40 ms apart) would be lost but the last. Appends
+/// `reply` to the burst, dropping the oldest frames once it no longer fits one state.
+inline void append_pt_reply(std::string &burst, const std::string &reply) {
+  if (!burst.empty())
+    burst.push_back(',');
+  burst += reply;
+  while (burst.size() > MAX_TEXT_STATE)
+    burst.erase(0, burst.find(',') + 1);
 }
 
 /// Builds the 20-byte `33 A3 <0|1> ... xor` segment-blending (gradient) command frame verified on
@@ -1711,6 +1820,21 @@ class StreamPlanner {
   uint32_t sent_{0}, stops_{0}, coalesced_{0}, rejected_stock_{0}, rejected_not_ready_{0};
 };
 
+/// The lamp is off, or the controller itself left the stream: a lease frame still waiting to be sent
+/// would light it again. Lease-0 frames stay. Returns the payload bytes removed.
+template<typename Queue> inline size_t drop_queued_leases(Queue &queue) {
+  size_t freed = 0;
+  for (auto it = queue.begin(); it != queue.end();) {
+    if (it->cmd == TX_E_STREAM && it->payload.size() > 3 && (it->payload[2] | it->payload[3]) != 0) {
+      freed += it->payload.size();
+      it = queue.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return freed;
+}
+
 /// Maps a validated razer B0 packet onto the 8 ring pixels: with 8 or 9 colours the first 8 are used
 /// (a 9th has no known target); with fewer, they are spread over the ring, stepped when gradient is
 /// 0 and linearly blended when it is 1. Ripple and white channels stay 0.
@@ -1844,60 +1968,127 @@ struct MicReport {
 };
 
 /// Microphone switch state. The switch is the user's choice and defaults to off; E2 is sent only when
-/// the switch differs from what the controller confirmed and the gate allows the microphone.
+/// what the controller confirmed differs from what it should be and the gate allows the microphone.
+///
+/// Reports must be off while a built-in music mode runs: the patch empties the audio buffer the
+/// H6072's music code waits on, and an H60B0 that was told "on" during music stays silent after it.
+/// Modes started at the lamp itself are not reported, so the state is asked for while the switch is on.
+///
+/// Reports come about ten times a second, in silence too. Leaving music mode also stops the H60B0's
+/// audio analysis: it then stays silent although it says "on", and only off and on again restarts it.
+/// So silence while confirmed on re-arms it (E2 0, then E2 1), less often each time.
 class MicControl {
  public:
   static constexpr uint32_t RETRY_MS = 2000;
   static constexpr uint8_t MAX_TRIES = 5;
+  static constexpr uint32_t SILENT_MS = 2500;
+  static constexpr uint32_t REARM_MAX_MS = 60000;
+  static constexpr uint32_t STATE_QUERY_MS = 2500;
+  static constexpr uint32_t SETTLE_MS = 500;  // from a mode command to asking what it did
 
   void set_wanted(bool on) {
     wanted_ = on;
-    tries_ = 0;
+    restart_();
   }
   /// Controller reset or link loss: reports are off after a reset, so confirm again if still wanted.
   void reset() {
     confirmed_ = false;
-    tries_ = 0;
+    music_ = false;
+    restart_();
+  }
+  /// Whether a built-in music mode is running, from a state report or the command that starts one.
+  void set_music(bool music) {
+    if (music != music_) {
+      music_ = music;
+      restart_();
+    }
+  }
+  /// Something that may change the lamp's mode happened: look again shortly.
+  void nudge(uint32_t now) {
+    nudged_ = true;
+    nudge_ms_ = now;
+  }
+  /// True when the lamp's state should be asked for now.
+  bool state_due(const PatchGate &gate, uint32_t now) {
+    if (!wanted_ || !gate.mic_ok())
+      return false;
+    if (nudged_ ? now - nudge_ms_ < SETTLE_MS : now - queried_ms_ < STATE_QUERY_MS)
+      return false;
+    nudged_ = false;
+    queried_ms_ = now;
+    return true;
   }
   bool poll(const PatchGate &gate, uint32_t now, std::vector<uint8_t> &out) {
-    if (!gate.mic_ok() || wanted_ == confirmed_ || tries_ >= MAX_TRIES)
+    if (!gate.mic_ok())
+      return false;
+    if (wanted_ && !music_ && confirmed_ && now - heard_ms_ >= silent_ms_) {
+      rearming_ = true;
+      tries_ = 0;
+      heard_ms_ = now;
+      silent_ms_ = silent_ms_ * 2 < REARM_MAX_MS ? silent_ms_ * 2 : REARM_MAX_MS;
+    }
+    const bool on = wanted_ && !music_ && !rearming_;
+    // A re-arm asks once; its back-off is the retry.
+    if (on == confirmed_ || tries_ >= (rearming_ ? 1 : MAX_TRIES))
       return false;
     if (tries_ != 0 && now - last_ms_ < RETRY_MS)
       return false;
     tries_++;
     last_ms_ = now;
-    out.assign(1, wanted_ ? 1 : 0);
+    out.assign(1, on ? 1 : 0);
     return true;
   }
   /// E2 reply: `flags (bit 0 = reports on), max_reports_per_s`.
-  bool on_reply(const PatchGate &gate, const uint8_t *p, size_t len) {
+  bool on_reply(const PatchGate &gate, uint32_t now, const uint8_t *p, size_t len) {
     if (!gate.mic_ok() || len != 2)
       return false;
     confirmed_ = (p[0] & 1) != 0;
     max_reports_per_s_ = p[1];
     tries_ = 0;
+    if (confirmed_)
+      heard_ms_ = now;  // the first report is due from now
+    else
+      rearming_ = false;
     return true;
   }
-  bool decode_report(const PatchGate &gate, const uint8_t *p, size_t len, MicReport &out) const {
+  bool decode_report(const PatchGate &gate, uint32_t now, const uint8_t *p, size_t len, MicReport &out) {
     if (!gate.mic_ok() || !(wanted_ || confirmed_) || len != 3 || p[1] > 1)
       return false;
     out.level = p[0];
     out.beat = p[1] != 0;
     out.peak = p[2];
+    heard_ms_ = now;
+    silent_ms_ = SILENT_MS;
+    rearming_ = false;
     return true;
   }
   bool wanted() const { return wanted_; }
   bool confirmed() const { return confirmed_; }
-  /// The switch differs from the controller's state and the last retry went unanswered for a full interval.
-  bool gave_up(uint32_t now) const { return wanted_ != confirmed_ && tries_ >= MAX_TRIES && now - last_ms_ >= RETRY_MS; }
+  /// Turning the reports on went unanswered, a full retry interval after the last try.
+  bool gave_up(uint32_t now) const {
+    return wanted_ && !music_ && !confirmed_ && tries_ >= MAX_TRIES && now - last_ms_ >= RETRY_MS;
+  }
   uint8_t max_reports_per_s() const { return max_reports_per_s_; }
 
  private:
+  void restart_() {
+    tries_ = 0;
+    rearming_ = false;
+    silent_ms_ = SILENT_MS;
+  }
+
   bool wanted_{false};
   bool confirmed_{false};
+  bool music_{false};
+  bool rearming_{false};
+  bool nudged_{false};
   uint8_t tries_{0};
   uint8_t max_reports_per_s_{0};
   uint32_t last_ms_{0};
+  uint32_t heard_ms_{0};
+  uint32_t silent_ms_{SILENT_MS};
+  uint32_t queried_ms_{0};
+  uint32_t nudge_ms_{0};
 };
 
 // --- H6072 Patch 2: 132-LED + dual-white E0 stream, E4 baud switch, E5 RF remote push ----------------

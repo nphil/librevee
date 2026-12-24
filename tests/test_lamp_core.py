@@ -468,6 +468,73 @@ def test_microphone_is_gated_and_switch_driven(core) -> None:
     assert script(core, "h60b0", *up, "micwant 1", "t 100000", "gaveup")[-1].startswith("gaveup")
 
 
+def mic_run(core, model: str, *steps: tuple[int, str]) -> list[str]:
+    """Each step is (ms, command); the output is what the steps after the handshake printed."""
+    lines = ["restart", "probe", "e3 " + PATCHED_E3]
+    for at, command in steps:
+        lines += [f"t {at}", command]
+    return script(core, model, *lines)[2:]
+
+
+def test_microphone_rearms_when_reports_stop(core) -> None:
+    on = [(1000, "micwant 1"), (1000, "micpoll"), (1010, "e2 0105"), (1100, "e1 0A0105")]
+    # Reports arrive: nothing is sent. Silence of 2.5 s: off, then on again as soon as off is answered.
+    out = mic_run(core, "h60b0", *on, (3500, "micpoll"), (3700, "micpoll"), (3720, "e2 0005"), (3720, "micpoll"),
+                  (3740, "e2 0105"), (3800, "e1 0A0105"), (5000, "micpoll"))
+    assert out[3:] == ["e2 none", "e2 00", "e2 reply accepted confirmed 0", "e2 01", "e2 reply accepted confirmed 1",
+                       "e1 10 1 5", "e2 none"]
+    # A controller that stays silent is asked less and less often: after the first re-arm at 3.6 s the
+    # next ones come 5, 10 and 20 s apart, never a steady stream.
+    steps = list(on)
+    for at in range(1200, 60000, 100):
+        steps += [(at, "micpoll"), (at, "gaveup")]
+    out = mic_run(core, "h60b0", *steps)
+    polls = [line for line in out[3:] if line.startswith("e2 ")]
+    assert polls == ["e2 00" if at in (3600, 8600, 18600, 38600) else "e2 none" for at in range(1200, 60000, 100)]
+    assert "gaveup 1" not in out  # silence alone never switches the user's choice off
+
+
+def test_microphone_yields_to_built_in_music_modes(core) -> None:
+    # `AA 05 <mode>` after the 13-byte header of a state report; 0x13/0x16 are music on the H60B0,
+    # 0x0F/0x16 on the H6072.
+    header = bytes([13, 1, 1, 80, 0, 0, 0, 0, 255, 10, 20, 0x0B, 0xB8])
+    report = lambda mode: (header + bytes([0xAA, 0x42]) + bytes(18) + bytes([0xAA, 0x05, mode]) + bytes(17)).hex()
+    for model, music, other in (("h60b0", 0x13, 0x0F), ("h6072", 0x0F, 0x13)):
+        out = script(core, model, "lampmode " + report(music), "lampmode " + report(0x16), "lampmode " + report(other),
+                     "lampmode " + header.hex())
+        assert out == [f"lampmode {music:02X} 1", "lampmode 16 1", f"lampmode {other:02X} 0", "lampmode none"]
+        command = frames.xor_frame(bytes([0x33, 0x05, music, 0x01, 0x32]).ljust(19, b"\x00"))
+        scene = frames.xor_frame(bytes([0x33, 0x05, 0x04, 0x01]).ljust(19, b"\x00"))
+        assert script(core, model, "startsmusic " + (scene + command).hex(), "startsmusic " + scene.hex()) == [
+            "startsmusic 1", "startsmusic 0"
+        ]
+
+    on = [(1000, "micwant 1"), (1000, "micpoll"), (1010, "e2 0105"), (1100, "e1 0A0105")]
+    # Music starts: off once. No re-arming and no giving up while it runs; on again when it ends.
+    out = mic_run(core, "h6072", *on, (2000, "music 1"), (2000, "micpoll"), (2010, "e2 0005"), (30000, "micpoll"),
+                  (30000, "gaveup"), (31000, "music 0"), (31000, "micpoll"), (31010, "e2 0105"))
+    assert out[3:] == ["e2 00", "e2 reply accepted confirmed 0", "e2 none", "gaveup 0", "e2 01",
+                       "e2 reply accepted confirmed 1"]
+    # The switch turned on while music already runs stays quiet until the music ends.
+    out = mic_run(core, "h6072", (1000, "music 1"), (1000, "micwant 1"), (1000, "micpoll"), (9000, "music 0"),
+                  (9000, "micpoll"))
+    assert out == ["e2 none", "e2 01"]
+
+
+def test_microphone_asks_for_the_state_it_is_not_told(core) -> None:
+    # Only while the switch is on: every 2.5 s, and half a second after a mode command.
+    out = mic_run(core, "h60b0", (10000, "query"), (10000, "micwant 1"), (10000, "query"), (11000, "query"),
+                  (12500, "query"), (13000, "nudge"), (13200, "query"), (13500, "query"), (15000, "query"))
+    assert out == ["query none", "query due", "query none", "query due", "query none", "query due", "query none"]
+
+
+def test_a_queued_stream_frame_never_follows_the_off_report(core) -> None:
+    leased = "01002C01" + "00" * 8
+    release = "02000000" + "00" * 8
+    out = script(core, "h60b0", "queue E0 " + leased, "queue 82 ", "queue E0 " + release, "drop")
+    assert out == [f"drop {len(leased) // 2} 82: E0:{release}"]
+
+
 # ---------------------------------------------------------------------------------------------
 # Boot guard (components/librevee_lamp/lamp_core.h, class BootGuard) against a fake flash
 # ---------------------------------------------------------------------------------------------
@@ -742,6 +809,13 @@ def test_gradient_frame_state_json_and_pt_reply(core) -> None:
     # Non-multiple of 20 returns empty
     assert core("ptreply", "", "010203") == [""]
 
+    # ESPHome sends only the newest of the replies that arrive together: each burst keeps them all.
+    queries = [frames.gradient(bool(i % 2)) for i in range(10)]
+    bursts = core("ptburst", "", *[frame.hex() for frame in queries])
+    assert bursts[6].split(",") == [base64.b64encode(f).decode() for f in queries[:7]]
+    assert bursts[9].split(",") == [base64.b64encode(f).decode() for f in queries[2:]]
+    assert max(map(len, bursts)) <= 255
+
     # Patched state_json metadata (for EsphomeLampTransport immediate discovery)
     st_patched = json.loads(core("statejson", "", "1", "31", "132")[0])
     assert st_patched == {
@@ -753,10 +827,43 @@ def test_gradient_frame_state_json_and_pt_reply(core) -> None:
         "kelvin": 2700,
         "mode": 4,
         "pt": "uwEAsgAI",
-        "patched": True,
+        "patched": 1,
         "patch_caps": 31,
         "num_pixels": 132,
     }
+
+
+def test_state_json_fits_a_home_assistant_state(core) -> None:
+    """Home Assistant rejects states over 255 characters; what is cut must not be what it reads."""
+    import json
+
+    out = core("statemax", "")
+    assert all(len(line) <= 255 for line in out), [len(line) for line in out]
+    busy, limit, lyra, idle = map(json.loads, out)
+    zones = {
+        "ripple": 1, "side": 1, "bottom": 1, "ripple_kelvin": 6500, "ripple_speed": 100,
+        "bottom_kelvin": 6500, "bottom_brightness": 100,
+    }
+    assert busy == {
+        "onOff": 1,
+        "brightness": 100,
+        "patched": 1,
+        "patch_caps": 127,
+        "zones": zones,
+        "motor": {"mode": 3, "freq_hz": 180, "osc_period_s": 60},
+        "power_budget": 150,
+    }
+    # Fields at their type limits: the patch keys (also in "Controller Patch") go, state stays.
+    assert limit["zones"]["bottom_kelvin"] == 65535
+    assert limit["motor"] == {"mode": 255, "freq_hz": 255, "osc_period_s": 255}
+    assert limit["power_budget"] == 150
+    # A lamp without zones keeps its colour and loses only the opaque blob.
+    assert lyra == {
+        "onOff": 1, "brightness": 255, "r": 255, "g": 255, "b": 255, "kelvin": 65535, "mode": 255,
+        "patched": 1, "patch_caps": 255, "num_pixels": 132,
+    }
+    # All off and at rest: absent keys mean exactly these values to the integration.
+    assert idle["zones"] == {} and idle["motor"] == {} and "power_budget" not in idle
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1102,9 +1209,9 @@ def test_h60b0_state_json_zones_motor_and_power_budget(core) -> None:
         "mode": 4,
         "pt": "uwEAsgAI",
         "zones": {
-            "ripple": True,
-            "side": False,
-            "bottom": True,
+            "ripple": 1,
+            "side": 0,
+            "bottom": 1,
             "ripple_kelvin": 2700,
             "ripple_speed": 50,
             "bottom_kelvin": 4000,
@@ -1114,28 +1221,22 @@ def test_h60b0_state_json_zones_motor_and_power_budget(core) -> None:
 
     # Patched H60B0 with zones + E6 motor + E7 power_budget.
     st_full = json.loads(core("statejson", "", "1", "127", "8", "1", "1", "130")[0])
+    # Too long for one state in full: what goes is what the integration never reads.
     assert st_full == {
         "onOff": 1,
         "brightness": 75,
-        "r": 12,
-        "g": 34,
-        "b": 56,
-        "kelvin": 2700,
-        "mode": 4,
-        "pt": "uwEAsgAI",
-        "patched": True,
+        "patched": 1,
         "patch_caps": 127,
         "num_pixels": 8,
         "zones": {
-            "ripple": True,
-            "side": False,
-            "bottom": True,
+            "ripple": 1,
+            "bottom": 1,
             "ripple_kelvin": 2700,
             "ripple_speed": 50,
             "bottom_kelvin": 4000,
             "bottom_brightness": 70,
         },
-        "motor": {"mode": 3, "freq_hz": 90, "osc_period_s": 12, "dir": 1},
+        "motor": {"mode": 3, "freq_hz": 90, "osc_period_s": 12},
         "power_budget": 130,
     }
 

@@ -40,8 +40,14 @@ external_components:
       type: git
       url: https://github.com/nphil/librevee
       ref: main
-    components: [librevee_lamp]
+    components: [librevee_lamp, librevee_ip_guard]
     refresh: 1d
+
+# If another computer turns out to use the lamp's address, give it up and ask for a new one;
+# also keeps the lamp answering mDNS, which is how Home Assistant finds it.
+librevee_ip_guard:
+  status:
+    name: "Network Guard"
 
 # Serial logging off: UART0 belongs to the controller link.
 logger:

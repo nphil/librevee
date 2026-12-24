@@ -265,6 +265,8 @@ class LibreveeLamp : public Component, public uart::UARTDevice {
   core::LightState light_;
   uint32_t state_ms_{0};
   std::vector<uint8_t> pt_blob_;
+  std::string pt_reply_burst_;
+  uint32_t last_pt_reply_ms_{0};
   core::ServiceConfig service_;
   bool service_seen_{false};
   LampStats stats_;
