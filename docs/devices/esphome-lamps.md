@@ -152,7 +152,7 @@ text_sensor:
 
 ### Network guard (`librevee_ip_guard`)
 
-Shared by both lamps and the H7131 heater (`components/librevee_ip_guard/`, LibreTiny only, on by default in all three YAMLs). It closes four holes in the Realtek network stack. The decisions are in `ip_guard_core.h` and host-tested by `tests/firmware/sim_ip_guard.cpp`; none of it has been provoked on a real device yet except where noted.
+Shared by both lamps and the H7131 heater (`components/librevee_ip_guard/`, LibreTiny only, on by default in all three YAMLs). It closes four holes in the Realtek network stack. The decisions are in `ip_guard_core.h` and host-tested by `tests/firmware/sim_ip_guard.cpp`. Seen on hardware on 2026-12-24: a provoked address clash on the H6072 (another computer claimed its address twice; the lamp gave it up, got another and was back in Home Assistant after 3.8 s without a reboot, light still off), and all three devices visible over mDNS for the first time. The slow-router case has only run in the simulation, because it needs the router switched off.
 
 | Hole | What the guard does |
 |---|---|
