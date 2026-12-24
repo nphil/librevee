@@ -54,6 +54,9 @@ H60B0_FPS = 50.0
 STILL_KEEPALIVE_S = 0.35
 ACTIVE_LEASE_MS = 650
 STILL_LEASE_MS = 950
+# A lamp that drops out (Wi-Fi hiccup, reboot) and is back within this time gets its look back.
+RESUME_WINDOW_S = 60.0
+RESUME_POLL_S = 0.5
 DEFAULT_NUM_PIXELS = 132
 H60B0_NUM_PIXELS = 8
 WHITE_CH_CAP = 2399
@@ -1653,8 +1656,12 @@ class StreamRunner:
                 mic_reader = self._mic_reader
                 gen = self._spec_gen
                 if not self._lamp.connected:
-                    _LOGGER.debug("Stopping 132-LED stream on %s: lamp disconnected", self._lamp.name)
-                    break
+                    self._sent_gen = max(self._sent_gen, gen)
+                    self._frame_sent.set()  # nobody waits for a frame that cannot go out
+                    if not await self._lamp_is_back():
+                        self._give_up()
+                        return
+                    continue
                 tick_start = loop.time()
                 t_s = float(clock_fn()) if clock_fn is not None else (tick_start - self._start_time)
                 if mic_reader is not None:
@@ -1696,12 +1703,7 @@ class StreamRunner:
                     raise
                 except Exception as err:  # noqa: BLE001
                     if not self._lamp.connected:
-                        _LOGGER.debug(
-                            "Stopping 132-LED stream on %s after disconnect: %s",
-                            self._lamp.name,
-                            err,
-                        )
-                        break
+                        continue
                     if not self._logged_error:
                         _LOGGER.warning(
                             "Transient 132-LED stream error on %s (will retry): %s",
@@ -1743,9 +1745,27 @@ class StreamRunner:
             self._frame_sent.set()
             if self._task is asyncio.current_task():
                 self._task = None
-                if self._spec is not None and not self._lamp.connected:
-                    self._spec = None
-                    self._render_spec = None
-                    self._name = None
-                    self._reset_sync_overrides()
-                    self._lamp._on_stream_stopped_unexpectedly()
+
+    async def _lamp_is_back(self) -> bool:
+        """Wait out a dropout. False when it lasts too long, or live streaming is gone for good."""
+        _LOGGER.debug("Live look on %s is waiting for the lamp", self._lamp.name)
+        loop = asyncio.get_running_loop()
+        end = loop.time() + RESUME_WINDOW_S
+        seen = False
+        while loop.time() < end:
+            await asyncio.sleep(RESUME_POLL_S)
+            ready = self._lamp.connected and self._lamp.supports_hd_stream
+            if ready and seen:
+                # The lamp's own report came first: had it come back switched off, this task would be gone.
+                await self._lamp._async_resume_stream(self._spec)
+                return True
+            seen = ready
+        return False
+
+    def _give_up(self) -> None:
+        self._task = None
+        self._spec = None
+        self._render_spec = None
+        self._name = None
+        self._reset_sync_overrides()
+        self._lamp._on_stream_stopped_unexpectedly()

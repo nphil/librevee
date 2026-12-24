@@ -436,7 +436,16 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if connections := _mac_connections(entry):
             dev_reg = dr.async_get(hass)
             for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
-                dev_reg.async_update_device(device.id, merge_connections=connections)
+                dev_reg.async_update_device(device.id, new_connections=device.connections | connections)
+
+    @callback
+    def _versions_learnt(versions: dict[str, str]) -> None:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_VERSIONS: versions})
+        dev_reg = dr.async_get(hass)
+        for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+            dev_reg.async_update_device(
+                device.id, sw_version=versions.get("wifi_sw") or None, hw_version=versions.get("wifi_hw") or None
+            )
 
     try:
         lamp = LibreveeLamp(
@@ -449,6 +458,7 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             looks=await _async_get_looks(hass),
             options=options,
             versions=data.get(CONF_VERSIONS),
+            on_versions=_versions_learnt,
             on_host_changed=_host_changed,
             mac=data.get(CONF_MAC)
             or (use_esphome and _mac_from_esphome_entry(hass, data[CONF_HOST], options[CONF_ESPHOME_NOISE_PSK].strip()))

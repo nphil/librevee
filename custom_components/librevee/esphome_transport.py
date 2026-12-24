@@ -165,6 +165,7 @@ class EsphomeLampTransport:
         self.connected = False
         self._api_connected = False
         self._identity_mismatch = False
+        self._outage_warned = False
         self.controller_link_ok: bool | None = None
         self.last_command_at: float | None = None
         self.last_pt_reply: str | None = None
@@ -420,7 +421,7 @@ class EsphomeLampTransport:
             info = await client.device_info()
             entities, services = await client.list_entities_services()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("ESPHome handshake failed for %s: %s", self._ip, err)
+            self._warn_once("ESPHome handshake failed for %s: %s", self._ip, err)
             try:
                 await client.disconnect()
             except Exception:  # noqa: BLE001
@@ -439,6 +440,7 @@ class EsphomeLampTransport:
             return
 
         self._identity_mismatch = False
+        self._outage_warned = False
         self._info_mac = mac
         self._info_name = str(getattr(info, "name", "") or "")
         self._wifi_sw = (
@@ -524,10 +526,23 @@ class EsphomeLampTransport:
         self._refresh_connected()
 
     async def _on_api_connect_error(self, err: Exception) -> None:
-        _LOGGER.debug("ESPHome connect error for %s:%s: %s", self._ip, self._port, err)
+        # By name: aioesphomeapi is only imported once an ESPHome lamp is set up.
+        if type(err).__name__ in ("InvalidEncryptionKeyAPIError", "RequiresEncryptionAPIError"):
+            self._warn_once(
+                "The device at %s refuses this lamp's encryption key: another device has its address now, or "
+                "the lamp was flashed with a new key (then change it under Configure)",
+                self._ip,
+            )
+        else:
+            _LOGGER.debug("ESPHome connect error for %s:%s: %s", self._ip, self._port, err)
         self._api_connected = False
         self._cap_backoff()
         self._refresh_connected()
+
+    def _warn_once(self, message: str, *args: Any) -> None:
+        """One warning per outage; the retries after it only show at debug level."""
+        _LOGGER.log(logging.DEBUG if self._outage_warned else logging.WARNING, message, *args)
+        self._outage_warned = True
 
     def _cap_backoff(self) -> None:
         # ReconnectLogic backs off to 60 s; a lamp back after a power cut should be usable sooner.
@@ -791,8 +806,8 @@ class EsphomeLampTransport:
         """A point in the command order: `async_delivered(mark)` covers everything queued after it."""
         return self._seq
 
-    def _pending_after(self, mark: int) -> bool:
-        return self._sending > mark or any(i.seq > mark for i in self._queue)
+    def _pending(self, mark: int, end: int) -> bool:
+        return mark < self._sending <= end or any(mark < i.seq <= end for i in self._queue)
 
     async def async_delivered(self, mark: int, timeout: float = 2.0) -> None:
         """Wait until the commands queued after `mark` went out; raise if the lamp refused one.
@@ -800,16 +815,17 @@ class EsphomeLampTransport:
         Returns early (no error) when the link is down: those commands stay queued and expire
         after `QUEUE_TTL_S` instead of being applied late.
         """
+        last = self._seq  # what others queue from here on is not this caller's concern
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
-        while self.connected and self._pending_after(mark) and loop.time() < end:
+        while self.connected and self._pending(mark, last) and loop.time() < end:
             self._progress.clear()
             try:
                 await asyncio.wait_for(self._progress.wait(), end - loop.time())
             except TimeoutError:
                 break
         for seq, text in self._failures:
-            if seq > mark:
+            if mark < seq <= last:
                 raise HomeAssistantError(text)
 
     def _expire_stale(self) -> None:

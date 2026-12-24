@@ -3,9 +3,11 @@ E1/E2 opt-in hardware microphone, and E0 132-LED + dual-white pixel streaming.""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 from homeassistant.exceptions import HomeAssistantError
 
@@ -16,6 +18,7 @@ from custom_components.librevee.const import (
     CONF_UDP_STREAM,
     TRANSPORT_ESPHOME,
 )
+from custom_components.librevee.effects.ws_api import ws_microphone
 from custom_components.librevee.lamp import (
     EVENT_RF_REMOTE,
     H6072_NUM_PIXELS,
@@ -354,16 +357,30 @@ class TestLampPatch2(PlatformTestCase):
             self.assertEqual(client.switch_calls, [(7, True)])
             self.assertIs(lamp.microphone_enabled, True)
 
-            # Live E1 mic reports update attributes
+            # Live E1 reports reach an open meter in one message and never write an entity state:
+            # each would be a database row, 10 times a second.
+            await self.hass.async_block_till_done()
+            self.assertIs(self.hass.states.get("light.test_lamp").attributes["microphone_enabled"], True)
+            written: list[Any] = []
+            self.hass.bus.async_listen("state_changed", written.append)
+            meter = MagicMock(subscriptions={})
+            with patch("custom_components.librevee.effects.ws_api._authorized_lamp", return_value=lamp):
+                ws_microphone(self.hass, meter, {"id": 5, "entity_id": "light.test_lamp"})
             client.push_state(8, 128)
             client.push_state(9, 210)
             client.push_state(10, True)
+            await asyncio.sleep(0.1)
             await self.hass.async_block_till_done()
-            attrs = self.hass.states.get("light.test_lamp").attributes
-            self.assertIs(attrs["microphone_enabled"], True)
-            self.assertEqual(attrs["microphone_level"], 128)
-            self.assertEqual(attrs["microphone_peak"], 210)
-            self.assertIs(attrs["microphone_beat"], True)
+            self.assertEqual(
+                [call.args[0] for call in meter.send_message.call_args_list],
+                [{"id": 5, "type": "event", "event": {"level": 128, "peak": 210, "beat": True}}],
+            )
+            self.assertEqual(written, [])
+            client.push_state(8, 90)
+            meter.subscriptions[5]()  # the meter closes with a message still pending
+            client.push_state(8, 30)
+            await asyncio.sleep(0.1)
+            self.assertEqual(meter.send_message.call_count, 1)
 
             # Turn OFF clears live levels
             await self.hass.services.async_call(
@@ -375,9 +392,7 @@ class TestLampPatch2(PlatformTestCase):
             self.assertEqual(client.switch_calls[-1], (7, False))
             attrs = self.hass.states.get("light.test_lamp").attributes
             self.assertIs(attrs["microphone_enabled"], False)
-            self.assertEqual(attrs["microphone_level"], 0)
-            self.assertEqual(attrs["microphone_peak"], 0)
-            self.assertIs(attrs["microphone_beat"], False)
+            self.assertEqual((lamp.microphone_level, lamp.microphone_peak, lamp.microphone_beat), (0, 0, False))
         finally:
             await lamp.async_stop()
 
@@ -586,6 +601,5 @@ class TestLampPatch2(PlatformTestCase):
             attrs = self.hass.states.get("light.test_lamp").attributes
             self.assertIs(attrs["controller_patched"], False)
             self.assertNotIn("last_rf_key", attrs)
-            self.assertNotIn("microphone_level", attrs)
         finally:
             await lamp.async_stop()

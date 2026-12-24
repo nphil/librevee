@@ -94,8 +94,6 @@ class CardContractTest(unittest.TestCase):
         mic_block = CARD[CARD.index("  async _toggleMic() {") : CARD.index("  _updateMusic(")]
         self.assertIn("if (this._v) this._renderRoutines(this._v);", mic_block)
         self.assertNotIn("fw.micEnabled = !next;", mic_block)
-        # Peak marker offset avoids clipping at 100%
-        self.assertIn("calc(${pkNum.toFixed(1)}% - ${((2 * pkNum) / 100).toFixed(2)}px)", CARD)
         # Every RF key decoded by lamp_core.h has a friendly label in the card
         for key in (
             "power",

@@ -327,6 +327,7 @@ class LibreveeLamp:
         looks: LooksStore,
         options: dict[str, Any] | None = None,
         versions: dict[str, str] | None = None,
+        on_versions: Callable[[dict[str, str]], None] | None = None,
         on_host_changed: Any = None,
         mac: str | None = None,
         esphome_name: str | None = None,
@@ -348,6 +349,7 @@ class LibreveeLamp:
         self.catalogue = SceneCatalogue(hass, sku)
         self.state = LampState()
         self._client = client
+        self._on_versions = on_versions
         self._on_host_changed = on_host_changed
         self._auto_fetch = auto_fetch_scenes
         self._rediscover_interval = rediscover_interval
@@ -378,8 +380,11 @@ class LibreveeLamp:
         self.preview = LampPreview(self)
         self.stream_runner = StreamRunner(self)
         self._stream_gen: int = 0
+        self._own_brightness: int | None = None  # the lamp's own level, while a stream shows another
         self._last_power_on_at: float | None = None
         self.signal = f"{SIGNAL_LAMP_UPDATE}_{device_id}"
+        self.mic_signal = f"{self.signal}_mic"
+        self._stored: dict[str, Any] | None = None
         self._follower: AddressFollower | None = None
         self._stopping = False
         self._lan: LanLamp | EsphomeLampTransport
@@ -505,9 +510,12 @@ class LibreveeLamp:
 
     @callback
     def commit(self) -> None:
-        """Tell entities the model changed and save it (debounced)."""
+        """Tell entities the model may have changed, and save it (debounced) if it did."""
         async_dispatcher_send(self.hass, self.signal)
-        self._store.async_delay_save(self._storage_dict, SAVE_DELAY_S)
+        stored = self._storage_dict()
+        if stored != self._stored:
+            self._stored = stored
+            self._store.async_delay_save(self._storage_dict, SAVE_DELAY_S)
 
     # -- properties --------------------------------------------------------------------
 
@@ -719,8 +727,7 @@ class LibreveeLamp:
                 if "onOff" in data:
                     self.preview.lamp_reported_power(bool(data["onOff"]))
                     s.power = bool(data["onOff"])
-                if data.get("brightness"):
-                    s.brightness = max(1, min(100, int(data["brightness"])))
+                self._apply_brightness_report(data)
                 self._apply_live_zones(raw_zones)
             else:
                 # devStatus disagrees with writes on stock LAN H60B0: use it only to learn first power.
@@ -730,8 +737,7 @@ class LibreveeLamp:
             if "onOff" in data:
                 self.preview.lamp_reported_power(bool(data["onOff"]))
                 s.power = bool(data["onOff"])
-            if data.get("brightness"):
-                s.brightness = max(1, min(100, int(data["brightness"])))
+            self._apply_brightness_report(data)
             kelvin = int(data.get("colorTemInKelvin") or 0)
             color = data.get("color") or {}
             if kelvin and self.model.colour_temp:
@@ -740,6 +746,16 @@ class LibreveeLamp:
                 s.rgb = (int(color.get("r", 0)), int(color.get("g", 0)), int(color.get("b", 0)))
                 s.kelvin = None
         self.commit()
+
+    def _apply_brightness_report(self, data: dict[str, Any]) -> None:
+        if not data.get("brightness"):
+            return
+        level = max(1, min(100, int(data["brightness"])))
+        if self.stream_runner.active:
+            self._own_brightness = level  # of the look under the stream, not of what is shown
+        else:
+            self._own_brightness = None
+            self.state.brightness = level
 
     def _apply_live_zones(self, raw_zones: dict[str, Any]) -> None:
         """Update H60B0 zone state directly from live `AA 42` report in ESPHome `state_json`."""
@@ -775,8 +791,6 @@ class LibreveeLamp:
             self.microphone_level = None
             self.microphone_peak = None
             self.microphone_beat = None
-            if sync_mgr is not None:
-                sync_mgr.on_lamp_disconnected(self.device_id)
         elif sync_mgr is not None:
             sync_mgr.on_lamp_connected(self)
         async_dispatcher_send(self.hass, self.signal)
@@ -813,8 +827,11 @@ class LibreveeLamp:
     def _handle_seen(self, device: LanDevice) -> None:
         if device.device_id != self.device_id:
             return
-        if device.versions != self.versions:
-            self.versions = dict(device.versions)
+        versions = {**self.versions, **{key: value for key, value in device.versions.items() if value}}
+        if versions != self.versions:
+            self.versions = versions
+            if self._on_versions is not None:
+                self._on_versions(versions)
             async_dispatcher_send(self.hass, self.signal)
         if device.ip != self.host and not self.connected:
             self._adopt_host(device.ip)  # the id matched: the lamp has a new address
@@ -869,11 +886,21 @@ class LibreveeLamp:
             self._lan.send_message(msg_turn(True), key="turn")
             self.state.power = True
             self._last_power_on_at = asyncio.get_running_loop().time()
+            self._settle_brightness()
+
+    def _settle_brightness(self) -> None:
+        """A stream has its own level; the lamp underneath keeps the one from before. Once it shows
+        its own light again, give it the level Home Assistant shows (an off lamp: when it comes on)."""
+        if self._own_brightness is None or self.state.power is not True:
+            return
+        own, self._own_brightness = self._own_brightness, None
+        if own != self.state.brightness:
+            self._lan.send_message(msg_brightness(self.state.brightness), key="brightness")
 
     def _leave_music(self) -> None:
         self.state.music_on = False
 
-    async def _stop_stream_for_handback(self, *, send_stop: bool = True) -> None:
+    async def _stop_stream_for_handback(self, *, send_stop: bool = True, settle: bool = True) -> None:
         """Stop any active 132-LED stream cleanly before handing control back to stock commands."""
         self._stream_gen += 1
         had_stream = self.stream_runner.active or self.state.active_stream is not None
@@ -881,6 +908,8 @@ class LibreveeLamp:
             await self.stream_runner.async_stop(send_stop=send_stop)
             self.state.active_stream = None
             self.state.active = None
+            if send_stop and settle:
+                self._settle_brightness()
 
     @callback
     def _on_stream_stopped_unexpectedly(self) -> None:
@@ -892,7 +921,26 @@ class LibreveeLamp:
         ):
             self.state.active_stream = None
             self.state.active = None
+            if self._own_brightness is not None:
+                self.state.brightness, self._own_brightness = self._own_brightness, None
             self.commit()
+
+    async def _async_send_stream_motor(self, spec: StreamSpec) -> None:
+        """The ripple motor a look asks for (H60B0)."""
+        if (
+            self.supports_motor_control
+            and spec.motor_mode is not None
+            and isinstance(self._lan, EsphomeLampTransport)
+            and self._lan.has_motor
+        ):
+            await self._async_send_motor_internal(spec.motor_mode, spec.motor_freq, spec.motor_osc_s)
+
+    async def _async_resume_stream(self, spec: StreamSpec) -> None:
+        """The lamp is back after a dropout; if it rebooted, it forgot the motor setting."""
+        try:
+            await self._async_send_stream_motor(spec)
+        except Exception as err:  # noqa: BLE001 - the look goes on without it
+            _LOGGER.debug("Motor setting for %s not restored: %s", self.name, err)
 
     async def _async_send_stream_frame(
         self, pixels_rgb: bytes, ww: int, cw: int, lease_ms: int
@@ -985,18 +1033,12 @@ class LibreveeLamp:
         label = (name or "").strip() or default_label
         self.state.active = {"kind": active_kind, "name": label}
         self.state.active_stream = norm.as_dict()
+        if self._own_brightness is None:
+            self._own_brightness = self.state.brightness
         self.state.brightness = norm.brightness
-        if (
-            self.supports_motor_control
-            and norm.motor_mode is not None
-            and isinstance(self._lan, EsphomeLampTransport)
-            and self._lan.has_motor
-        ):
-            await self._async_send_motor_internal(
-                norm.motor_mode, norm.motor_freq, norm.motor_osc_s
-            )
-            if self._stream_gen != gen:
-                return norm
+        await self._async_send_stream_motor(norm)
+        if self._stream_gen != gen:
+            return norm
         await self.stream_runner.async_start(
             norm,
             name=label,
@@ -1034,6 +1076,7 @@ class LibreveeLamp:
             had_stream or (self.state.active and self.state.active.get("kind") == "stream")
         ):
             self.state.active = None
+        self._settle_brightness()
         self.commit()
 
     @_delivered
@@ -1062,6 +1105,8 @@ class LibreveeLamp:
             self._lan.send_message(msg_turn(True), key="turn")
             s.power = True
             self._last_power_on_at = asyncio.get_running_loop().time()
+            if not self.stream_runner.active:
+                self._settle_brightness()
         else:
             self._ensure_power()
             if brightness_pct is not None:
@@ -1105,7 +1150,7 @@ class LibreveeLamp:
     @_delivered
     async def async_turn_off(self) -> None:
         self._user_action()
-        await self._stop_stream_for_handback(send_stop=True)
+        await self._stop_stream_for_handback(send_stop=True, settle=False)
         self._lan.send_message(msg_turn(False), key="turn")
         self.state.power = False
         self.commit()
@@ -1113,6 +1158,7 @@ class LibreveeLamp:
     def _resend_base_look(self) -> None:
         """Send the current colour and brightness; this ends a scene or music mode."""
         s = self.state
+        self._own_brightness = None
         self._lan.send_message(msg_brightness(s.brightness), key="brightness")
         self._lan.send_message(msg_color(s.rgb, s.kelvin), key="color")
 
@@ -1223,6 +1269,7 @@ class LibreveeLamp:
         self._stream_gen += 1
         gen = self._stream_gen
         was_on = self.state.power is True
+        own_brightness = self.state.brightness if self._own_brightness is None else self._own_brightness
         snap.migrated, snap.pending_ids = self.state.migrated, self.state.pending_ids
         can_motor = (
             self.supports_motor_control
@@ -1231,6 +1278,7 @@ class LibreveeLamp:
         )
         if snap.active_stream is not None and self.supports_hd_stream and snap.power is not False:
             self.state = snap
+            self._own_brightness = own_brightness
             if not was_on:
                 self._ensure_power()
                 await self._lan.async_drain(1.0)
@@ -1245,12 +1293,8 @@ class LibreveeLamp:
                         await self._async_send_motor_internal(motor[0], motor[1], motor[2])
                         if self._stream_gen != gen:
                             return
-                elif restored_spec.motor_mode is not None:
-                    await self._async_send_motor_internal(
-                        restored_spec.motor_mode,
-                        restored_spec.motor_freq,
-                        restored_spec.motor_osc_s,
-                    )
+                else:
+                    await self._async_send_stream_motor(restored_spec)
                     if self._stream_gen != gen:
                         return
             await self.stream_runner.async_start(restored_spec, name=name)
@@ -1259,12 +1303,17 @@ class LibreveeLamp:
             self.commit()
             return
         await self.stream_runner.async_stop(send_stop=True)
+        if self._stream_gen != gen:
+            return  # the user was faster: what they chose stays
         snap.active_stream = None
         self.state = snap
+        self._own_brightness = own_brightness
         if not was_on and snap.power is not False:
             self._lan.send_message(msg_turn(True), key="turn")
         if not self.model.zones:
             self._resend_base_look()  # brightness and colour; this also ends a running scene
+        else:
+            self._settle_brightness()
         try:
             frames = self.snapshot_frames()
         except ServiceValidationError:
@@ -2174,33 +2223,30 @@ class LibreveeLamp:
 
     @callback
     def _handle_microphone(self, update: dict[str, Any]) -> None:
-        """Track live opt-in hardware microphone state/levels from a patched controller."""
-        changed = False
+        """Track the opt-in hardware microphone of a patched controller.
+
+        Its level changes up to 10 times a second, so it goes to the streams and to open meters
+        (`mic_signal`), never to an entity: every state would be a row in the database.
+        """
         if "enabled" in update:
             enabled = bool(update["enabled"])
+            if not enabled:
+                update = {"level": 0, "peak": 0, "beat": False}
             if self.microphone_enabled != enabled:
                 self.microphone_enabled = enabled
-                changed = True
-            if not enabled and (
-                self.microphone_level != 0
-                or self.microphone_peak != 0
-                or self.microphone_beat is not False
-            ):
-                self.microphone_level = 0
-                self.microphone_peak = 0
-                self.microphone_beat = False
-                changed = True
-        if "level" in update and self.microphone_level != update["level"]:
-            self.microphone_level = update["level"]
-            changed = True
-        if "peak" in update and self.microphone_peak != update["peak"]:
-            self.microphone_peak = update["peak"]
-            changed = True
-        if "beat" in update and self.microphone_beat != update["beat"]:
-            self.microphone_beat = update["beat"]
-            changed = True
-        if changed:
-            async_dispatcher_send(self.hass, self.signal)
+                async_dispatcher_send(self.hass, self.signal)
+        self.microphone_level = update.get("level", self.microphone_level)
+        self.microphone_peak = update.get("peak", self.microphone_peak)
+        self.microphone_beat = update.get("beat", self.microphone_beat)
+        async_dispatcher_send(
+            self.hass,
+            self.mic_signal,
+            {
+                "level": self.microphone_level or 0,
+                "peak": self.microphone_peak or 0,
+                "beat": bool(self.microphone_beat),
+            },
+        )
 
     async def async_set_microphone(self, enabled: bool) -> None:
         """Toggle the opt-in hardware microphone on a patched lamp."""
@@ -2317,6 +2363,7 @@ class LibreveeLamp:
             await self._lan.async_stop_stream()
         except Exception as err:  # noqa: BLE001
             raise HomeAssistantError(f"Could not stop pixel stream on {self.name}: {err}") from err
+        self._settle_brightness()
         self.commit()
 
     # -- gradient (segment blend `33 A3 <0|1>`) -----------------------------------------

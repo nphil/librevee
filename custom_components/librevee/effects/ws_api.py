@@ -1,7 +1,8 @@
-"""WebSocket: `librevee/effects/frames`, `librevee/preview/*`, and `librevee/stream/*`."""
+"""WebSocket: `librevee/effects/frames`, `librevee/preview/*`, `librevee/stream/*` and `librevee/microphone/subscribe`."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import voluptuous as vol
@@ -11,6 +12,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from ..ai import AiError
 from ..ai.ws_api import _authorized_lamp, _fail, authorize_entities
@@ -21,6 +23,9 @@ from ..stream_engine import HD_MOTIONS, normalize_stream_spec
 from ..stream_sync import DATA_KEY as SYNC_DATA_KEY, SYNC_MODES, StreamSyncManager, SyncError
 from .items import frames_result_for, prepare_apply
 from .encoder import NATIVE_MOTIONS
+
+# The lamp reports level, peak and beat one after the other: this gathers them into one message.
+MIC_GATHER_S = 0.05
 
 ITEM_TYPES = ("scene", "look", "palette", "spec", "active", "stream")
 _ITEM_MOTIONS = tuple(dict.fromkeys(("static", "none", *NATIVE_MOTIONS, *HD_MOTIONS)))
@@ -71,6 +76,7 @@ def async_register(hass: HomeAssistant) -> None:
         ws_stream_sync,
         ws_stream_sync_stop,
         ws_stream_sync_status,
+        ws_microphone,
     ):
         websocket_api.async_register_command(hass, handler)
 
@@ -87,6 +93,46 @@ async def ws_frames(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         _fail(connection, msg["id"], err)
         return
     connection.send_result(msg["id"], res)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "librevee/microphone/subscribe", vol.Required("entity_id"): cv.entity_id}
+)
+@callback
+def ws_microphone(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """The live sound level of a lamp's microphone, for as long as the card shows its meter."""
+    try:
+        lamp = _authorized_lamp(hass, connection, msg["entity_id"], POLICY_READ)
+    except AiError as err:
+        _fail(connection, msg["id"], err)
+        return
+    latest: dict[str, Any] = {}
+    timer: asyncio.TimerHandle | None = None
+
+    @callback
+    def send() -> None:
+        nonlocal timer
+        timer = None
+        connection.send_message(websocket_api.event_message(msg["id"], latest))
+
+    @callback
+    def changed(levels: dict[str, Any]) -> None:
+        nonlocal latest, timer
+        latest = levels
+        if timer is None:
+            timer = hass.loop.call_later(MIC_GATHER_S, send)
+
+    # By signal, not through the lamp object: that is replaced when the entry reloads.
+    unsubscribe = async_dispatcher_connect(hass, lamp.mic_signal, changed)
+
+    @callback
+    def stop() -> None:
+        unsubscribe()
+        if timer is not None:
+            timer.cancel()
+
+    connection.subscriptions[msg["id"]] = stop
+    connection.send_result(msg["id"])
 
 
 @websocket_api.websocket_command(
@@ -139,7 +185,7 @@ async def ws_preview_stop(hass: HomeAssistant, connection: websocket_api.ActiveC
     except AiError as err:
         _fail(connection, msg["id"], err)
         return
-    connection.send_result(msg["id"], {"stopped": await lamp.preview.async_stop()})
+    connection.send_result(msg["id"], {"stopped": await lamp.preview.async_stop(msg.get("preview_id"))})
 
 
 @websocket_api.websocket_command(

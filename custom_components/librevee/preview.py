@@ -15,9 +15,11 @@ A preview ends in one of four ways:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 import logging
 from typing import TYPE_CHECKING, Any
 import uuid
@@ -28,6 +30,7 @@ from homeassistant.util import dt as dt_util
 
 if TYPE_CHECKING:
     from .lamp import LampState, LibreveeLamp
+    from .stream_sync import SyncGroup
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +47,7 @@ class _Session:
     snapshot: LampState
     applied_at: float
     motor: tuple[str, int, int] | None = None
+    sync: SyncGroup | None = None  # the synced group the preview took the lamp out of
 
 
 class LampPreview:
@@ -52,6 +56,9 @@ class LampPreview:
         self._session: _Session | None = None
         self._cancel: CALLBACK_TYPE | None = None
         self._playing = 0  # > 0 while the preview itself is changing the lamp
+        # Starts and reverts one after the other: a second start while the first is still being sent
+        # would otherwise remember the first preview as the state to go back to.
+        self._lock = asyncio.Lock()
 
     @property
     def active(self) -> bool:
@@ -80,34 +87,38 @@ class LampPreview:
 
         seconds = max(1, min(MAX_SECONDS, int(seconds)))
         lamp = self._lamp
-        snapshot = self._session.snapshot if self._session else LampState.from_dict(lamp.state.as_dict())
-        motor = (
-            self._session.motor
-            if self._session
-            else (
-                (lamp.motor_mode, lamp.motor_freq_hz, lamp.motor_osc_period_s)
-                if lamp.supports_motor_control
-                else None
+        async with self._lock:
+            before = self._session
+            if before is not None:
+                snapshot, motor, sync = before.snapshot, before.motor, before.sync
+            else:
+                snapshot = LampState.from_dict(lamp.state.as_dict())
+                motor = (
+                    (lamp.motor_mode, lamp.motor_freq_hz, lamp.motor_osc_period_s)
+                    if lamp.supports_motor_control
+                    else None
+                )
+                sync_mgr = lamp.hass.data.get("librevee_sync")
+                sync = sync_mgr.group_of(lamp.device_id) if sync_mgr is not None else None
+            self._playing += 1
+            try:
+                await play()
+            finally:
+                self._playing -= 1
+            self._disarm()
+            session = _Session(
+                uuid.uuid4().hex,
+                name,
+                dt_util.utcnow() + timedelta(seconds=seconds),
+                snapshot,
+                lamp.hass.loop.time(),
+                motor,
+                sync,
             )
-        )
-        self._playing += 1
-        try:
-            await play()
-        finally:
-            self._playing -= 1
-        self._disarm()
-        now = dt_util.utcnow()
-        self._session = _Session(
-            uuid.uuid4().hex,
-            name,
-            now + timedelta(seconds=seconds),
-            snapshot,
-            lamp.hass.loop.time(),
-            motor,
-        )
-        self._cancel = async_call_later(lamp.hass, seconds, self._expired)
-        lamp.commit()
-        return self._session.preview_id, self._session.until.isoformat()
+            self._session = session
+            self._cancel = async_call_later(lamp.hass, seconds, partial(self._expired, session.preview_id))
+            lamp.commit()
+            return session.preview_id, session.until.isoformat()
 
     async def async_keep(self) -> bool:
         if self._session is None:
@@ -117,19 +128,23 @@ class LampPreview:
         self._lamp.commit()
         return True
 
-    async def async_stop(self) -> bool:
-        """Put the lamp back now. False when there was nothing to put back."""
-        session = self._session
-        if session is None:
-            return False
-        self._disarm()
-        self._session = None
-        self._playing += 1
-        try:
-            await self._lamp.async_restore(session.snapshot, motor=session.motor)
-        finally:
-            self._playing -= 1
-        return True
+    async def async_stop(self, preview_id: str | None = None) -> bool:
+        """Put the lamp back now (only if `preview_id` still runs, when given). False when there was
+        nothing to put back."""
+        async with self._lock:
+            session = self._session
+            if session is None or (preview_id is not None and preview_id != session.preview_id):
+                return False
+            self._disarm()
+            self._session = None
+            self._playing += 1
+            try:
+                await self._lamp.async_restore(session.snapshot, motor=session.motor)
+                if session.sync is not None:
+                    await self._lamp.hass.data["librevee_sync"].async_rejoin(session.sync)
+            finally:
+                self._playing -= 1
+            return True
 
     async def async_shutdown(self) -> None:
         """Home Assistant is stopping or the entry unloads: revert, and let the commands go out."""
@@ -161,6 +176,5 @@ class LampPreview:
             self._cancel = None
 
     @callback
-    def _expired(self, _now: datetime) -> None:
-        self._cancel = None
-        self._lamp.hass.async_create_task(self.async_stop(), "librevee preview revert")
+    def _expired(self, preview_id: str, _now: datetime) -> None:
+        self._lamp.hass.async_create_task(self.async_stop(preview_id), "librevee preview revert")

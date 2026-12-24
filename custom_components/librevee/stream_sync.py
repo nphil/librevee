@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import time
 from typing import Any
@@ -118,6 +118,35 @@ class StreamSyncManager:
         lamp = getattr(config_entry, "runtime_data", None) if config_entry else None
         return lamp.device_id if isinstance(lamp, LibreveeLamp) else None
 
+    def group_of(self, device_id: str) -> SyncGroup | None:
+        """The running group of a lamp, as a copy that later changes to the group do not touch."""
+        for grp in self._groups.values():
+            if device_id in grp.device_ids and len(grp.device_ids) > 1:
+                return replace(
+                    grp, entity_ids=list(grp.entity_ids), device_ids=list(grp.device_ids), lamps=dict(grp.lamps)
+                )
+        return None
+
+    async def async_rejoin(self, group: SyncGroup) -> None:
+        """Put a lamp that a preview took out back in step, unless one of the lamps shows something else now."""
+        async with self._lock:
+            spec = group.spec.as_dict()
+            for lamp in group.lamps.values():
+                running = lamp.stream_runner.active_spec
+                if not lamp.connected or running is None or running.as_dict() != spec:
+                    return
+            try:
+                await self._async_start_sync_locked(
+                    group.entity_ids,
+                    group.spec,
+                    mode=group.mode,
+                    mic_source_entity_id=group.mic_source_entity_id,
+                    name=group.name,
+                    clock_fn=group.clock_fn,
+                )
+            except HomeAssistantError as err:
+                _LOGGER.debug("Lamps stay out of sync after a preview: %s", err)
+
     def _mic_in_use_by_other_group(
         self, mic_device_id: str, exclude_group_id: str | None = None
     ) -> bool:
@@ -140,39 +169,47 @@ class StreamSyncManager:
 
     @callback
     def on_lamp_connected(self, lamp: LibreveeLamp) -> None:
-        """A lamp came back: put its microphone back to the pre-sync state if a sync left it on."""
+        """A lamp came back: its microphone has to match what the syncs need, see `_async_settle_mic`."""
         device_id = lamp.device_id
-        if device_id not in self._mic_restore:
+        if device_id in self._mic_restore:
+            self._mic_restore[device_id] = lamp  # it may have been reloaded since the sync
+        elif not self._mic_in_use_by_other_group(device_id):
             return
-        self._mic_restore[device_id] = lamp  # it may have been reloaded since the sync
         running = self._mic_restore_tasks.get(device_id)
         if running is not None and not running.done():
             return
         task = self.hass.async_create_background_task(
-            self._async_restore_mic(device_id), f"librevee-sync-mic-restore-{device_id}"
+            self._async_settle_mic(device_id), f"librevee-sync-mic-{device_id}"
         )
         self._mic_restore_tasks[device_id] = task
         task.add_done_callback(lambda _t, d=device_id: self._mic_restore_tasks.pop(d, None))
 
-    async def _async_restore_mic(self, device_id: str) -> None:
+    async def _async_settle_mic(self, device_id: str) -> None:
+        """After a lamp came back: its microphone on if a running sync listens to it (a reboot switches
+        it off), off if only a sync that has ended wanted it on."""
         for _ in range(MIC_RESTORE_TRIES):
-            lamp = self._mic_restore.get(device_id)
+            await asyncio.sleep(MIC_RESTORE_RETRY_S)  # first let the lamp report how it stands
+            source = next(
+                (
+                    grp.mic_source_lamp
+                    for grp in self._groups.values()
+                    if grp.mic_source_lamp is not None and grp.mic_source_lamp.device_id == device_id
+                ),
+                None,
+            )
+            lamp = source or self._mic_restore.get(device_id)
             if lamp is None:
-                return  # a new sync took the microphone over
-            if self._mic_in_use_by_other_group(device_id):
-                self._mic_restore.pop(device_id, None)
                 return
-            if lamp.connected and lamp.controller_patched and lamp.microphone_enabled is not None:
-                if lamp.microphone_enabled:
-                    try:
-                        await lamp.async_set_microphone(False)
-                    except Exception as err:  # noqa: BLE001 - retried below
-                        _LOGGER.debug("Auto-mic restore for %s failed: %s", lamp.name, err)
-                        await asyncio.sleep(MIC_RESTORE_RETRY_S)
-                        continue
-                self._mic_restore.pop(lamp.device_id, None)
-                return
-            await asyncio.sleep(MIC_RESTORE_RETRY_S)
+            if not lamp.connected or not lamp.controller_patched or lamp.microphone_enabled is None:
+                continue
+            if lamp.microphone_enabled is not (source is not None):
+                try:
+                    await lamp.async_set_microphone(source is not None)
+                except Exception as err:  # noqa: BLE001 - retried
+                    _LOGGER.debug("Microphone of %s not settled: %s", lamp.name, err)
+                    continue
+            self._mic_restore.pop(device_id, None)
+            return
 
     def _spawn_disable_mic(self, lamp: LibreveeLamp) -> None:
         task = self.hass.async_create_background_task(
@@ -476,7 +513,9 @@ class StreamSyncManager:
             if detached_lamp is not None:
                 detached_lamp.stream_runner.clear_shared_mic()
 
-            if len(grp.device_ids) < 2:
+            # A last lamp that moves to the sound keeps the group's microphone until its look ends.
+            listening = grp.spec.motion == "sound" and grp.mic_source_lamp is not None
+            if len(grp.device_ids) < (1 if listening else 2):
                 self._groups.pop(gid, None)
                 # Remaining single lamp stays smoothly running on its own; clear any shared mic.
                 for rem_lamp in grp.lamps.values():
@@ -499,6 +538,8 @@ class StreamSyncManager:
                     grp.mic_source_entity_id = None
                     for rem_lamp in grp.lamps.values():
                         rem_lamp.stream_runner.clear_shared_mic()
+                    if len(grp.device_ids) < 2:
+                        self._groups.pop(gid, None)
             break
 
         return detached_lamp, mics_to_disable
@@ -511,17 +552,10 @@ class StreamSyncManager:
             self._spawn_disable_mic(mic_lamp)
         return detached_lamp is not None
 
-    @callback
-    def on_lamp_disconnected(self, device_id: str) -> None:
-        """Handle a lamp going offline: detach it and release if it was a mic source."""
-        self.detach_lamp_now(device_id, device_id=device_id)
-        for lamp in self._drop_mic_source(device_id):
-            self._mic_restore[device_id] = lamp
-
     def _drop_mic_source(self, device_id: str) -> list[LibreveeLamp]:
         """Stop every group reading this lamp's microphone; return the lamp if a sync had switched it on."""
         owed: list[LibreveeLamp] = []
-        for grp in self._groups.values():
+        for gid, grp in list(self._groups.items()):
             if grp.mic_source_lamp is not None and grp.mic_source_lamp.device_id == device_id:
                 if grp.auto_enabled_mic:
                     owed.append(grp.mic_source_lamp)
@@ -530,6 +564,8 @@ class StreamSyncManager:
                 grp.mic_source_entity_id = None
                 for rem_lamp in grp.lamps.values():
                     rem_lamp.stream_runner.clear_shared_mic()
+                if len(grp.device_ids) < 2:
+                    self._groups.pop(gid, None)
         return owed
 
     async def async_release_lamp(self, lamp: LibreveeLamp) -> None:
@@ -613,6 +649,7 @@ class StreamSyncManager:
                 or entity_id in grp.device_ids
                 or (target_dev is not None and target_dev in grp.device_ids)
             ]
+        groups = [grp for grp in groups if len(grp.device_ids) > 1]  # not a last lamp keeping the microphone
         return {
             "active": bool(groups),
             "groups": [grp.as_dict() for grp in groups],

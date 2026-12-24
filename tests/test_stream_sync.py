@@ -531,8 +531,8 @@ class StreamSyncIntegrationTest(PlatformTestCase):
 
             sound_spec = {"colors": ["#ff0055", "#00ccff"], "motion": "sound", "speed": 50}
 
-            # 2-lamp sync with auto-mic on Lyra: RF remote press on Lyra detaches Lyra, tears down
-            # the <2 group, releases Lyra's auto-enabled mic, and keeps Uplighter streaming on its own.
+            # 2-lamp sync with auto-mic on Lyra: RF remote press on Lyra ends the sync; the Uplighter
+            # keeps moving to Lyra's microphone, which goes off with its look.
             await self.sync_mgr.async_start_sync([e_lyra, e_upl], sound_spec, mode="wave")
             self.assertTrue(self.sync_mgr.status()["active"])
             self.assertIs(lyra.microphone_enabled, True)
@@ -542,10 +542,11 @@ class StreamSyncIntegrationTest(PlatformTestCase):
 
             self.assertFalse(self.sync_mgr.status()["active"])
             self.assertFalse(lyra.stream_runner.active)
-            self.assertTrue(upl.stream_runner.active)  # remaining lamp continues smoothly on its own
-            self.assertIs(lyra.microphone_enabled, False)  # auto-enabled mic cleanly released
+            self.assertTrue(upl.stream_runner.active)
+            self.assertIs(lyra.microphone_enabled, True)
 
             await upl.async_stop_stream_effect(send_stop=True)
+            self.assertIs(lyra.microphone_enabled, False)
 
             # 3-lamp sync where detached lamp IS the mic source: remaining 2 lamps stay synced
             # and keep reading audio while the detached mic source remains connected.
@@ -792,7 +793,7 @@ class StreamSyncIntegrationTest(PlatformTestCase):
 
             sound_spec = {"colors": ["#ff4000", "#0080ff"], "motion": "sound", "speed": 55}
 
-            # Case 1: Mic source disconnects directly while still a member of the 3-lamp group.
+            # Case 1: Mic source drops out for good while still a member of the 3-lamp group.
             await self.sync_mgr.async_start_sync(
                 [e_lyra, e_upl, e_lyra2],
                 sound_spec,
@@ -804,8 +805,11 @@ class StreamSyncIntegrationTest(PlatformTestCase):
                 lyra2.stream_runner._mic_reader, lyra2.stream_runner._default_mic_reader
             )
 
-            cli_lyra.push_state(5, False)
-            await self.hass.async_block_till_done()
+            with patch.multiple("custom_components.librevee.stream_engine", RESUME_WINDOW_S=0.1, RESUME_POLL_S=0.01):
+                cli_lyra.push_state(5, False)
+                await self.hass.async_block_till_done()
+                self.assertEqual(len(self.sync_mgr.status()["groups"][0]["entity_ids"]), 3)  # it may come back
+                await asyncio.sleep(0.6)
 
             st = self.sync_mgr.status()
             self.assertTrue(st["active"])
@@ -814,7 +818,7 @@ class StreamSyncIntegrationTest(PlatformTestCase):
             self.assertIs(upl.stream_runner._mic_reader, upl.stream_runner._default_mic_reader)
             self.assertIs(lyra2.stream_runner._mic_reader, lyra2.stream_runner._default_mic_reader)
 
-            # Case 2: Mic source was previously detached (still connected), then later disconnects.
+            # Case 2: Mic source left the group (still connected), then drops out and comes back.
             cli_lyra.push_state(5, True)
             await self.hass.async_block_till_done()
             await self.sync_mgr.async_start_sync(
@@ -831,17 +835,84 @@ class StreamSyncIntegrationTest(PlatformTestCase):
                 lyra2.stream_runner._mic_reader, lyra2.stream_runner._default_mic_reader
             )
 
+            cli_lyra.push_state(8, 90)
+            self.assertEqual(upl.stream_runner._mic_reader()[0], 90)
             cli_lyra.push_state(5, False)
             await self.hass.async_block_till_done()
-
-            self.assertIsNone(self.sync_mgr.status()["groups"][0]["mic_source"])
-            self.assertIs(upl.stream_runner._mic_reader, upl.stream_runner._default_mic_reader)
-            self.assertIs(lyra2.stream_runner._mic_reader, lyra2.stream_runner._default_mic_reader)
+            self.assertEqual(upl.stream_runner._mic_reader(), (0, 0, False))
+            with patch("custom_components.librevee.stream_sync.MIC_RESTORE_RETRY_S", 0.01):
+                cli_lyra.switch_calls.clear()
+                cli_lyra.push_state(5, True)
+                cli_lyra.push_state(7, False)  # it rebooted: the microphone is off at every boot
+                for _ in range(100):
+                    if cli_lyra.switch_calls:
+                        break
+                    await asyncio.sleep(0.02)
+            self.assertEqual(cli_lyra.switch_calls, [(7, True)])  # the sync still listens to it
         finally:
             await self.sync_mgr.async_stop_sync(None)
             await lyra.async_stop()
             await upl.async_stop()
             await lyra2.async_stop()
+
+    async def test_a_preview_on_a_synced_lamp_ends_back_in_step(self) -> None:
+        lyra, _cli_lyra = await self._make_h6072()
+        upl, _cli_upl = await self._make_h60b0()
+        try:
+            eids = [lyra.primary_entity_id, upl.primary_entity_id]
+            flow = {"colors": ["#ff0000", "#0000ff"], "motion": "flow", "speed": 50}
+            await self.sync_mgr.async_start_sync(eids, flow, mode="wave", name="Together")
+            offsets = (lyra.stream_runner.phase_offset, upl.stream_runner.phase_offset)
+            clock = upl.stream_runner._clock_fn
+
+            async def other_look() -> None:
+                await upl.async_start_stream_effect({"colors": ["#00ff00"], "motion": "still"}, name="Other")
+
+            await upl.preview.async_start("Other", other_look, 20)
+            self.assertFalse(self.sync_mgr.status()["active"])
+            self.assertTrue(await upl.preview.async_stop())
+            (group,) = self.sync_mgr.status()["groups"]
+            self.assertEqual((group["entity_ids"], group["mode"], group["name"]), (eids, "wave", "Together"))
+            self.assertEqual((lyra.stream_runner.phase_offset, upl.stream_runner.phase_offset), offsets)
+            self.assertIs(upl.stream_runner._clock_fn, clock)
+
+            # The other lamp was given something else during the preview: it is left alone.
+            await upl.preview.async_start("Other", other_look, 20)
+            await lyra.async_set_rgb((1, 2, 3))
+            self.assertTrue(await upl.preview.async_stop())
+            self.assertFalse(self.sync_mgr.status()["active"])
+            self.assertFalse(lyra.stream_runner.active)
+            self.assertTrue(upl.stream_runner.active)
+        finally:
+            await self.sync_mgr.async_stop_sync(None)
+            await lyra.async_stop()
+            await upl.async_stop()
+
+    async def test_the_last_lamp_of_a_sound_sync_keeps_the_microphone_until_its_look_ends(self) -> None:
+        lyra, cli_lyra = await self._make_h6072(initial_mic_on=False)
+        upl, _cli_upl = await self._make_h60b0()
+        try:
+            eids = [lyra.primary_entity_id, upl.primary_entity_id]
+            sound = {"colors": ["#ff4000", "#0080ff"], "motion": "sound", "speed": 60}
+            await self.sync_mgr.async_start_sync(eids, sound, mode="mirror")
+            await lyra.async_turn_on(rgb=(0, 255, 0))  # the lamp with the microphone gets another look
+            await self.hass.async_block_till_done()
+            self.assertFalse(self.sync_mgr.status()["active"])  # one lamp is no sync
+            self.assertIs(lyra.microphone_enabled, True)
+            cli_lyra.push_state(8, 120)
+            self.assertEqual(upl.stream_runner._mic_reader()[0], 120)
+
+            await upl.async_turn_off()
+            for _ in range(50):
+                if lyra.microphone_enabled is False:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIs(lyra.microphone_enabled, False)
+            self.assertEqual(self.sync_mgr._groups, {})
+        finally:
+            await self.sync_mgr.async_stop_sync(None)
+            await lyra.async_stop()
+            await upl.async_stop()
 
     async def test_mic_left_on_by_a_sync_is_switched_off_when_its_lamp_comes_back(self) -> None:
         lyra, cli_lyra = await self._make_h6072(initial_mic_on=False)

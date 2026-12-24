@@ -376,9 +376,6 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
             "motor_dir",
             "power_budget_pct",
             "microphone_enabled",
-            "microphone_level",
-            "microphone_peak",
-            "microphone_beat",
             "active_stream",
         }
     )
@@ -469,9 +466,6 @@ class LibreveeLampLight(_LampServices, LampEntity, LightEntity):
                 attrs["controller_num_pixels"] = self.lamp.controller_num_pixels
             attrs["last_rf_key"] = self.lamp.last_rf_key
             attrs["microphone_enabled"] = self.lamp.microphone_enabled
-            attrs["microphone_level"] = self.lamp.microphone_level
-            attrs["microphone_peak"] = self.lamp.microphone_peak
-            attrs["microphone_beat"] = self.lamp.microphone_beat
             attrs["active_stream"] = s.active_stream
             if self.lamp.model.zones:
                 attrs["supports_motor_control"] = self.lamp.supports_motor_control

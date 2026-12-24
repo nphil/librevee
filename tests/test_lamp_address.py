@@ -27,6 +27,7 @@ from custom_components.librevee.const import (
     CONF_MAC,
     CONF_SKU,
     CONF_TRANSPORT,
+    CONF_VERSIONS,
     DOMAIN,
     TRANSPORT_ESPHOME,
 )
@@ -208,6 +209,10 @@ class TestLampAddress(LampTestCase):
         lamp = await self._setup(entry)
         self.assertEqual(await self._flow("zeroconf", self._zeroconf(NEW_IP)), "already_configured")
         await self._moved(lamp, entry, NEW_IP)
+        # The device page, made while the lamp was away, shows the firmware it turned out to run.
+        device = dr.async_entries_for_config_entry(dr.async_get(self.hass), entry.entry_id)[0]
+        self.assertEqual(device.sw_version, "ESPHome 1")
+        self.assertEqual(entry.data[CONF_VERSIONS]["wifi_sw"], "ESPHome 1")
         # The check connection is closed again before the lamp's own one is opened.
         self.assertEqual(self.net.log, [("open", NEW_IP), ("close", NEW_IP), ("open", NEW_IP)])
         self.assertIs(entry.runtime_data, lamp)

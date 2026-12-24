@@ -553,13 +553,131 @@ class StreamIntegrationTest(PlatformTestCase):
                 self.assertFalse(lamp.stream_runner.active)
                 self.assertIsNone(lamp.state.active_stream)
 
-            # Disconnect stops the runner cleanly without crashing
-            await lamp.async_start_stream_effect(spec, name="Flow")
-            self.assertTrue(lamp.stream_runner.active)
-            await reconnect.on_disconnect(False)
-            await asyncio.sleep(0.08)
+            # A lamp that stays away ends the look; its own brightness is what counts again
+            await lamp.async_set_brightness(80)
+            with patch.multiple("custom_components.librevee.stream_engine", RESUME_WINDOW_S=0.1, RESUME_POLL_S=0.01):
+                await lamp.async_start_stream_effect({**spec, "brightness": 30}, name="Flow")
+                self.assertTrue(lamp.stream_runner.active)
+                await reconnect.on_disconnect(False)
+                await asyncio.sleep(0.3)
             self.assertFalse(lamp.stream_runner.active)
             self.assertIsNone(lamp.state.active_stream)
+            self.assertEqual(lamp.state.brightness, 80)
+        finally:
+            await lamp.async_stop()
+
+    def _report(self, client: Any, *, on: bool, brightness: int = 100) -> None:
+        """What a lamp sends right after it connected: its own light, not the look streamed on top."""
+        client.push_state(5, True)
+        client.push_state(
+            1,
+            json.dumps(
+                {
+                    "onOff": int(on), "brightness": brightness, "r": 255, "g": 0, "b": 0, "kelvin": 0,
+                    "mode": 15, "patched": 1, "patch_caps": 31, "num_pixels": 132,
+                }
+            ),
+        )
+
+    async def test_a_look_goes_on_after_a_short_dropout(self) -> None:
+        lamp, client, reconnect = await self._make_esphome_lamp()
+        try:
+            with patch.multiple("custom_components.librevee.stream_engine", RESUME_WINDOW_S=5.0, RESUME_POLL_S=0.02):
+                await lamp.async_start_stream_effect(
+                    {"colors": ["#ff0044", "#00ccff"], "motion": "flow", "speed": 50, "brightness": 40}, name="Flow"
+                )
+                await reconnect.on_disconnect(False)
+                await asyncio.sleep(0.1)
+                self.assertTrue(lamp.stream_runner.active)  # waiting
+                client.calls.clear()
+                await reconnect.on_connect()
+                self._report(client, on=True)
+                await asyncio.sleep(0.3)
+                self.assertGreater(sum(name == "lamp_stream_h6072" for name, _ in client.calls), 2)
+                self.assertEqual(lamp.state.active["name"], "Flow")
+                self.assertEqual(lamp.state.brightness, 40)  # the lamp's 100 is not what it shows
+
+                # Back, but switched off meanwhile: it stays off.
+                await reconnect.on_disconnect(False)
+                await reconnect.on_connect()
+                self._report(client, on=False)
+                client.calls.clear()
+                await asyncio.sleep(0.2)
+                self.assertFalse(lamp.stream_runner.active)
+                self.assertIs(lamp.state.power, False)
+                self.assertFalse([name for name, _ in client.calls if name == "lamp_stream_h6072"])
+        finally:
+            await lamp.async_stop()
+
+    async def test_the_brightness_of_a_look_stays_when_the_look_ends(self) -> None:
+        lamp, client, _ = await self._make_esphome_lamp()
+        look = {"colors": ["#ff0044", "#00ccff"], "motion": "flow", "speed": 50, "brightness": 40}
+
+        def sent() -> list[tuple[str, Any]]:
+            return [
+                (name, args.get("brightness", args.get("on")))
+                for name, args in client.calls
+                if name in ("lamp_brightness", "lamp_colorwc", "lamp_turn")
+            ]
+
+        async def quiet() -> None:
+            await lamp.drain()
+            await asyncio.sleep(0.03)
+
+        try:
+            await lamp.async_set_brightness(100)
+            await lamp.async_start_stream_effect(look, name="Dim")
+            await quiet()
+            client.calls.clear()
+            await lamp.async_set_rgb((0, 255, 0))
+            await quiet()
+            self.assertEqual([name for name, _ in sent()], ["lamp_brightness", "lamp_colorwc"])
+            self.assertEqual(lamp.state.brightness, 40)
+
+            # The lamp is at 40 itself now: nothing to put right the second time.
+            await lamp.async_start_stream_effect(look, name="Dim")
+            await quiet()
+            client.calls.clear()
+            await lamp.async_stop_stream_effect()
+            await quiet()
+            self.assertEqual(sent(), [])
+
+            # Switched off during a look at another level: the lamp gets that level when it comes on, not before.
+            await lamp.async_start_stream_effect({**look, "brightness": 70}, name="Brighter")
+            await quiet()
+            client.calls.clear()
+            await lamp.async_turn_off()
+            await quiet()
+            self.assertEqual([name for name, _ in sent()], ["lamp_turn"])
+            client.calls.clear()
+            await lamp.async_turn_on()
+            await quiet()
+            self.assertEqual([name for name, _ in sent()], ["lamp_turn", "lamp_brightness"])
+        finally:
+            await lamp.async_stop()
+
+    async def test_two_quick_previews_go_back_to_what_was_there_before_both(self) -> None:
+        lamp, _client, _ = await self._make_esphome_lamp()
+        try:
+            await lamp.async_set_rgb((10, 200, 30))
+            before = lamp.state.as_dict()
+
+            def play(colour: str, delay: float) -> Any:
+                async def run() -> None:
+                    await asyncio.sleep(delay)  # a slow link: the second tap comes before the first is through
+                    await lamp.async_start_stream_effect({"colors": [colour], "motion": "still"}, name=colour)
+
+                return run
+
+            (first, _), (second, _) = await asyncio.gather(
+                lamp.preview.async_start("one", play("#ff0000", 0.05), 20),
+                lamp.preview.async_start("two", play("#0000ff", 0.0), 20),
+            )
+            self.assertEqual(lamp.state.active["name"], "#0000ff")
+            self.assertFalse(await lamp.preview.async_stop(first))  # the timer of a replaced preview
+            self.assertTrue(lamp.preview.active)
+            self.assertTrue(await lamp.preview.async_stop(second))
+            self.assertEqual(lamp.state.as_dict(), before)
         finally:
             await lamp.async_stop()
 
