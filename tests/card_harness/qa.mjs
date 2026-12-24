@@ -147,6 +147,16 @@ item("workspace: Escape and Back close it and focus returns to the dock button",
   r.push(`Done -> open ${await ev("QA.wsOpen()")}, focus ${await ev("QA.active()")}`);
   return [r.every((s) => /open false, focus .*ll-dk/.test(s)), r.join(" ; ")];
 });
+item("workspace: a removed card takes its history entry back and never undoes a navigation", async () => {
+  const gone = async (navigate) => {
+    await open("lamp=h60b0&patched=1&state=on"); await click('.ll-dk[data-tab="scenes"]'); await sleep(350);
+    if (navigate) await ev("history.pushState(null, '', '#elsewhere')");
+    await ev("LibreveeHarness.cards[0].remove()"); await sleep(700);
+    return ev("JSON.stringify([!!history.state?.llWs, location.hash])");
+  };
+  const removed = await gone(false), navigated = await gone(true);
+  return [removed === '[false,""]' && navigated === '[false,"#elsewhere"]', `removed ${removed} ; after navigation ${navigated}`];
+});
 
 // ---------------------------------------------------------------- scenes / previews / looks / palettes
 item("scenes: Play sends the scene; Preview starts a preview with Keep / Stop and countdown on the workspace", async () => {
@@ -378,6 +388,75 @@ item("keyboard: workspace is a labelled dialog, focus lands inside, Tab stays in
   let stays = true; let leaked = "";
   for (let i = 0; i < 40; i++) { await key("Tab"); const where = await ev("(() => { const a = QA.R().activeElement; return !a ? 'browser' : QA.q('.ll-ws').contains(a) ? 'dialog' : (a.className || a.tagName); })()"); if (where !== "dialog" && where !== "browser") { stays = false; leaked = where; } }
   return [Boolean(lab) && inside && stays, `aria-labelledby ${lab}, focus inside ${inside}, never reaches the card behind after 40 Tabs ${stays} ${leaked}`];
+});
+
+item("lifecycle: a rebuilt card handles one tap once and keeps drawing live", async () => {
+  await open("lamp=h60b0&patched=1&state=on&ws=scenes"); await click('.ll-tile-hit[data-src="govee"]'); await sleep(500); await click('[data-act="ws-close"]'); await sleep(500);
+  const live0 = await ev("LibreveeHarness.cards[0]._anim.raf !== 0");
+  // A new name rebuilds the whole content, like a lamp whose model or segment count only arrives later.
+  await J("const c = LibreveeHarness.cards[0]; c.setConfig({ ...c._config, name: 'Rebuilt' });"); await sleep(900);
+  const live1 = await ev("LibreveeHarness.cards[0]._anim.raf !== 0");
+  await mark(); await click(".ll-power"); const s = await calls(400);
+  const n = (s.match(/light\.turn_(on|off)/g) || []).length;
+  return [live0 && live1 && n === 1, `live ${live0} -> ${live1} after rebuild ; ${n} power call(s): ${s}`];
+});
+item("lifecycle: the preview countdown runs again after the card leaves the page and returns", async () => {
+  await open("lamp=h60b0&patched=1&state=on&ws=scenes&preview=1&run=card"); await sleep(300);
+  await J("const c = LibreveeHarness.cards[0], p = c.parentElement; c.remove(); await QA.wait(200); window.QA.q = (s) => c.shadowRoot.querySelector(s); p.appendChild(c);");
+  const a = await ev("QA.text('.ll-ring-n')"); await sleep(2100); const b = await ev("QA.text('.ll-ring-n')");
+  return [Boolean(a) && a !== b, `countdown ${a} -> ${b}`];
+});
+item("lifecycle: live drawing and CSS animations stop while the card is scrolled out of view", async () => {
+  await open("lamp=h60b0&patched=1&state=on&ws=scenes"); await click('.ll-tile-hit[data-src="govee"]'); await sleep(500); await click('[data-act="ws-close"]'); await sleep(500);
+  const probe = "[LibreveeHarness.cards[0]._anim.raf !== 0, LibreveeHarness.cards[0].shadowRoot.querySelector('.ll-stage').getAnimations({ subtree: true }).filter((a) => a.playState === 'running' && a.constructor.name === 'CSSAnimation').length]";
+  const [raf0] = await ev(probe);
+  await J("document.getElementById('view').style.marginTop = '4000px'; scrollTo(0, 0);"); await sleep(400);
+  const [raf1, css1] = await ev(probe);
+  await J("document.getElementById('view').style.marginTop = '';"); await sleep(400);
+  const [raf2] = await ev(probe);
+  return [raf0 && !raf1 && css1 === 0 && raf2, `frames running ${raf0} -> offscreen ${raf1} (CSS running ${css1}) -> back ${raf2}`];
+});
+item("failure: a refused brightness change puts the bar back to the lamp's level", async () => {
+  await open("lamp=h6072&patched=1&state=on&fail=svc");
+  const before = await ev("LibreveeHarness.cards[0]._briLight.input.value");
+  await J("const i = LibreveeHarness.cards[0]._briLight.input; i.value = '7'; i.dispatchEvent(new Event('input')); i.dispatchEvent(new Event('change'));"); await sleep(400);
+  const after = await ev("LibreveeHarness.cards[0]._briLight.input.value");
+  return [before !== "7" && after === before, `bar ${before} -> dragged to 7 -> ${after} ; toast ${await ev("QA.toast()")}`];
+});
+item("failure: the simple H6095 layout says when the lamp refuses a command", async () => {
+  await open("lamp=h6095&state=on&fail=svc"); await click(".ll-power"); await sleep(300);
+  const t = await ev("QA.toast()"); const errs = await ev("LibreveeHarness.errors.length");
+  return [Boolean(t) && errs === 0, `toast "${t}" ; console errors ${errs}`];
+});
+item("gradient: selecting a stop without moving it sends nothing to the lamp", async () => {
+  await open("lamp=h6072&patched=1&state=on&ws=studio&sub=colours&stream=1"); await sleep(500);
+  await mark(); await tapAt(".ll-stop", 0.5, 0.5); const c = await calls(500);
+  const sel = await ev("Boolean(QA.q('.ll-stop.is-sel'))");
+  return [sel && !/stream\/(apply|sync)/.test(c), `selected ${sel} ; calls: ${c || "(none)"}`];
+});
+item("gradient: an effect stopped elsewhere is not restarted by the next colour change", async () => {
+  await open("lamp=h60b0&patched=1&state=on&ws=studio&sub=motion&stream=1"); await sleep(500);
+  await click('[data-act="upl-motion"]:not([aria-pressed="true"])'); await sleep(500);
+  await J("const H = LibreveeHarness; H.lamps.find((m) => m.shown).activeStream = null; H.commit();"); await sleep(400);
+  await mark(); await J("const c = LibreveeHarness.cards[0]; c._sel = new Set([0, 1]); c._segColour([255, 0, 0], null);"); const c = await calls(500);
+  return [/set_segments/.test(c) && !/stream\/apply/.test(c), c];
+});
+item("palettes: crisp bands are equally wide on the 132-LED lamp (3 and 5 colours), blends run end to end", async () => {
+  await open("lamp=h6072&patched=1&state=on");
+  // Same positions as palettes/layout.py palette_to_stream_spec.
+  const got = await J(`const c = LibreveeHarness.cards[0];
+    const of = (n, spread) => c._palHdStreamSpec({ item: { kind: "swatches", colors: Array.from({ length: n }, (_, i) => [i * 40, 0, 0]) }, spread, motion: "none", speed: 40 }).stops.map((s) => s.pos);
+    await c._makeDraft("idea", async () => c._draftFromStops([[255, 0, 0], [0, 255, 0], [0, 0, 255]], { arrange: "steps" }), { go: false, apply: true });
+    return JSON.stringify([of(3, "bands"), of(5, "bands"), of(3, "smooth"), of(5, "smooth"), c._hd.stops.map((s) => s.pos), c._hd.smooth]);`);
+  const want = JSON.stringify([[0.1667, 0.5, 0.8333], [0.1, 0.3, 0.5, 0.7, 0.9], [0, 0.5, 1], [0, 0.25, 0.5, 0.75, 1], [0.1667, 0.5, 0.8333], false]);
+  return [got === want, got];
+});
+item("editor: typed text survives state changes inside Home Assistant's shadow roots", async () => {
+  await open("lamp=h6072&patched=1&state=on");
+  const v = await J(`const H = LibreveeHarness, host = document.createElement("div"); host.attachShadow({ mode: "open" }); document.body.appendChild(host);
+    const ed = document.createElement("librevee-light-card-editor"); ed.setConfig({ type: "custom:librevee-light-card" }); ed.hass = H.hass; host.shadowRoot.appendChild(ed);
+    const i = ed.querySelector('[data-k="name"]'); i.focus(); i.value = "Den"; ed.hass = { ...H.hass }; return i.value;`);
+  return [v === "Den", `name field: "${v}"`];
 });
 
 // ---------------------------------------------------------------- run

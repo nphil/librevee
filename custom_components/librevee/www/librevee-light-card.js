@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.1.0";
 const CARD_TAG = "librevee-light-card";
 
 const HD_MOTIONS = [
@@ -756,6 +756,13 @@ function sampleHdStops(stops, u, smooth) {
     }
   }
   return sorted[n - 1].color.slice();
+}
+
+// Stream stops for a list of colours. A blend runs from end to end; crisp bands change half way between
+// two stops, so their stops sit in the band centres (as in palettes/layout.py).
+function spreadHdStops(colors, smooth) {
+  const n = colors.length;
+  return colors.map((c, i) => ({ pos: Number((smooth && n > 1 ? i / (n - 1) : (i + 0.5) / n).toFixed(4)), color: c.slice() }));
 }
 
 function hdGradientEntries(stops, smooth) {
@@ -1451,6 +1458,10 @@ function heroUplighter() {
 
 // ---------- reusable controls ----------
 
+// After a release a slider ignores the lamp's (still old) value for 1.5 s. A refused command voids those holds,
+// so the thumb returns to the real value instead of staying where it was dropped.
+let refusals = 0;
+
 function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange, ms = 170, fat = false }) {
   const el = document.createElement("div");
   el.className = fat ? "ll-slider ll-fat" : "ll-slider";
@@ -1469,6 +1480,11 @@ function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange,
   let cueFn = cue || null;
   let dragging = false;
   let hold = 0;
+  let heldAt = 0;
+  const holdIt = () => {
+    hold = Date.now() + 1500;
+    heldAt = refusals;
+  };
   const paint = () => {
     const lo = Number(input.min);
     const hi = Number(input.max);
@@ -1491,12 +1507,12 @@ function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange,
   input.addEventListener("pointercancel", end);
   input.addEventListener("blur", end);
   input.addEventListener("input", () => {
-    hold = Date.now() + 1500;
+    holdIt();
     paint();
     live(Number(input.value));
   });
   input.addEventListener("change", () => {
-    hold = Date.now() + 1500;
+    holdIt();
     live.cancel();
     paint();
     if (onChange) onChange(Number(input.value));
@@ -1506,7 +1522,7 @@ function makeSlider({ label, min, max, step = 1, format, cue, onInput, onChange,
     el,
     input,
     set(v) {
-      if (v === null || v === undefined || dragging || Date.now() < hold) return;
+      if (v === null || v === undefined || dragging || (Date.now() < hold && heldAt === refusals)) return;
       input.value = String(v);
       paint();
     },
@@ -2514,6 +2530,7 @@ ha-card[data-pv] .ll-dock { visibility: hidden; }
 .ll-set[open] > summary > svg { transform: rotate(90deg); }
 .ll-set-b { display: grid; gap: 14px; min-width: 0; padding: 4px 2px 18px; }
 
+.ll-stage[data-offscreen] *, .ll-stage[data-offscreen] *::before, .ll-stage[data-offscreen] *::after { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
   .ll-blob, .ll-wave, .ll-sheen, .ll-live, .ll-skel, .ll-sheet, .ll-toast, .ll-surprise-ic, .ll-pane, .ll-pv, .ll-pvbar, .ll-ring-hint, .ll-sel, .ll-bloom, .ll-ws-win, .ll-ws::backdrop { animation: none !important; }
   * { transition-duration: 0.01ms !important; }
@@ -2924,7 +2941,8 @@ class LibreveeLightCard extends HTMLElement {
     this._ideasKey = "";
     this._reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     this._phoneMq = typeof matchMedia === "function" ? matchMedia("(max-width: 680px)") : null;
-    this._phoneMq?.addEventListener("change", () => this._paintArtView());
+    this._onPhone = () => this._paintArtView();
+    this._bindRoot();
     this._hd = null;
     this._hdBeforePreview = undefined;
     this._hdDragging = null;
@@ -2980,10 +2998,12 @@ class LibreveeLightCard extends HTMLElement {
     this._hdBeforePreview = undefined;
     this._hdDragging = null;
     this._hdLocalUntil = 0;
+    this._hdLastOk = null;
     this._lyraHdMode = false;
     this._motorOpt = null;
     this._rtBudgetOpt = null;
     this._sync = { selected: new Set(), mode: "mirror", micSource: null, active: false, groupId: null, fetched: false, fetchSeq: 0, localUntil: 0, lastStreamSig: undefined };
+    this._sibIds = null;
     if (this._hass) this._render(true);
   }
 
@@ -2995,10 +3015,20 @@ class LibreveeLightCard extends HTMLElement {
   // Home Assistant detaches and re-attaches cards (view switch, layout change). disconnectedCallback
   // drops the observers and timers; nothing would bring them back until the lamp's state next changes.
   connectedCallback() {
-    if (this._built) this._render(true);
+    this._phoneMq?.addEventListener("change", this._onPhone);
+    if (!this._hass || !this._config) return;
+    if (this._r.colRow) this._colRo?.observe(this._r.colRow);
+    this._render(true);
+    this._armOpt();
+    if (this._pv && this._r.sheet) this._pvPaint();
+    this._observeStage();
   }
 
   disconnectedCallback() {
+    this._phoneMq?.removeEventListener("change", this._onPhone);
+    // Closing comes first: it can queue a toast, which the timers cleared below include.
+    this._dropWs();
+    if (this._ui.sheet) this._closeSheet();
     window.clearTimeout(this._optTimer);
     window.clearTimeout(this._ui.toastTimer);
     window.clearTimeout(this._pal.timer);
@@ -3012,12 +3042,62 @@ class LibreveeLightCard extends HTMLElement {
     this._io?.disconnect();
     this._io = null;
     this._colRo?.disconnect();
-    if (this._ws.open) this._closeWs(true);
     this._optTimer = null;
     if (this._onPop) window.removeEventListener("popstate", this._onPop);
     this._onPop = null;
     cancelAnimationFrame(this._cam?.raf || 0);
     this._cam = null;
+  }
+
+  // Once for the life of the element: the shadow root survives every rebuild of its content.
+  _bindRoot() {
+    const root = this.shadowRoot;
+    root.addEventListener("click", (e) => (MODELS[this._model].basic ? this._onBasicClick(e) : this._onClick(e)));
+    // Desktop hover: the light under the pointer brightens a little. Touch never gets hover state.
+    const hot = (e, on) => {
+      if (e.pointerType !== "mouse") return;
+      if (this._v?.isHd && this._model === "h6072") return;
+      const h = e.target.closest?.(".ll-art .ll-hit");
+      if (!h) return;
+      const q = h.dataset.act === "seg" ? `.ll-sel[data-sel="${h.dataset.i}"]` : `.ll-zg[data-zone="${h.dataset.zone}"]`;
+      this._r.art.querySelectorAll(q).forEach((n) => n.classList.toggle("is-hot", on));
+    };
+    root.addEventListener("pointerover", (e) => hot(e, true));
+    root.addEventListener("pointerout", (e) => hot(e, false));
+    root.addEventListener("error", (e) => {
+      if (e.target instanceof HTMLImageElement) e.target.remove();
+    }, true);
+    root.addEventListener("keydown", (e) => this._onKey(e));
+    // Rails fade at whichever edge still has more to scroll to, so an item is never cut off without a hint.
+    root.addEventListener("scroll", (e) => this._fadeRail(e.target), true);
+  }
+
+  // Everything tied to the current content, before it is replaced.
+  _dropDom() {
+    this._dropWs();
+    if (this._ui.sheet) this._closeSheet();
+    this._hdDragging = null;
+    this._animStop();
+    if (this._anim) this._anim.key = "";
+    this._io?.disconnect();
+    this._io = null;
+    this._vis = true;
+    this._colRo?.disconnect();
+    this._colRo = null;
+  }
+
+  // Nothing on the drawing moves while it is scrolled out of view: live frames stop, CSS animations pause.
+  _observeStage() {
+    const stage = this._r.stage;
+    if (this._io || !stage || !this.isConnected || typeof IntersectionObserver !== "function") return;
+    this._io = new IntersectionObserver((es) => {
+      this._vis = es[es.length - 1].isIntersecting;
+      stage.toggleAttribute("data-offscreen", !this._vis);
+      if (!this._anim) return;
+      if (this._vis) this._animLoop();
+      else this._animHalt();
+    });
+    this._io.observe(stage);
   }
 
 
@@ -3067,8 +3147,20 @@ class LibreveeLightCard extends HTMLElement {
 
   _setOpt(key, value, ref, ms = 3000) {
     this._opt[key] = { value, ref, until: Date.now() + ms };
+    this._armOpt();
+  }
+
+  // Repaint when the next optimistic value runs out (they last different times, so each one gets its turn).
+  _armOpt() {
     window.clearTimeout(this._optTimer);
-    this._optTimer = window.setTimeout(() => this._render(true), ms + 30);
+    const now = Date.now();
+    let next = Infinity;
+    for (const o of Object.values(this._opt)) if (o.until > now) next = Math.min(next, o.until);
+    if (next === Infinity) return;
+    this._optTimer = window.setTimeout(() => {
+      this._render(true);
+      this._armOpt();
+    }, next - now + 30);
   }
 
   // An optimistic value counts until its entity reports something new or the time is up.
@@ -3108,6 +3200,8 @@ class LibreveeLightCard extends HTMLElement {
   _render(force) {
     const hass = this._hass;
     if (!hass || !this._config) return;
+    // A built card that has been taken off the page is painted again when it comes back.
+    if (this._built === true && this._lastRefs && !this.isConnected) return;
     if (!this._map || this._entRef !== hass.entities || !this._map.primary || !hass.states[this._map.primary]) {
       const primary = pickPrimary(hass, this._config);
       this._map = resolveLampEntities(hass, this._config, primary);
@@ -3147,6 +3241,8 @@ class LibreveeLightCard extends HTMLElement {
       force = true;
     }
     const refs = this._refEids.map((e) => hass.states[e]);
+    // The open Create tab also shows the other lamps (the rooms panel).
+    if (this._sibIds && this._ws.open && this._tab === "studio") for (const e of this._sibIds) refs.push(hass.states[e]);
     const same = this._lastRefs && refs.length === this._lastRefs.length && refs.every((r, i) => r === this._lastRefs[i]);
     if (!force && same && this._lastDark === dark) return;
     this._lastRefs = refs;
@@ -3156,6 +3252,7 @@ class LibreveeLightCard extends HTMLElement {
 
   _renderEmpty() {
     if (this._built === "empty") return;
+    this._dropDom();
     this._built = "empty";
     this._buildKey = "";
     this.shadowRoot.innerHTML = `<style>${STYLES}</style><ha-card><div class="ll-empty-card">No Librevee floor lamp found yet.<br>Choose the lamp's light entity in the card settings.</div></ha-card>`;
@@ -3166,7 +3263,7 @@ class LibreveeLightCard extends HTMLElement {
   // The basic layout of a model with only power, brightness and colour (H6095). No tabs: Explore, Studio
   // and Music would call commands that model refuses.
   _buildBasic() {
-    this._animStop();
+    this._dropDom();
     this.shadowRoot.innerHTML = `<style>${STYLES}</style>
     <ha-card>
       <div class="ll ll-basic" data-model="${this._model}">
@@ -3193,10 +3290,12 @@ class LibreveeLightCard extends HTMLElement {
           </div>
         </div></div>
       </div>
+      <div class="ll-toast-wrap" data-r="toast"></div>
     </ha-card>`;
     const root = this.shadowRoot;
     const q = (sel) => root.querySelector(sel);
     this._r = {
+      toast: q('[data-r="toast"]'),
       name: q('[data-r="name"]'),
       sub: q('[data-r="sub"]'),
       power: q('[data-r="power"]'),
@@ -3224,19 +3323,20 @@ class LibreveeLightCard extends HTMLElement {
     );
     q('[data-r="briSlot"]').appendChild(this._briLight.el);
     q('[data-r="pickSlot"]').appendChild(this._pickLight.el);
-    root.addEventListener("click", (e) => {
-      if (e.target.closest('[data-act="power"]')) this._power();
-      const col = e.target.closest('[data-act="basic-col"]');
-      if (col) this._setColour(hexToRgb(col.dataset.hex), null);
-      if (e.target.closest('[data-act="basic-adjust"]')) {
-        const open = this._r.adjust.dataset.open !== "1";
-        this._r.adjust.dataset.open = open ? "1" : "0";
-        this._r.adjustIn.inert = !open;
-        root.querySelector(".ll-cs-adj").setAttribute("aria-expanded", String(open));
-      }
-    });
     this._built = true;
     this._lastRefs = null;
+  }
+
+  _onBasicClick(e) {
+    if (e.target.closest('[data-act="power"]')) this._power();
+    const col = e.target.closest('[data-act="basic-col"]');
+    if (col) this._setColour(hexToRgb(col.dataset.hex), null);
+    if (e.target.closest('[data-act="basic-adjust"]')) {
+      const open = this._r.adjust.dataset.open !== "1";
+      this._r.adjust.dataset.open = open ? "1" : "0";
+      this._r.adjustIn.inert = !open;
+      this.shadowRoot.querySelector(".ll-cs-adj").setAttribute("aria-expanded", String(open));
+    }
   }
 
   _updateBasic() {
@@ -3274,7 +3374,10 @@ class LibreveeLightCard extends HTMLElement {
   _build() {
     const M = MODELS[this._model];
     const n = this._segN;
-    if (this._ws?.open) this._closeWs(true);
+    this._dropDom();
+    // Painted-once markers belong to the old content.
+    this._ideasKey = "";
+    this._briLbl = undefined;
     this._loadStore();
     const art = this._model === "h60b0" ? heroUplighter() : heroLyra(n, this._config.segment_order);
     const zoneChips = ZONES.map(
@@ -3902,45 +4005,7 @@ class LibreveeLightCard extends HTMLElement {
     q('[data-r="hdColdSlot"]').appendChild(this._hdCold.el);
     this._bindHdBar(this._r.hdBar);
 
-    // Events.
-    root.addEventListener("click", (e) => this._onClick(e));
-    // Desktop hover: the light under the pointer brightens a little. Touch never gets hover state.
-    const hot = (e, on) => {
-      if (e.pointerType !== "mouse") return;
-      if (this._v?.isHd && this._model === "h6072") return;
-      const h = e.target.closest?.(".ll-art .ll-hit");
-      if (!h) return;
-      const q = h.dataset.act === "seg" ? `.ll-sel[data-sel="${h.dataset.i}"]` : `.ll-zg[data-zone="${h.dataset.zone}"]`;
-      this._r.art.querySelectorAll(q).forEach((n) => n.classList.toggle("is-hot", on));
-    };
-    root.addEventListener("pointerover", (e) => hot(e, true));
-    root.addEventListener("pointerout", (e) => hot(e, false));
-    root.addEventListener("error", (e) => {
-      if (e.target instanceof HTMLImageElement) e.target.remove();
-    }, true);
-    root.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this._ring && !this._ui.sheet) {
-        e.preventDefault();
-        this._setRing(false);
-      }
-      if (e.key === "Escape" && this._ui.sheet) this._closeSheet();
-      if ((e.key === "Enter" || e.key === " ") && e.target.closest?.(".ll-art [data-act]")) {
-        e.preventDefault();
-        this._onClick(e);
-      }
-      if (e.key === "Enter" && e.target === this._r.lookName) {
-        e.preventDefault();
-        this._saveLook(false);
-      }
-      if (e.key === "Enter" && e.target === this._r.ask) {
-        e.preventDefault();
-        this._ask();
-      }
-      if (e.key === "Enter" && e.target === this._r.draftName) {
-        e.preventDefault();
-        this._saveLook(false);
-      }
-    });
+    // Events (the ones on the shadow root itself are bound once, in _bindRoot).
     this._r.q.addEventListener("input", () => {
       this._ui.q = this._r.q.value;
       this._ui.limit = SCENE_CHUNK;
@@ -3974,9 +4039,6 @@ class LibreveeLightCard extends HTMLElement {
       this._setSub(next.dataset.sub);
       next.focus();
     });
-    // Rails fade at whichever edge still has more to scroll to, so an item is never cut off without a hint.
-    root.addEventListener("scroll", (e) => this._fadeRail(e.target), true);
-    this._colRo?.disconnect();
     this._colRo = typeof ResizeObserver === "function" ? new ResizeObserver(() => this._fitColRow()) : null;
     this._colRo?.observe(this._r.colRow);
     this._rtShapeSig = "";
@@ -3992,6 +4054,32 @@ class LibreveeLightCard extends HTMLElement {
     this._ui.sig = "";
     this._musicSig = "";
     this._lastRefs = null;
+    if (this._pv) this._pvPaint();
+    this._observeStage();
+  }
+
+  _onKey(e) {
+    if (e.key === "Escape" && this._ring && !this._ui.sheet) {
+      e.preventDefault();
+      this._setRing(false);
+    }
+    if (e.key === "Escape" && this._ui.sheet) this._closeSheet();
+    if ((e.key === "Enter" || e.key === " ") && e.target.closest?.(".ll-art [data-act]")) {
+      e.preventDefault();
+      this._onClick(e);
+    }
+    if (e.key === "Enter" && e.target === this._r.lookName) {
+      e.preventDefault();
+      this._saveLook(false);
+    }
+    if (e.key === "Enter" && e.target === this._r.ask) {
+      e.preventDefault();
+      this._ask();
+    }
+    if (e.key === "Enter" && e.target === this._r.draftName) {
+      e.preventDefault();
+      this._saveLook(false);
+    }
   }
 
   _zoneView(z, lampOn) {
@@ -4119,6 +4207,10 @@ class LibreveeLightCard extends HTMLElement {
     const v = this._view();
     v.look = this._activeLook();
     this._v = v;
+    // A stream that ended (stopped elsewhere, a scene, power off) takes the card's unsent gradient edits with it.
+    const streaming = Boolean(v.activeStream);
+    if (this._wasStreaming && !streaming && this._hd && !this._hdDragging) this._hd.dirty = false;
+    this._wasStreaming = streaming;
     const r = this._r;
     r.name.textContent = v.name;
     let sub = "Off";
@@ -4817,6 +4909,7 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _hdRollback() {
+    refusals++;
     if (!this._hdLastOk) return;
     this._hd = JSON.parse(this._hdLastOk);
     this._hdLocalUntil = 0;
@@ -4944,6 +5037,8 @@ class LibreveeLightCard extends HTMLElement {
     if (!spec) return false;
     this._hd.dirty = true;
     this._hdLocalUntil = Date.now() + 2500;
+    // What a refusal of a later change goes back to: exactly what is being sent now, once it is accepted.
+    const sent = JSON.stringify({ ...this._hd, dirty: false });
     const companions = this._syncSelectedList();
     if (companions.length > 0) {
       const entityIds = [this._map.primary, ...companions];
@@ -4961,6 +5056,7 @@ class LibreveeLightCard extends HTMLElement {
       this._sync.localUntil = Date.now() + 2500;
       try {
         const res = await this._hass.callWS(payload);
+        this._hdLastOk = sent;
         this._sync.active = true;
         this._sync.groupId = res?.group_id || null;
         if (this._v && this._tab === "studio") this._syncUpdateUi(this._v);
@@ -4978,7 +5074,7 @@ class LibreveeLightCard extends HTMLElement {
         spec,
         ...(name ? { name: String(name).slice(0, 60) } : {}),
       });
-      this._hdLastOk = JSON.stringify({ ...this._hd, dirty: false });
+      this._hdLastOk = sent;
       return true;
     } catch (err) {
       this._toast(this._errText(err, "Could not update the lamp."));
@@ -5032,8 +5128,8 @@ class LibreveeLightCard extends HTMLElement {
         e.preventDefault();
         const id = Number(btn.dataset.stopId);
         hd.selectedId = id;
-        hd.dirty = true;
-        this._hdDragging = { id, pointerId: e.pointerId, el: btn };
+        // Only selecting a stop changes nothing on the lamp; moving it does.
+        this._hdDragging = { id, pointerId: e.pointerId, el: btn, changed: false };
         btn.setPointerCapture?.(e.pointerId);
         btn.focus({ preventScroll: true });
         this._hdPaintBar(true);
@@ -5060,7 +5156,7 @@ class LibreveeLightCard extends HTMLElement {
       this._hdPaintBar(false);
       const newEl = this._r.hdStops.querySelector(`.ll-stop[data-stop-id="${id}"]`);
       if (newEl) {
-        this._hdDragging = { id, pointerId: e.pointerId, el: newEl };
+        this._hdDragging = { id, pointerId: e.pointerId, el: newEl, changed: true };
         newEl.setPointerCapture?.(e.pointerId);
         newEl.focus({ preventScroll: true });
       }
@@ -5077,6 +5173,7 @@ class LibreveeLightCard extends HTMLElement {
       const pos = this._hdTrackPos(e.clientX);
       if (pos === stop.pos) return;
       stop.pos = pos;
+      drag.changed = true;
       this._hd.dirty = true;
       this._hdLocalUntil = Date.now() + 2500;
       drag.el.style.left = `${(pos * 100).toFixed(2)}%`;
@@ -5095,7 +5192,7 @@ class LibreveeLightCard extends HTMLElement {
       this._hdApplyThrottled.cancel();
       this._hdPaintBar(false);
       this._hdSyncSelectedUi();
-      this._hdApplyNow();
+      if (drag.changed) this._hdApplyNow();
       if (this._v) this._paintStage(this._v);
     };
     bar.addEventListener("pointerup", endDrag);
@@ -5478,8 +5575,12 @@ class LibreveeLightCard extends HTMLElement {
     const states = this._hass?.states;
     const primary = this._map?.primary;
     if (!states || !primary) return [];
+    // Asked several times per repaint, and it walks every entity in the house: once per states object.
+    const memo = this._sibMemo;
+    if (memo && memo.states === states && memo.primary === primary) return memo.out;
     const out = [];
-    for (const [entity_id, st] of Object.entries(states)) {
+    for (const entity_id in states) {
+      const st = states[entity_id];
       const attrs = st?.attributes;
       if (
         entity_id.startsWith("light.") &&
@@ -5495,6 +5596,8 @@ class LibreveeLightCard extends HTMLElement {
       }
     }
     out.sort((a, b) => a.name.localeCompare(b.name));
+    this._sibMemo = { states, primary, out };
+    this._sibIds = out.map((s) => s.entity_id);
     return out;
   }
 
@@ -5804,7 +5907,7 @@ class LibreveeLightCard extends HTMLElement {
           ? stops[Math.min(stops.length - 1, Math.floor((k * stops.length) / n))]
           : sampleStops(pts, loop ? k / n : n > 1 ? k / (n - 1) : 0);
     });
-    const d = { name: o.name || "", note: o.note || "", source: o.source || "rules", stops, segments };
+    const d = { name: o.name || "", note: o.note || "", source: o.source || "rules", arrange: o.arrange, stops, segments };
     if (MODELS[this._model].zones) {
       d.zones = this._defaultZones(stops[Math.min(1, stops.length - 1)] || stops[0]);
       d.ripple_speed = o.speed ?? 40;
@@ -5962,10 +6065,10 @@ class LibreveeLightCard extends HTMLElement {
       const willPreview = opts.apply !== true && this._pvOk();
       if (this._v?.isHd || this._v?.isHdUpl) {
         if (!d.stream_spec && this._v.isHd && !MODELS[this._model].zones && Array.isArray(d.stops) && d.stops.length) {
-          const denom = Math.max(1, d.stops.length - 1);
+          const smooth = d.arrange !== "steps";
           d.stream_spec = {
-            stops: d.stops.slice(0, HD_MAX_STOPS).map((c, idx) => ({ pos: d.stops.length === 1 ? 0.5 : Number((idx / denom).toFixed(4)), color: c.slice() })),
-            smooth: d.arrange !== "steps",
+            stops: spreadHdStops(d.stops.slice(0, HD_MAX_STOPS), smooth),
+            smooth,
             motion: "still",
             speed: 50,
             warm_white: 0,
@@ -6763,7 +6866,14 @@ class LibreveeLightCard extends HTMLElement {
       this._toast(`Power budget set to ${pct}%`);
     } else {
       this._rtBudgetOpt = null;
-      if (this._v) this._renderRoutines(this._v);
+      if (!this._v) return;
+      this._renderRoutines(this._v);
+      // The repaint leaves a focused control alone, and the thumb that was just dragged still has focus.
+      const inp = this.shadowRoot.querySelector('[data-rt="power-budget"]');
+      if (inp) {
+        inp.value = String(this._v.powerBudgetPct);
+        rtFill(inp);
+      }
     }
   }
 
@@ -6896,6 +7006,7 @@ class LibreveeLightCard extends HTMLElement {
     return Promise.resolve(this._hass.callService(domain, service, data)).then(
       () => true,
       (err) => {
+        refusals++;
         this._opt = {};
         this._rtMicOpt = null;
         this._motorOpt = null;
@@ -7570,7 +7681,7 @@ class LibreveeLightCard extends HTMLElement {
   _toast(msg, action) {
     const r = this._r;
     window.clearTimeout(this._ui.toastTimer);
-    const sheetHost = r.sheet.querySelector("[data-r='sheetToast']");
+    const sheetHost = r.sheet?.querySelector("[data-r='sheetToast']");
     const hosts = [r.toast, r.wsToast, sheetHost].filter(Boolean);
     const host = sheetHost || (this._ws.open ? r.wsToast : r.toast);
     for (const h of hosts) h.innerHTML = "";
@@ -7703,17 +7814,14 @@ class LibreveeLightCard extends HTMLElement {
       arr.length > HD_MAX_STOPS
         ? Array.from({ length: HD_MAX_STOPS }, (_, i) => arr[Math.round((i * (arr.length - 1)) / (HD_MAX_STOPS - 1))])
         : arr;
-    let stops;
-    if (it.kind === "gradient" && it.stops.length >= 2) {
-      stops = resample(it.stops).map((st) => ({ pos: Number(clamp(st.p, 0, 1).toFixed(4)), color: st.rgb.slice() }));
-    } else {
-      const cols = resample(it.colors);
-      const denom = Math.max(1, cols.length - 1);
-      stops = cols.map((c, i) => ({ pos: cols.length === 1 ? 0.5 : Number((i / denom).toFixed(4)), color: c.slice() }));
-    }
+    const smooth = !(it.kind === "swatches" && s.spread === "bands");
+    const stops =
+      it.kind === "gradient" && it.stops.length >= 2
+        ? resample(it.stops).map((st) => ({ pos: Number(clamp(st.p, 0, 1).toFixed(4)), color: st.rgb.slice() }))
+        : spreadHdStops(resample(it.colors), smooth);
     return {
       stops,
-      smooth: !(it.kind === "swatches" && s.spread === "bands"),
+      smooth,
       motion: normHdMotion(s.motion),
       speed: clamp(Math.round(s.speed), 1, 100),
       warm_white: 0,
@@ -8039,7 +8147,7 @@ class LibreveeLightCard extends HTMLElement {
     if (!pv) return;
     for (const n of this.shadowRoot.querySelectorAll(".ll-pvname")) n.textContent = pv.name;
     this._pvPaintTime();
-    if (!this._pvIv) this._pvIv = window.setInterval(() => this._pvTick(), 250);
+    if (!this._pvIv && this.isConnected) this._pvIv = window.setInterval(() => this._pvTick(), 250);
   }
 
   _pvPaintTime() {
@@ -8090,7 +8198,8 @@ class LibreveeLightCard extends HTMLElement {
   }
 
   _animSync() {
-    const a = (this._anim ||= { key: "", data: null, last: -1, raf: 0, vis: true, t0: 0, cache: new Map() });
+    if (!this.isConnected) return;
+    const a = (this._anim ||= { key: "", data: null, last: -1, raf: 0, t0: 0, cache: new Map() });
     const v = this._v;
     const tgt = this._framesOk === false || !v || v.offline || typeof this._hass?.callWS !== "function" ? null : this._animTarget(v);
     const key = tgt ? tgt.key : "";
@@ -8147,20 +8256,13 @@ class LibreveeLightCard extends HTMLElement {
     a.last = -1;
     this._animFrame(0);
     if (a.data.frames.length < 2 || this._reduced) return;
-    if (!this._io && typeof IntersectionObserver === "function") {
-      this._io = new IntersectionObserver((es) => {
-        a.vis = es[es.length - 1].isIntersecting;
-        if (a.vis) this._animLoop();
-        else this._animHalt();
-      });
-      this._io.observe(this._r.stage);
-    }
+    this._observeStage();
     this._animLoop();
   }
 
   _animLoop() {
     const a = this._anim;
-    if (a.raf || !a.data || !a.vis || this._reduced || a.data.frames.length < 2) return;
+    if (a.raf || !a.data || this._vis === false || this._reduced || a.data.frames.length < 2) return;
     let lastT = 0;
     const step = (t) => {
       a.raf = requestAnimationFrame(step);
@@ -8428,6 +8530,12 @@ class LibreveeLightCard extends HTMLElement {
     if (opening || was !== key) r.wsBody.scrollTop = 0;
     this._scanRails();
     if (key === "scenes") this._afterExplore();
+  }
+
+  // Closing because the card goes away. Our history entry is taken back only while it is still the
+  // current one: after Home Assistant has navigated, going back would undo that navigation.
+  _dropWs() {
+    if (this._ws.open) this._closeWs(history.state?.llWs !== this._ws.tok);
   }
 
   // Closing from the UI closes the dialog first, then drops our history entries in one step so the
@@ -8908,15 +9016,21 @@ class LibreveeLightCard extends HTMLElement {
         }
         const { kind, name } = sheet;
         this._closeSheet();
-        this._lookCommand("rename_look", { name, new_name: next, kind: kind === "diy" ? "diy" : "snapshot" }, `Renamed to “${next}”`);
-        if (this._editing && this._editing.name === name) this._editing.name = next;
+        this._lookCommand("rename_look", { name, new_name: next, kind: kind === "diy" ? "diy" : "snapshot" }, `Renamed to “${next}”`).then((ok) => {
+          if (!ok || this._editing?.name !== name) return;
+          this._editing.name = next;
+          this._updateSave();
+        });
         break;
       }
       case "look-delete-do": {
         const { kind, name } = sheet;
         this._closeSheet();
-        if (this._editing && this._editing.name === name) this._editing = null;
-        this._lookCommand("delete_look", { name, kind: kind === "diy" ? "diy" : "snapshot" }, `Deleted “${name}”`);
+        this._lookCommand("delete_look", { name, kind: kind === "diy" ? "diy" : "snapshot" }, `Deleted “${name}”`).then((ok) => {
+          if (!ok || this._editing?.name !== name) return;
+          this._editing = null;
+          this._updateSave();
+        });
         break;
       }
       case "sheet-close":
@@ -9078,7 +9192,8 @@ class LibreveeLightCardEditor extends HTMLElement {
     }
     const set = (k, v) => {
       const el = this.querySelector(`[data-k="${k}"]`);
-      if (el && el !== this.ownerDocument.activeElement && el.value !== v) el.value = v;
+      // The editor sits inside Home Assistant's shadow roots, where the document only sees the outermost host.
+      if (el && el !== this.getRootNode().activeElement && el.value !== v) el.value = v;
     };
     set("entity", this._config.entity || "");
     set("name", this._config.name || "");

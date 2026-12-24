@@ -10,7 +10,7 @@
  * "On today", toggle tiles (swing, night light, child lock, timer) and one settings sheet.
  */
 
-const CARD_VERSION = "1.1.0";
+const CARD_VERSION = "1.2.0";
 
 // [domain, suffix]: the entity is `<domain>.<heater>_<suffix>`. Suffix "$" means the entity that
 // carries the heater's own name (`climate.space_heater`, `switch.govee_h7131`). Names come from
@@ -2537,6 +2537,8 @@ class LibreveeHeaterCard extends HTMLElement {
     this._built = false;
     this._map = {};
     this._mapKey = null;
+    this._countedAt = 0;
+    this._stepStops = [];
     this._entitiesRef = null;
     this._refEids = "";
     this._refs = null;
@@ -2549,7 +2551,7 @@ class LibreveeHeaterCard extends HTMLElement {
     this._briCommitTimer = null;
     this._customCommitTimer = null;
     this._pendingCustomPayload = null;
-    this._powerLockUntil = 0;
+    this._live = {};
     this._lastHeatMode = "";
     this._nlHexMemo = "#f97316";
     this._nlCustomMemo = { ...CUSTOM_NIGHT_LIGHT_DEFAULT, colors: [...CUSTOM_NIGHT_LIGHT_DEFAULT.colors] };
@@ -2620,16 +2622,21 @@ class LibreveeHeaterCard extends HTMLElement {
       });
       this._io.observe(this);
     }
+    // Back on the page: paint what happened meanwhile and give optimistic values their timer back.
+    if (this._hass) {
+      this._schedulePendingSweep();
+      this._render(true);
+    }
   }
 
   disconnectedCallback() {
     // Do not lose the user's last tap: send what is waiting, then stop every timer.
+    for (const stop of this._stepStops) stop();
     if (this._tempCommitTimer) this._commitTemp();
     if (this._briCommitTimer) this._commitBrightness();
     if (this._customCommitTimer) this._commitCustomNightLight();
     window.clearTimeout(this._pendingTimer);
     this._pendingTimer = null;
-    this._stopRepeat?.();
     this._io?.disconnect();
     this._io = null;
     if (this._els?.dialog?.open) this._els.dialog.close();
@@ -2665,6 +2672,14 @@ class LibreveeHeaterCard extends HTMLElement {
     if (key) delete this._pending[key];
     else this._pending = {};
     this._schedulePendingSweep();
+  }
+
+  // What was last asked for, until the entity moves to it. A match without a move can be the state from
+  // before two quick taps (off, then on), so it does not count.
+  _asked(key, live) {
+    if (live !== this._live[key] && this._getPending(key) === live) this._clearPending(key);
+    this._live[key] = live;
+    return this._getPending(key) ?? live;
   }
 
   _schedulePendingSweep() {
@@ -2897,6 +2912,9 @@ class LibreveeHeaterCard extends HTMLElement {
     e.powerSw.addEventListener("click", () => this._togglePower());
     this._bindStep(e.stepDown, -1);
     this._bindStep(e.stepUp, 1);
+    // Bound once: with reduced motion (or off screen) the animations never end, so a listener per change piled up.
+    for (const el of [e.roomNum, e.stepVal]) el.addEventListener("animationend", () => el.classList.remove("lv-tick"));
+    e.dot.addEventListener("animationend", () => (e.dot.dataset.pulse = "0"));
     e.runBtns.forEach((btn) => btn.addEventListener("click", () => this._setRunMode(RUN_MODES.find((x) => x.toLowerCase() === btn.dataset.run))));
     e.levelBtns.forEach((btn) => btn.addEventListener("click", () => this._selectMode(btn.dataset.mode)));
     [e.run, e.level].forEach((bar) => bar.addEventListener("keydown", (ev) => this._segKeys(ev)));
@@ -2963,7 +2981,7 @@ class LibreveeHeaterCard extends HTMLElement {
         }
       }
     };
-    this._stopRepeat = stop;
+    this._stepStops.push(stop);
     btn.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0 || btn.disabled) return;
       stop();
@@ -3058,11 +3076,7 @@ class LibreveeHeaterCard extends HTMLElement {
       let runMode = isUsableState(sel)
         ? RUN_MODES.find((k) => k.toLowerCase() === String(sel.state).toLowerCase()) || ""
         : "";
-      const pendRun = this._getPending("run");
-      if (pendRun !== null) {
-        if (pendRun === runMode) this._clearPending("run");
-        else runMode = pendRun;
-      }
+      runMode = this._asked("run", runMode);
       const today = th.onToday ? states[th.onToday] : null;
       link = {
         ok,
@@ -3224,6 +3238,7 @@ class LibreveeHeaterCard extends HTMLElement {
       empty,
       online,
       powerOn,
+      powerWanted: this._asked("power", powerOn),
       cooldown,
       hvacMode,
       activeMode,
@@ -3348,11 +3363,11 @@ class LibreveeHeaterCard extends HTMLElement {
   _togglePower() {
     const m = this._lastModel;
     if (!this._hass || !m || m.empty || !m.online) return;
-    const now = Date.now();
-    if (now < this._powerLockUntil) return;
-    const { climate, powerSw, powerOn } = m;
+    // Toggles from what was last asked for: the heater may not have confirmed the previous tap yet.
+    const { climate, powerSw, powerWanted: powerOn } = m;
     if (!powerOn && m.inhibited) return;
-    this._powerLockUntil = now + 900;
+    this._setPending("power", !powerOn, 5000);
+    this._render(true);
     if (climate) {
       const modes = (climate.attributes?.hvac_modes || []).map((x) => String(x).toLowerCase());
       if (powerOn) {
@@ -3391,11 +3406,7 @@ class LibreveeHeaterCard extends HTMLElement {
     this._setPending("run", mode, 5000);
     this._render(true);
     this._call("input_select", "select_option", { entity_id: link.sel.entity_id, option });
-    if (mode === "On" && !m.powerOn) this._togglePower();
-    if (mode === "Off" && m.powerOn) {
-      this._powerLockUntil = 0;
-      this._togglePower();
-    }
+    if ((mode === "On" && !m.powerWanted) || (mode === "Off" && m.powerWanted)) this._togglePower();
   }
 
   _stepTarget(dir) {
@@ -3438,7 +3449,7 @@ class LibreveeHeaterCard extends HTMLElement {
     if (m.powerOn && m.activeMode === modeKey) return;
     // A thermostat decides when the heater runs; a level is only chosen while it is running
     // (setting one powers the heater on, which would override Auto, Off or a cool-down).
-    if (m.link && !m.powerOn) return;
+    if (m.link && !m.powerWanted) return;
 
     const { climate } = m;
     const eid = climate.entity_id;
@@ -4304,14 +4315,20 @@ class LibreveeHeaterCard extends HTMLElement {
     if (!hass) return;
     this._buildDom();
 
-    // Find the heater's entities again only when entities came or went (not on every state change).
+    // Find the heater's entities again only when entities came or went (not on every state change). Home
+    // Assistant sets hass many times a second and counting every entity in the house is not free, so with
+    // the registry unchanged and the heater present the count is taken at most once a second.
     const states = hass.states || {};
-    const key = String(Object.keys(states).length);
-    if (this._mapKey !== key || this._entitiesRef !== hass.entities) {
-      this._mapKey = key;
-      this._entitiesRef = hass.entities;
-      const primary = pickPrimary(hass, this._config);
-      this._map = resolveHeaterEntities(hass, this._config, primary);
+    const now = Date.now();
+    if (this._mapKey === null || this._entitiesRef !== hass.entities || !states[this._map.primary] || now - this._countedAt >= 1000) {
+      this._countedAt = now;
+      const key = String(Object.keys(states).length);
+      if (this._mapKey !== key || this._entitiesRef !== hass.entities) {
+        this._mapKey = key;
+        this._entitiesRef = hass.entities;
+        const primary = pickPrimary(hass, this._config);
+        this._map = resolveHeaterEntities(hass, this._config, primary);
+      }
     }
 
     // Nothing the card shows changed? Leave the DOM alone (keeps focus, drags and animations intact).
@@ -4451,7 +4468,6 @@ class LibreveeHeaterCard extends HTMLElement {
         e.dot.dataset.pulse = "0";
         void e.dot.offsetWidth;
         e.dot.dataset.pulse = "1";
-        e.dot.addEventListener("animationend", () => (e.dot.dataset.pulse = "0"), { once: true });
       }
     }
     setText(e.status, st.text);
@@ -4471,14 +4487,16 @@ class LibreveeHeaterCard extends HTMLElement {
       this._paintSeg(e.run, e.runThumb, e.runBtns, sel, runOn === "Off" ? "neutral" : "ember", { dim: !link.ok });
       e.run.style.setProperty("--n", "3");
     } else {
-      e.power.dataset.on = String(m.powerOn);
-      setAttr(e.powerSw, "aria-checked", m.powerOn);
-      e.powerSw.disabled = !m.online || m.empty || (!m.powerOn && m.inhibited);
+      // The switch shows what was last asked for, so the next tap undoes what the user sees.
+      const on = m.powerWanted;
+      e.power.dataset.on = String(on);
+      setAttr(e.powerSw, "aria-checked", on);
+      e.powerSw.disabled = !m.online || m.empty || (!on && m.inhibited);
       setText(
         e.powerSub,
-        m.cooldown
+        m.cooldown && !on
           ? "Cooling down"
-          : !m.powerOn
+          : !on
             ? "Off"
             : m.activity === "fan"
               ? "Fan only"
@@ -4486,7 +4504,7 @@ class LibreveeHeaterCard extends HTMLElement {
                 ? "Holding"
                 : "Heating"
       );
-      e.powerSw.title = m.powerOn ? "Turn off" : m.inhibited ? "Blocked by a safety fault" : "Turn on";
+      e.powerSw.title = on ? "Turn off" : m.inhibited ? "Blocked by a safety fault" : "Turn on";
     }
 
     // Keep-room-at stepper
@@ -4570,7 +4588,6 @@ class LibreveeHeaterCard extends HTMLElement {
     el.classList.remove("lv-tick");
     void el.offsetWidth;
     el.classList.add("lv-tick");
-    el.addEventListener("animationend", () => el.classList.remove("lv-tick"), { once: true });
   }
 }
 
@@ -4753,7 +4770,9 @@ class LibreveeHeaterCardEditor extends HTMLElement {
     fillSelect(entitySel, options, "Auto-detect heater", currentEntity);
 
     const nameInp = this.querySelector('[data-k="name"]');
-    if (document.activeElement !== nameInp) nameInp.value = this._config?.name || "";
+    // The editor sits inside Home Assistant's shadow roots, where the document only sees the outermost host.
+    const focused = this.getRootNode().activeElement;
+    if (focused !== nameInp) nameInp.value = this._config?.name || "";
     this.querySelector('[data-k="finish"]').value = this._config?.finish || "white";
 
     // Room sensor (a heater setting, saved right away)
@@ -4778,7 +4797,7 @@ class LibreveeHeaterCardEditor extends HTMLElement {
     fillSelect(this.querySelector('[data-th="target"]'), ofDomain(["input_number"], d.target), "None", d.target || "");
     fillSelect(this.querySelector('[data-th="on_today"]'), ofDomain(["sensor", "input_number"], d.on_today), "None", d.on_today || "");
     this.querySelectorAll("[data-th-num]").forEach((el) => {
-      if (document.activeElement === el) return;
+      if (focused === el) return;
       const v = d[el.dataset.thNum];
       el.value = v === undefined || v === null ? "" : String(v);
     });
@@ -4787,7 +4806,7 @@ class LibreveeHeaterCardEditor extends HTMLElement {
 
     for (const f of OVERRIDE_FIELDS) {
       const inp = this.querySelector(`[data-override="${f.configKey}"]`);
-      if (inp && document.activeElement !== inp) inp.value = this._config?.entities?.[f.configKey] || "";
+      if (inp && focused !== inp) inp.value = this._config?.entities?.[f.configKey] || "";
       const dl = this.querySelector(`#lv-list-${f.configKey}`);
       if (dl && !dl.dataset.filled && allIds.length > 0) {
         dl.dataset.filled = "1";

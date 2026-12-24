@@ -777,6 +777,44 @@ for (const theme of ["glass", "light", "dark", "contrast"]) {
 }
 
 // ------------------------------------------------------------------------------------------------ console errors
+// Two taps before the heater has confirmed the first: both commands go out and the heater ends as last asked.
+const twice = async (query, first, second) => {
+  await open(query); await mark();
+  await ev(`(() => { QA.q(${JSON.stringify(first)}).click(); QA.q(${JSON.stringify(second)}).click(); })()`);
+  const c = await calls(700);
+  const power = c.filter((x) => /^climate\.|^switch\./.test(x.text)).map((x) => (/turn_off|"hvac_mode":"off"/.test(`${x.text} ${x.extra}`) ? "off" : "on"));
+  return { power: power.join(), on: await ev("LibreveeHarness.cards[0]._lastModel.powerOn"), shown: await attr(".lv-power-sw", "aria-checked") };
+};
+item("run mode: the last of two quick taps wins, in both directions", async () => {
+  const a = await twice(GL, '[data-run="off"]', '[data-run="on"]');
+  const b = await twice("theme=glass&heater=esphome&link=1&state=off&runmode=Auto", '[data-run="on"]', '[data-run="off"]');
+  return [a.power === "off,on" && a.on === true && b.power === "on,off" && b.on === false, `Off,On: ${a.power} on=${a.on} ; On,Off: ${b.power} on=${b.on}`];
+});
+item("power row: the last of two quick taps wins, in both directions", async () => {
+  const a = await twice("theme=glass&heater=esphome&link=0&state=heating", ".lv-power-sw", ".lv-power-sw");
+  const b = await twice("theme=glass&heater=esphome&link=0&state=off", ".lv-power-sw", ".lv-power-sw");
+  return [a.power === "off,on" && a.on && a.shown === "true" && b.power === "on,off" && !b.on && b.shown === "false", `from on: ${a.power} on=${a.on} shown=${a.shown} ; from off: ${b.power} on=${b.on} shown=${b.shown}`];
+});
+item("leaving the page while holding the stepper stops the repeat and sends the value once", async () => {
+  await open(GL); await mark();
+  // A finger on iOS does not focus the button, so no blur ends the hold when the card goes: press without focus.
+  await ev("QA.q('.lv-step-down').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }))"); await sleep(700);
+  await J("window.__c = LibreveeHarness.cards[0]; __c.remove();");
+  const shown = "parseFloat(__c._pending.temp?.value ?? __c.shadowRoot.querySelector('.lv-stepper-val').textContent)";
+  const a = await ev(shown);
+  await sleep(700);
+  const b = await ev(shown);
+  const timers = await ev("Boolean(__c._stepHeld)");
+  const c = await calls(200); const sets = c.filter((x) => x.text === "input_number.set_value").length;
+  return [a === b && !timers && sets === 1, `value ${a} -> ${b} after removal, still held ${timers}, set_value calls ${sets}`];
+});
+item("visual editor: typed text survives state changes inside Home Assistant's shadow roots", async () => {
+  await open(`${GL}&editor=1`);
+  const v = await J(`const H = LibreveeHarness, host = document.createElement("div"); host.attachShadow({ mode: "open" }); document.body.appendChild(host);
+    host.shadowRoot.appendChild(H.editor);
+    const i = H.editor.querySelector('[data-k="name"]'); i.focus(); i.value = "Den"; H.editor.hass = { ...H.hass }; return i.value;`);
+  return [v === "Den", `name field: "${v}"`];
+});
 item("zero console errors across a full interaction run", async () => {
   await open(GL);
   await click(".lv-gear"); await sleep(300); await key("Escape"); await sleep(400);
