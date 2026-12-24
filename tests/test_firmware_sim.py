@@ -35,6 +35,8 @@ STUBBED_HEADERS = (
     "components/text_sensor/text_sensor.h",
     "components/event/event.h",
     "components/api/api_server.h",
+    "components/light/light_state.h",
+    "components/network/util.h",
 )
 
 

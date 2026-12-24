@@ -59,6 +59,10 @@ struct Mcu {
   bool temp_valid{true};
   float temp_c{20.0f};
   uint16_t target_f100{0};
+  uint8_t func{0};             // F2[3]: 0x20 display sleep, 0x10 panel lit for a moment by a touch
+  uint32_t awake_until{0};
+  uint8_t wifi_led{0};         // what the Wi-Fi LED shows: 0 off, 1 blinking, 2 on
+  int bad_wifi_led{0};         // values the MCU does not know; it leaves the LED as it is
 
   int off_while_off{0};      // 01 00 received while already off (restarts fan cooldown)
   int heat_during_fault{0};  // heat-producing command received while a fault is flagged
@@ -71,17 +75,33 @@ struct Mcu {
     return out;
   }
 
-  std::vector<uint8_t> status(uint8_t cmd) const {
+  std::vector<uint8_t> status(uint8_t cmd, bool key = false, bool light_key = false) const {
     const uint16_t raw = this->temp_valid ? c_to_f100(this->temp_c) : 0xFFFF;
-    return this->frame(cmd, {static_cast<uint8_t>(this->running ? 1 : 0), this->mode, this->gear, 0, 0, 0, 0, 0, 0,
-                             static_cast<uint8_t>(raw >> 8), static_cast<uint8_t>(raw & 0xFF), 0x05, 0xA0,
-                             this->warn});
+    return this->frame(cmd, {static_cast<uint8_t>(this->running ? 1 : 0), this->mode, this->gear, this->func,
+                             static_cast<uint8_t>(light_key ? 1 : 0), 0, 0, 0, 0, static_cast<uint8_t>(raw >> 8),
+                             static_cast<uint8_t>(raw & 0xFF), 0x05, 0xA0,
+                             static_cast<uint8_t>(this->warn | (key ? WARN_PANEL_INTERACTION : 0))});
+  }
+
+  // A touched key (hardware, 2026-12-24): one status push with the key flag, also when the key is
+  // held for seconds, and nothing when it is let go. In display sleep the touch only lights the
+  // panel for 15 s; the key itself does nothing.
+  std::vector<uint8_t> touch(bool light_key) {
+    if ((this->func & FUNC_DISPLAY_SLEEP) != 0) {
+      this->func |= FUNC_DISPLAY_TEMP_AWAKE;
+      this->awake_until = sim_now_ms + 15000;
+      light_key = false;
+    }
+    return this->status(CMD_STATUS_PUSH, true, light_key);
   }
 
   void tick() {
     if (this->starting && sim_now_ms - this->start_requested_at >= this->power_on_lag_ms) {
       this->starting = false;
       this->running = true;
+    }
+    if ((this->func & FUNC_DISPLAY_TEMP_AWAKE) != 0 && sim_now_ms >= this->awake_until) {
+      this->func &= static_cast<uint8_t>(~FUNC_DISPLAY_TEMP_AWAKE);
     }
   }
 
@@ -157,6 +177,17 @@ struct Mcu {
       case CMD_TARGET_TEMP:
         this->target_f100 = static_cast<uint16_t>((f.data[0] << 8) | f.data[1]);
         return {};
+      case CMD_WIFI_LED:
+        if (arg <= 2) {
+          this->wifi_led = arg;
+        } else {
+          this->bad_wifi_led++;
+        }
+        return {};
+      case CMD_DISPLAY_SLEEP:
+        this->func = arg != 0 ? static_cast<uint8_t>(this->func | FUNC_DISPLAY_SLEEP)
+                              : static_cast<uint8_t>(this->func & ~(FUNC_DISPLAY_SLEEP | FUNC_DISPLAY_TEMP_AWAKE));
+        return this->frame(CMD_DISPLAY_SLEEP, {arg});
       default:
         return {};
     }
@@ -176,6 +207,7 @@ struct Sim {
 
   explicit Sim(bool with_ext = false) {
     api::global_api_server->connected = true;
+    network::sim_connected = true;
     this->climate.set_parent(&this->hub);
     this->hub.set_climate(&this->climate);
     if (with_ext) {
@@ -255,6 +287,7 @@ struct Sim {
     CHECK(this->count(CMD_TARGET_TEMP) == 0);
     CHECK(this->mcu.heat_during_fault == 0);
     CHECK(this->mcu.zero_len_f2 == 0);
+    CHECK(this->mcu.bad_wifi_led == 0);
     if (!this->blind_off_expected) {
       CHECK(this->mcu.off_while_off == 0);
     }
@@ -1998,6 +2031,184 @@ static void print_latency(const char *name, Act act) {
   std::printf("  (never within 6 s: %d)\n", never);
 }
 
+// ---------------------------------------------------------------------------
+// Panel: Wi-Fi LED, light button, night mode
+// ---------------------------------------------------------------------------
+
+static void test_wifi_led() {
+  g_test = "the Wi-Fi LED is on while connected, blinks on a connection fault and survives a lost frame";
+  Sim s;
+  s.boot();
+  s.step(3000);
+  CHECK(s.mcu.wifi_led == 2);
+  network::sim_connected = false;
+  s.step(1000);
+  CHECK(s.mcu.wifi_led == 1);
+  network::sim_connected = true;
+  s.step(1000);
+  CHECK(s.mcu.wifi_led == 2);
+
+  // Home Assistant restarting is not a fault; staying away is.
+  api::global_api_server->connected = false;
+  s.step(50000);
+  CHECK(s.mcu.wifi_led == 2);
+  s.step(12000);
+  CHECK(s.mcu.wifi_led == 1);
+  api::global_api_server->connected = true;
+  s.step(1000);
+  CHECK(s.mcu.wifi_led == 2);
+
+  s.mcu.wifi_led = 0;  // the MCU lost it (restart, line noise)
+  s.step(31000);
+  CHECK(s.mcu.wifi_led == 2);
+  s.mcu.wifi_led = 0;  // ... or cleared its panel when it was switched on
+  s.hub.set_power(true);
+  s.step(2000);
+  CHECK(s.mcu.running && s.mcu.wifi_led == 2);
+  s.finish();
+
+  Sim alone;  // never had a Home Assistant: the Wi-Fi alone counts
+  api::global_api_server->connected = false;
+  alone.boot();
+  alone.step(120000);
+  CHECK(alone.mcu.wifi_led == 2);
+  alone.finish();
+}
+
+// The heater with the night light and light button of esphome/librevee-h7131.yaml.
+struct PanelSim : Sim {
+  light::LightState light;
+  LibreveeH7131Event button;
+  LibreveeH7131Switch night_switch;
+  static constexpr uint32_t WARM = 0xFF8000;
+  static constexpr uint32_t BLUE = 0x0000FF;
+
+  PanelSim() {
+    this->light.effects = {"Custom", "Candle", "Rainbow"};
+    this->light.remote_values.on = true;
+    this->light.remote_values.brightness = 0.22f;
+    this->hub.set_night_light(&this->light);
+    this->hub.set_light_button_event(&this->button);
+    this->hub.set_display_sleep_switch(&this->night_switch);
+    this->hub.add_light_button_look(WARM, nullptr);
+    this->hub.add_light_button_look(BLUE, nullptr);
+    this->hub.add_light_button_look(WARM, "Candle");
+    this->hub.add_light_button_look(0, "Gone");  // not among this light's effects: skipped
+    this->hub.add_light_button_look(0, "Rainbow");
+    this->boot();
+    this->step(3000);
+  }
+  void touch(bool light_key, uint32_t then_ms) {
+    this->push(this->mcu.touch(light_key));
+    this->step(then_ms);
+  }
+  void presses(int count) {
+    for (int i = 0; i < count; i++) {
+      this->touch(true, i + 1 < count ? 220 : 1500);
+    }
+  }
+  bool shows(uint32_t rgb, const char *effect) const {
+    const light::LightColorValues &v = this->light.remote_values;
+    const auto near = [](float a, uint32_t b) { return std::fabs(a * 255.0f - static_cast<float>(b)) < 1.0f; };
+    return v.on && this->light.get_effect_name() == effect &&
+           (rgb == 0 || (near(v.red * v.color_brightness, rgb >> 16) && near(v.green * v.color_brightness, (rgb >> 8) & 0xFF) &&
+                         near(v.blue * v.color_brightness, rgb & 0xFF)));
+  }
+  bool dark() const { return !this->light.remote_values.on && this->mcu.wifi_led == 0 && (this->mcu.func & 0x30) == 0x20; }
+};
+
+static void test_light_button_single() {
+  g_test = "every press of the light button counts, however soon the next one follows";
+  PanelSim s;
+  // The MCU sends no 'released' frame, so nothing separates these but the presses themselves.
+  for (int i = 0; i < 6; i++) {
+    s.touch(true, 900);
+    CHECK(s.light.remote_values.on == (i % 2 != 0));
+  }
+  CHECK(s.button.fired == std::vector<std::string>(6, "pressed"));
+  s.touch(false, 900);  // another key does not touch the light
+  CHECK(s.button.fired.size() == 6 && s.light.remote_values.on);
+  s.finish();
+}
+
+static void test_light_button_double() {
+  g_test = "a double press shows the next look: colours, then effects, then the first again";
+  PanelSim s;
+  s.presses(2);
+  CHECK(s.shows(PanelSim::WARM, "None"));
+  s.presses(2);
+  CHECK(s.shows(PanelSim::BLUE, "None"));
+  s.presses(2);
+  CHECK(s.shows(PanelSim::WARM, "Candle"));
+  s.presses(1);
+  CHECK(!s.light.remote_values.on);
+  s.presses(1);
+  CHECK(s.shows(PanelSim::WARM, "Candle"));  // off and on again keeps the look
+  s.presses(1);
+  s.presses(2);  // from off: on with the next look
+  CHECK(s.shows(0, "Rainbow"));
+  s.presses(2);
+  CHECK(s.shows(PanelSim::WARM, "None"));
+  CHECK(std::fabs(s.light.remote_values.brightness - 0.22f) < 0.001f);  // the brightness is never touched
+  s.light.make_call().set_state(true).set_effect("Candle").perform();  // chosen in Home Assistant
+  s.presses(2);
+  CHECK(s.shows(0, "Rainbow"));
+  s.finish();
+}
+
+static void test_light_button_night_mode() {
+  g_test = "three presses darken everything, any key brings it back as it was";
+  PanelSim s;
+  s.light.make_call().set_state(true).set_rgb(1.0f, 0.5f, 0.0f).set_effect("Candle").perform();
+  s.presses(3);
+  CHECK(s.dark());
+  CHECK((s.button.fired == std::vector<std::string>{"pressed", "double_pressed", "triple_pressed"}));
+  s.step(60000);
+  CHECK(s.dark());
+  CHECK(s.count(CMD_DISPLAY_SLEEP) == 1);
+
+  const uint8_t mode = s.mcu.mode;
+  s.touch(false, 1500);
+  CHECK((s.mcu.func & 0x30) == 0 && s.mcu.wifi_led == 2);
+  CHECK(s.shows(PanelSim::WARM, "Candle"));  // not the look the second press had passed through
+  CHECK(s.mcu.mode == mode);
+  s.step(60000);
+  CHECK(s.mcu.wifi_led == 2 && !s.hub.is_display_sleep());  // stays that way until it is started again
+
+  // The light button ends it too, and that press does nothing else.
+  s.presses(3);
+  CHECK(s.dark());
+  s.step(5000);
+  s.touch(true, 1500);
+  CHECK(!s.hub.is_display_sleep() && s.shows(PanelSim::WARM, "Candle"));
+  CHECK(s.button.fired.size() == 6);
+  s.finish();
+}
+
+static void test_night_mode_from_home_assistant() {
+  g_test = "night mode from Home Assistant: a light that was off stays off, one set meanwhile is left alone";
+  PanelSim s;
+  s.light.turn_off().perform();
+  s.hub.set_display_sleep(true);
+  s.step(2000);
+  CHECK(s.dark());
+  s.hub.set_display_sleep(false);
+  s.step(2000);
+  CHECK(!s.light.remote_values.on && s.mcu.wifi_led == 2);
+
+  s.light.turn_on().perform();
+  s.hub.set_display_sleep(true);
+  s.step(2000);
+  CHECK(s.dark());
+  s.light.turn_on().set_rgb(0.0f, 0.0f, 1.0f).perform();  // asked for in the dark
+  s.step(2000);
+  CHECK(s.light.remote_values.on && s.hub.is_display_sleep());
+  s.light.turn_off().perform();
+  s.touch(false, 2000);
+  CHECK(!s.hub.is_display_sleep() && !s.light.remote_values.on);
+  s.finish();
+}
+
 static void latency_report() {
   std::printf("latency in ms after the climate call, min/median/max over 39 phases of the poll cycle\n");
   print_latency("power on", Act::POWER_ON);
@@ -2081,6 +2292,11 @@ int main(int argc, char **argv) {
   test_fan_only_start_never_heats();
   test_manual_start_clears_old_gear();
   test_target_temp_never_transmitted();
+  test_wifi_led();
+  test_light_button_single();
+  test_light_button_double();
+  test_light_button_night_mode();
+  test_night_mode_from_home_assistant();
   test_night_light_custom_engine();
   test_heater_glow_states();
   test_night_light_ddp_receiver();

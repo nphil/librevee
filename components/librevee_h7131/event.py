@@ -43,6 +43,8 @@ async def to_code(config):
         cg.add(parent.set_panel_interaction_event(var))
 
     if CONF_LIGHT_BUTTON in config:
-        var = await event.new_event(config[CONF_LIGHT_BUTTON], event_types=["pressed"])
+        var = await event.new_event(
+            config[CONF_LIGHT_BUTTON], event_types=["pressed", "double_pressed", "triple_pressed"]
+        )
         await cg.register_component(var, config[CONF_LIGHT_BUTTON])
         cg.add(parent.set_light_button_event(var))

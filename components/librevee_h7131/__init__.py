@@ -7,7 +7,7 @@ import re
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import light, socket, uart
-from esphome.const import CONF_ID, CONF_PORT
+from esphome.const import CONF_COLOR, CONF_EFFECT, CONF_ID, CONF_PORT
 from esphome.core import TimePeriod
 
 CODEOWNERS = ["@nphil"]
@@ -35,6 +35,7 @@ CONF_AUTO_RESPONSE_PROFILE = "auto_response_profile"
 CONF_AUTO_HYSTERESIS = "auto_hysteresis"
 CONF_AUTO_STAGE_HOLD = "auto_stage_hold"
 CONF_NIGHT_LIGHT_ID = "night_light_id"
+CONF_LIGHT_BUTTON_LOOKS = "light_button_looks"
 CONF_DDP = "ddp"
 CONF_DDP_PORT = "ddp_port"
 CONF_DDP_LEASE = "ddp_lease"
@@ -74,9 +75,28 @@ FLASH_BACKUP_SCHEMA = cv.Schema(
 )
 
 
+def _validate_color(value):
+    value = cv.string_strict(value)
+    if re.fullmatch(r"#[0-9A-Fa-f]{6}", value) is None or int(value[1:], 16) == 0:
+        raise cv.Invalid('color must look like "#FF9329" (and not be black)')
+    return int(value[1:], 16)
+
+
+LIGHT_LOOK_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.Optional(CONF_COLOR): _validate_color,
+            cv.Optional(CONF_EFFECT): cv.string_strict,
+        }
+    ),
+    cv.has_at_least_one_key(CONF_COLOR, CONF_EFFECT),
+)
+
+
 def _check_options(config):
-    if config[CONF_DDP] and CONF_NIGHT_LIGHT_ID not in config:
-        raise cv.Invalid(f"{CONF_DDP}: true requires {CONF_NIGHT_LIGHT_ID} to be configured")
+    for key, used in ((CONF_DDP, config[CONF_DDP]), (CONF_LIGHT_BUTTON_LOOKS, config.get(CONF_LIGHT_BUTTON_LOOKS))):
+        if used and CONF_NIGHT_LIGHT_ID not in config:
+            raise cv.Invalid(f"{key} requires {CONF_NIGHT_LIGHT_ID} to be configured")
     return config
 
 
@@ -112,6 +132,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_AUTO_HYSTERESIS, default=0.5): cv.float_range(min=0.1, max=3.0),
             cv.Optional(CONF_AUTO_STAGE_HOLD, default="30s"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_NIGHT_LIGHT_ID): cv.use_id(light.LightState),
+            # Gives the heater's light button its functions; see esphome/librevee-h7131.yaml.
+            cv.Optional(CONF_LIGHT_BUTTON_LOOKS): cv.ensure_list(LIGHT_LOOK_SCHEMA),
             cv.Optional(CONF_DDP, default=False): cv.boolean,
             cv.Optional(CONF_DDP_PORT, default=4048): cv.port,
             cv.Optional(CONF_DDP_LEASE, default="2500ms"): cv.All(
@@ -154,6 +176,8 @@ async def to_code(config):
     if CONF_NIGHT_LIGHT_ID in config:
         nl = await cg.get_variable(config[CONF_NIGHT_LIGHT_ID])
         cg.add(var.set_night_light(nl))
+    for look in config.get(CONF_LIGHT_BUTTON_LOOKS, []):
+        cg.add(var.add_light_button_look(look.get(CONF_COLOR, 0), look.get(CONF_EFFECT, cg.nullptr)))
 
     cg.add(var.set_ddp_enabled(config[CONF_DDP]))
     cg.add(var.set_ddp_port(config[CONF_DDP_PORT]))

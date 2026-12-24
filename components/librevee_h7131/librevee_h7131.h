@@ -89,7 +89,7 @@ static constexpr uint8_t CMD_TEMP_POLL = 0x16;       // TX 0B, RX 2B BE16: °F *
 static constexpr uint8_t CMD_HEARTBEAT = 0xF0;       // 1B: rolling heartbeat
 static constexpr uint8_t CMD_STATUS_POLL = 0xF1;     // TX 0B, RX 14B status
 static constexpr uint8_t CMD_STATUS_PUSH = 0xF2;     // RX 14B push, TX 0B ACK
-static constexpr uint8_t CMD_WIFI_LED = 0xF3;        // 1B: Wi-Fi LED state (0..4)
+static constexpr uint8_t CMD_WIFI_LED = 0xF3;        // 1B: Wi-Fi LED, 0=off, 1=blinking, 2=on
 static constexpr uint8_t CMD_MCU_VERSION = 0xF7;     // TX 1B (0x01=SW), RX 4B [sub,maj,min,pat]
 
 // H7131 MCU operating modes (CMD_MODE / F2[1])
@@ -135,11 +135,20 @@ static constexpr uint32_t EXT_SENSOR_FROZEN_MS = 30 * 60 * 1000;
 // this long, they hand over to Auto; see service_unwatched_heat_().
 static constexpr uint32_t UNWATCHED_HEAT_MS = 10 * 60 * 1000;
 
-// Wi-Fi LED states for CMD_WIFI_LED (0xF3)
+// Wi-Fi LED states for CMD_WIFI_LED (0xF3). The stock firmware refuses to send anything else.
 static constexpr uint8_t WIFI_LED_OFF = 0x00;
-static constexpr uint8_t WIFI_LED_FAST_BLINK = 0x01;
-static constexpr uint8_t WIFI_LED_SLOW_BLINK = 0x02;
-static constexpr uint8_t WIFI_LED_SOLID_ON = 0x03;
+static constexpr uint8_t WIFI_LED_BLINK = 0x01;
+static constexpr uint8_t WIFI_LED_ON = 0x02;
+// The MCU does not answer this frame, so it is repeated in case one got lost.
+static constexpr uint32_t WIFI_LED_REFRESH_MS = 30 * 1000;
+// Home Assistant was connected and has been gone this long: a connection fault, the LED blinks.
+static constexpr uint32_t WIFI_LED_HA_LOST_MS = 60 * 1000;
+
+// The MCU reports a key press with one F2 frame, at most one every ~220 ms, and neither a held key
+// nor its release. Light button presses closer together than this count as double or triple presses.
+static constexpr uint32_t MULTI_PRESS_MS = 700;
+// Key reports this soon after night mode began still belong to the presses that started it.
+static constexpr uint32_t NIGHT_MODE_GUARD_MS = 1000;
 
 enum AutoResponseProfile : uint8_t {
   AUTO_PROFILE_GENTLE = 0,
@@ -223,10 +232,7 @@ class LibreveeH7131ShutdownTimerNumber : public number::Number, public Component
 #endif
 
 #ifdef USE_EVENT
-class LibreveeH7131Event : public event::Event, public Component {
- public:
-  void fire_pressed() { this->trigger("pressed"); }
-};
+class LibreveeH7131Event : public event::Event, public Component {};
 #endif
 
 #ifdef USE_BUTTON
@@ -262,6 +268,8 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
 #ifdef USE_LIGHT
   void set_night_light(light::LightState *light) { this->night_light_ = light; }
 #endif
+  // rgb 0 keeps the current colour, effect nullptr means a plain colour.
+  void add_light_button_look(uint32_t rgb, const char *effect) { this->light_looks_.push_back({rgb, effect}); }
   void set_ddp_enabled(bool enabled) { this->ddp_enabled_ = enabled; }
   void set_ddp_port(uint16_t port) { this->ddp_port_ = port; }
   void set_ddp_lease_ms(uint32_t ms) { this->ddp_.set_lease_ms(ms); }
@@ -334,6 +342,8 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   bool set_oscillation(bool on);
   bool set_shutdown_timer(uint16_t minutes);
   bool set_child_lock(bool on);
+  // Night mode: the MCU darkens the panel (all but its red power LED) and we darken the Wi-Fi LED
+  // and the night light. Any key press ends it.
   bool set_display_sleep(bool on);
   bool set_target_temp_c(float temp_c, bool send_to_mcu = true);
   void set_restored_target_temp_c(float temp_c);
@@ -406,6 +416,10 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   float auto_room_temp_c_() const;
   uint8_t auto_stage_for_(float delta) const;
   void update_wifi_led_(uint32_t now);
+  bool connection_ok_(uint32_t now);
+  void on_key_press_(bool light_key, uint32_t now);
+  void next_light_look_();
+  void on_display_sleep_report_(bool sleeping, uint32_t now);
   void update_auto_controller_(uint32_t now);
   void publish_all_entities_();
   void publish_climate_();
@@ -487,6 +501,11 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   uint32_t watched_ms_{0};        // when Home Assistant was last connected
   uint8_t watched_level_{0xFF};   // fixed heat level running then (0: none, 0xFF: not known yet)
   uint8_t last_wifi_led_state_{0xFF};
+  uint32_t last_wifi_led_ms_{0};
+  bool ha_seen_{false};           // Home Assistant was connected at least once since the start
+  uint32_t ha_seen_ms_{0};        // ... and this is when it last was
+  uint8_t light_presses_{0};      // light button presses in the current series
+  uint32_t light_press_ms_{0};
 
   // Decoded MCU state
   bool appliance_running_{false};
@@ -495,12 +514,13 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   bool oscillation_{false};
   bool child_lock_{false};
   bool display_sleep_{false};
+  bool display_sleep_known_{false};
+  uint32_t display_sleep_since_ms_{0};
   bool display_temp_awake_{false};
   uint16_t shutdown_timer_min_{0};
   uint16_t cutoff_remaining_min_{0};
   uint8_t warnings_raw_{0};
   bool control_inhibited_{false};
-  bool last_light_btn_active_{false};
   float onboard_temp_c_{NAN};
   float target_temp_c_{DEFAULT_TARGET_C};
   std::string mcu_fw_version_{};
@@ -551,6 +571,27 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   bool ddp_enabled_{false};
   uint16_t ddp_port_{DDP_PORT_DEFAULT};
   NightLightDdpReceiver ddp_;
+
+  // Light button: what a double press steps through, and the light as it was before a series of presses
+  struct LightLook {
+    uint32_t rgb;
+    const char *effect;
+  };
+  std::vector<LightLook> light_looks_;
+  size_t light_look_{SIZE_MAX};  // the last one shown; one before the first
+#ifdef USE_LIGHT
+  struct NightLightState {
+    light::LightColorValues values;
+    uint32_t effect{0};
+  };
+  NightLightState night_light_state_() const {
+    return {this->night_light_->remote_values, this->night_light_->get_current_effect_index()};
+  }
+  NightLightState light_before_press_{};
+  uint32_t night_mode_effect_{0};   // night mode switched the night light off while this effect ran ...
+  bool night_mode_resume_{false};   // ... and switches it on again when it ends
+#endif
+
   struct DdpLightSnapshot {
     bool valid{false};
     bool was_on{false};

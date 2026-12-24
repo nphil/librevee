@@ -8,9 +8,6 @@
 #ifdef USE_NETWORK
 #include "esphome/components/network/util.h"
 #endif
-#ifdef USE_CAPTIVE_PORTAL
-#include "esphome/components/captive_portal/captive_portal.h"
-#endif
 #ifdef USE_API
 #include "esphome/components/api/api_server.h"
 #endif
@@ -548,6 +545,9 @@ void LibreveeH7131::service_off_(uint32_t now) {
 }
 
 void LibreveeH7131::on_power_report_(bool running, bool echo, uint32_t now) {
+  if (running != this->appliance_running_) {
+    this->last_wifi_led_state_ = 0xFF;  // the MCU redraws its panel: send the Wi-Fi LED again
+  }
   this->appliance_running_ = running;
   if (running && !echo) {
     this->power_on_unconfirmed_ = false;
@@ -876,7 +876,7 @@ void LibreveeH7131::dispatch_frame_(uint8_t cmd, const uint8_t *payload, uint16_
 
     case CMD_DISPLAY_SLEEP:
       if (len >= 1) {
-        this->display_sleep_ = (payload[0] != 0);
+        this->on_display_sleep_report_(payload[0] != 0, now);
         this->publish_switches_();
       }
       break;
@@ -925,20 +925,8 @@ void LibreveeH7131::parse_status_14_(const uint8_t *p, uint32_t now) {
   const uint8_t func = p[3];
   this->child_lock_ = (func & FUNC_CHILD_LOCK) != 0;
   this->oscillation_ = (func & FUNC_OSCILLATION) != 0;
-  this->display_sleep_ = (func & FUNC_DISPLAY_SLEEP) != 0;
+  this->on_display_sleep_report_((func & FUNC_DISPLAY_SLEEP) != 0, now);
   this->display_temp_awake_ = (func & FUNC_DISPLAY_TEMP_AWAKE) != 0;
-
-  // F2[4]: physical top-panel light button trigger (fires once per rising edge)
-  const bool light_btn_now = (p[4] != 0);
-  if (light_btn_now && !this->last_light_btn_active_) {
-    ESP_LOGI(TAG, "Physical light button pressed (F2[4]=0x%02X)", p[4]);
-#ifdef USE_EVENT
-    if (this->light_button_event_ != nullptr) {
-      this->light_button_event_->fire_pressed();
-    }
-#endif
-  }
-  this->last_light_btn_active_ = light_btn_now;
 
   // F2[5..6]: shutdown timer remaining (BE16 minutes, lower 15 bits, 0..1440)
   const uint16_t raw_timer = (static_cast<uint16_t>(p[5]) << 8) | p[6];
@@ -973,9 +961,15 @@ void LibreveeH7131::parse_status_14_(const uint8_t *p, uint32_t now) {
     ESP_LOGD(TAG, "Front-panel interaction detected (F2[13] bit 7)");
 #ifdef USE_EVENT
     if (this->panel_interaction_event_ != nullptr) {
-      this->panel_interaction_event_->fire_pressed();
+      this->panel_interaction_event_->trigger("pressed");
     }
 #endif
+  }
+
+  // F2[4]: the light button. Like bit 7, it is set in exactly one frame per press.
+  const bool light_key = p[4] != 0;
+  if (light_key || (warn_byte & WARN_PANEL_INTERACTION) != 0) {
+    this->on_key_press_(light_key, now);
   }
 
   this->publish_all_entities_();
@@ -1058,33 +1052,151 @@ void LibreveeH7131::publish_climate_() {
 }
 
 // ---------------------------------------------------------------------------
-// Wi-Fi LED auto-sync (CMD_WIFI_LED = 0xF3)
+// Wi-Fi LED (CMD_WIFI_LED = 0xF3), panel keys & night mode
 // ---------------------------------------------------------------------------
 
-void LibreveeH7131::update_wifi_led_(uint32_t /*now*/) {
-  uint8_t desired = WIFI_LED_OFF;
-#ifdef USE_WIFI
-  if (wifi::global_wifi_component != nullptr) {
-    if (wifi::global_wifi_component->is_connected()) {
-      desired = WIFI_LED_SOLID_ON;
-    } else {
-#ifdef USE_CAPTIVE_PORTAL
-      if (captive_portal::global_captive_portal != nullptr &&
-          captive_portal::global_captive_portal->is_active()) {
-        desired = WIFI_LED_FAST_BLINK;
-      } else {
-        desired = WIFI_LED_SLOW_BLINK;
-      }
-#else
-      desired = WIFI_LED_SLOW_BLINK;
+bool LibreveeH7131::connection_ok_(uint32_t now) {
+#ifdef USE_NETWORK
+  if (!network::is_connected()) {
+    return false;
+  }
 #endif
+#ifdef USE_API
+  if (api::global_api_server != nullptr && api::global_api_server->is_connected(true)) {
+    this->ha_seen_ = true;
+    this->ha_seen_ms_ = now;
+  } else if (this->ha_seen_ && now - this->ha_seen_ms_ >= WIFI_LED_HA_LOST_MS) {
+    return false;
+  }
+#endif
+  return true;
+}
+
+void LibreveeH7131::update_wifi_led_(uint32_t now) {
+  const bool ok = this->connection_ok_(now);
+  const uint8_t desired = this->display_sleep_ ? WIFI_LED_OFF : (ok ? WIFI_LED_ON : WIFI_LED_BLINK);
+  if (desired == this->last_wifi_led_state_ && now - this->last_wifi_led_ms_ < WIFI_LED_REFRESH_MS) {
+    return;
+  }
+  this->last_wifi_led_state_ = desired;
+  this->last_wifi_led_ms_ = now;
+  this->enqueue_frame_(CMD_WIFI_LED, &desired, 1, true);
+}
+
+void LibreveeH7131::on_key_press_(bool light_key, uint32_t now) {
+  if (this->display_sleep_) {
+    // The MCU itself ignores the key and only lights the panel for 15 s. Here it ends night mode.
+    if (now - this->display_sleep_since_ms_ >= NIGHT_MODE_GUARD_MS) {
+      this->set_display_sleep(false);
+    }
+    this->light_presses_ = 0;
+    return;
+  }
+  if (!light_key) {
+    return;
+  }
+
+  if (this->light_presses_ == 3 || now - this->light_press_ms_ > MULTI_PRESS_MS) {
+    this->light_presses_ = 0;
+  }
+#ifdef USE_LIGHT
+  if (this->light_presses_ == 0 && this->night_light_ != nullptr) {
+    this->light_before_press_ = this->night_light_state_();
+  }
+#endif
+  this->light_press_ms_ = now;
+  this->light_presses_++;
+  static const char *const TYPES[] = {"pressed", "double_pressed", "triple_pressed"};
+  ESP_LOGI(TAG, "Light button: %s", TYPES[this->light_presses_ - 1]);
+#ifdef USE_EVENT
+  if (this->light_button_event_ != nullptr) {
+    this->light_button_event_->trigger(TYPES[this->light_presses_ - 1]);
+  }
+#endif
+
+#ifdef USE_LIGHT
+  // Every press acts at once; the second and third take back what the ones before them did.
+  if (this->night_light_ == nullptr || this->light_looks_.empty()) {
+    return;
+  }
+  if (this->light_presses_ == 1) {
+    this->night_light_->toggle().perform();
+  } else if (this->light_presses_ == 2) {
+    this->next_light_look_();
+  } else {
+    this->set_display_sleep(true);
+  }
+#endif
+}
+
+void LibreveeH7131::next_light_look_() {
+#ifdef USE_LIGHT
+  const size_t count = this->light_looks_.size();
+  // Go on from the effect that was running before the presses, also when it was chosen elsewhere.
+  if (this->light_before_press_.effect != 0) {
+    for (size_t i = 0; i < count; i++) {
+      const char *effect = this->light_looks_[i].effect;
+      if (effect != nullptr &&
+          this->night_light_->get_effect_index(effect, std::strlen(effect)) == this->light_before_press_.effect) {
+        this->light_look_ = i;
+      }
     }
   }
-#endif
-  if (desired != this->last_wifi_led_state_) {
-    this->last_wifi_led_state_ = desired;
-    this->enqueue_frame_(CMD_WIFI_LED, &desired, 1, true);
+  for (size_t step = 0; step < count; step++) {
+    this->light_look_ = (this->light_look_ + 1) % count;
+    const LightLook &look = this->light_looks_[this->light_look_];
+    uint32_t effect = 0;
+    if (look.effect != nullptr) {
+      effect = this->night_light_->get_effect_index(look.effect, std::strlen(look.effect));
+      if (effect == 0) {
+        continue;  // not one of this light's effects
+      }
+    }
+    auto call = this->night_light_->turn_on();
+    call.set_effect(effect);
+    if (look.rgb != 0) {
+      const float r = static_cast<float>((look.rgb >> 16) & 0xFF) / 255.0f;
+      const float g = static_cast<float>((look.rgb >> 8) & 0xFF) / 255.0f;
+      const float b = static_cast<float>(look.rgb & 0xFF) / 255.0f;
+      const float max_c = std::max(r, std::max(g, b));
+      call.set_rgb(r / max_c, g / max_c, b / max_c);
+      call.set_color_brightness(max_c);
+    }
+    call.perform();
+    return;
   }
+#endif
+}
+
+void LibreveeH7131::on_display_sleep_report_(bool sleeping, uint32_t now) {
+  const bool changed = this->display_sleep_known_ && sleeping != this->display_sleep_;
+  this->display_sleep_known_ = true;
+  this->display_sleep_ = sleeping;
+  if (!changed) {
+    return;
+  }
+  this->display_sleep_since_ms_ = now;
+#ifdef USE_LIGHT
+  if (this->night_light_ == nullptr) {
+    return;
+  }
+  if (sleeping) {
+    // Started with three presses: the first two changed the light, so go by what it was before them.
+    const bool by_button = this->light_presses_ == 3 && now - this->light_press_ms_ < 3 * MULTI_PRESS_MS;
+    const NightLightState before = by_button ? this->light_before_press_ : this->night_light_state_();
+    auto call = this->night_light_->make_call();
+    call.from_light_color_values(before.values);
+    call.set_state(false);
+    call.perform();
+    this->night_mode_effect_ = before.effect;
+    this->night_mode_resume_ = before.values.is_on();  // after perform(), which reports a change of the light
+  } else if (this->night_mode_resume_) {
+    this->night_mode_resume_ = false;
+    auto call = this->night_light_->turn_on();
+    call.set_effect(this->night_mode_effect_);
+    call.perform();
+  }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1528,6 +1640,9 @@ void LibreveeH7131::on_night_light_user_update_() {
   if (this->ddp_writing_) {
     return;
   }
+#ifdef USE_LIGHT
+  this->night_mode_resume_ = false;  // someone set the light during night mode: leave it like that afterwards
+#endif
   if (this->ddp_.active() || this->ddp_snapshot_.valid) {
     this->ddp_user_override_ = true;
     this->ddp_snapshot_.valid = false;
@@ -1537,7 +1652,7 @@ void LibreveeH7131::on_night_light_user_update_() {
 
 void LibreveeH7131::ddp_handle_push_() {
 #ifdef USE_LIGHT
-  if (this->night_light_ == nullptr || this->ddp_user_override_) {
+  if (this->night_light_ == nullptr || this->ddp_user_override_ || this->display_sleep_) {
     return;
   }
   this->ddp_writing_ = true;

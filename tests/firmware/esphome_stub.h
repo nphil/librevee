@@ -2,9 +2,12 @@
 // component source can be compiled and exercised on a PC (see sim_h7131.cpp).
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <initializer_list>
@@ -20,6 +23,8 @@
 #define USE_TEXT_SENSOR
 #define USE_EVENT
 #define USE_API
+#define USE_NETWORK
+#define USE_LIGHT
 
 #define ESP_LOGV(...) ::esphome::sim_log(__VA_ARGS__)
 #define ESP_LOGD(...) ::esphome::sim_log(__VA_ARGS__)
@@ -319,6 +324,127 @@ class APIServer {
 };
 extern APIServer *global_api_server;
 }  // namespace api
+
+namespace network {
+inline bool sim_connected = true;
+inline bool is_connected() { return sim_connected; }
+}  // namespace network
+
+// The part of ESPHome's light the component uses, with the rules that matter here: values are kept
+// while the light is off, switching it off stops its effect, a plain switch-on resumes that effect
+// (`resume_effect: true`), and only published changes reach the listeners.
+namespace light {
+class LightColorValues {
+ public:
+  bool on{false};
+  float brightness{1.0f}, color_brightness{1.0f}, red{1.0f}, green{1.0f}, blue{1.0f};
+  bool is_on() const { return this->on; }
+  float get_brightness() const { return this->brightness; }
+  float get_color_brightness() const { return this->color_brightness; }
+  float get_red() const { return this->red; }
+  float get_green() const { return this->green; }
+  float get_blue() const { return this->blue; }
+};
+
+class LightRemoteValuesListener {
+ public:
+  virtual ~LightRemoteValuesListener() = default;
+  virtual void on_light_remote_values_update() = 0;
+};
+
+class LightState;
+
+class LightCall {
+ public:
+  explicit LightCall(LightState *parent) : parent_(parent) {}
+  LightCall &set_state(bool on) { this->state_ = on; return *this; }
+  LightCall &set_brightness(float v) { this->brightness_ = v; return *this; }
+  LightCall &set_color_brightness(float v) { this->color_brightness_ = v; return *this; }
+  LightCall &set_rgb(float r, float g, float b) { this->rgb_ = {{r, g, b}}; return *this; }
+  LightCall &set_effect(uint32_t index) { this->effect_ = index; return *this; }
+  LightCall &set_effect(const std::string &name);
+  LightCall &set_transition_length(uint32_t) { return *this; }
+  LightCall &set_publish(bool v) { this->publish_ = v; return *this; }
+  LightCall &set_save(bool) { return *this; }
+  LightCall &from_light_color_values(const LightColorValues &v) {
+    return this->set_state(v.on).set_brightness(v.brightness).set_color_brightness(v.color_brightness).set_rgb(v.red, v.green, v.blue);
+  }
+  void perform();
+
+ protected:
+  LightState *parent_;
+  std::optional<bool> state_;
+  std::optional<float> brightness_, color_brightness_;
+  std::optional<std::array<float, 3>> rgb_;
+  std::optional<uint32_t> effect_;
+  bool publish_{true};
+};
+
+class LightState {
+ public:
+  std::vector<std::string> effects;
+  LightColorValues remote_values;
+  int published{0};
+  LightCall make_call() { return LightCall(this); }
+  LightCall turn_on() { return this->make_call().set_state(true); }
+  LightCall turn_off() { return this->make_call().set_state(false); }
+  LightCall toggle() { return this->make_call().set_state(!this->remote_values.on); }
+  void add_remote_values_listener(LightRemoteValuesListener *listener) { this->listeners_.push_back(listener); }
+  uint32_t get_current_effect_index() const { return this->effect_; }
+  uint32_t get_effect_index(const char *name, size_t len) const {
+    for (size_t i = 0; i < this->effects.size(); i++) {
+      if (this->effects[i] == std::string(name, len)) {
+        return static_cast<uint32_t>(i + 1);
+      }
+    }
+    return 0;
+  }
+  std::string get_effect_name() const { return this->effect_ == 0 ? "None" : this->effects[this->effect_ - 1]; }
+  void loop() {}
+
+ protected:
+  friend class LightCall;
+  uint32_t effect_{0};
+  uint32_t previous_effect_{0};
+  std::vector<LightRemoteValuesListener *> listeners_;
+};
+
+inline LightCall &LightCall::set_effect(const std::string &name) {
+  return this->set_effect(this->parent_->get_effect_index(name.data(), name.size()));
+}
+
+inline void LightCall::perform() {
+  LightState *p = this->parent_;
+  const bool was_on = p->remote_values.on;
+  const bool on = this->state_.value_or(was_on);
+  const bool plain = this->state_.has_value() && !this->brightness_ && !this->color_brightness_ && !this->rgb_ && !this->effect_;
+  if (plain && on && !was_on && p->previous_effect_ != 0) {
+    this->effect_ = p->previous_effect_;
+  }
+  if (this->brightness_) p->remote_values.brightness = *this->brightness_;
+  if (this->color_brightness_) p->remote_values.color_brightness = *this->color_brightness_;
+  if (this->rgb_) {
+    p->remote_values.red = (*this->rgb_)[0];
+    p->remote_values.green = (*this->rgb_)[1];
+    p->remote_values.blue = (*this->rgb_)[2];
+  }
+  p->remote_values.on = on;
+  if (!on) {
+    if (was_on && this->state_.has_value()) {
+      p->previous_effect_ = p->effect_;
+    }
+    p->effect_ = 0;
+  } else if (this->effect_) {
+    p->effect_ = *this->effect_;
+  }
+  if (this->publish_) {
+    p->published++;
+    for (auto *listener : p->listeners_) {
+      listener->on_light_remote_values_update();
+    }
+  }
+}
+}  // namespace light
 
 namespace climate {
 enum ClimateMode : uint8_t {

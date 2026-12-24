@@ -126,6 +126,25 @@ librevee_h7131:
   # Direct 1-pixel RGB DDP (UDP :4048) receiver for WLED, Hyperion, SignalRGB, LedFX and
   # Librevee room sync. Restores previous night light state after 2.5 s of silence.
   ddp: true
+  # The light button on the heater: one press switches the night light on or off, two quick presses
+  # show the next look of this list (a colour, an effect of the light below, or both), three quick
+  # presses start night mode: every light off, except the red power LED, which the heater's own
+  # controller keeps on. Any button ends night mode. Press-and-hold is not possible: the controller
+  # does not report it. Without this list the button only sends its event to Home Assistant.
+  light_button_looks:
+    - color: "#FF9329"
+    - color: "#FFEDD5"
+    - color: "#FB7185"
+    - color: "#A78BFA"
+    - color: "#38BDF8"
+    - color: "#34D399"
+    - effect: "Heater Glow"
+    - color: "#FF9329"
+      effect: "Candle"
+    - effect: "Rainbow"
+    - effect: "Ocean"
+    - effect: "Sunset"
+    - effect: "Custom"
   # Optional read-only 2 MiB HTTP flash backup. To take a backup, add `h7131_backup_token`
   # (8..64 URL-safe chars) to secrets.yaml and uncomment this block plus `flash_backup_status`
   # and `button` below, then press "Start Flash Backup" in Home Assistant and run:
@@ -262,12 +281,10 @@ event:
     panel_interaction:
       id: panel_interaction_event
       name: "Panel Interaction"
+    # What the button does is set by `light_button_looks` above.
     light_button:
       id: light_button_event
       name: "Light Button"
-      on_event:
-        then:
-          - light.toggle: night_light
 
 # 25 kHz hardware PWM RGB Night Light (PA2 = Red, PA11 = Green, PA3 = Blue)
 output:
@@ -293,6 +310,8 @@ light:
     blue: pwm_blue
     default_transition_length: 300ms
     restore_mode: RESTORE_DEFAULT_OFF
+    # Off and on again keeps the effect.
+    resume_effect: true
     effects:
       - lambda:
           name: "Custom"
