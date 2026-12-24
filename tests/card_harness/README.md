@@ -27,7 +27,7 @@ URL parameters (all optional):
 | `fail` | `svc`, `ws`, `both` | every service call and/or WebSocket command rejects (`LibreveeHarness.fail.svc/ws` can be flipped at runtime) |
 | `rm` | `1` | reduced motion (JS side; `capture.mjs` also emulates the CSS media query) |
 | `stream` | `1` | start with an active 132-LED/3-zone stream |
-| `live` | `1` | wiggle the mic level |
+| `live` | `1` | the mic meter moves (10 messages a second over its subscription) |
 | `admin`, `log` | `0` | non-admin user; hide the mock call log (bottom right, every service call and WS command lands there) |
 | `tab` | `light|scenes|studio|music` | old name for `ws`, still accepted |
 

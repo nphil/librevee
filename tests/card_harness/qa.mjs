@@ -149,7 +149,9 @@ item("workspace: Escape and Back close it and focus returns to the dock button",
 });
 item("workspace: a removed card takes its history entry back and never undoes a navigation", async () => {
   const gone = async (navigate) => {
-    await open("lamp=h60b0&patched=1&state=on"); await click('.ll-dk[data-tab="scenes"]'); await sleep(350);
+    await open("lamp=h60b0&patched=1&state=on");
+    await ev("history.replaceState(null, '')"); // earlier items leave their open workspace's mark at this same address
+    await click('.ll-dk[data-tab="scenes"]'); await sleep(350);
     if (navigate) await ev("history.pushState(null, '', '#elsewhere')");
     await ev("LibreveeHarness.cards[0].remove()"); await sleep(700);
     return ev("JSON.stringify([!!history.state?.llWs, location.hash])");
@@ -318,6 +320,18 @@ item("music: toggle, style, hardware mic switch", async () => {
   await mark(); await click('[data-act="music-mode"]:nth-of-type(2), [data-act="music-mode"]'); const b = await calls();
   await mark(); await click('[data-act="rt-mic-toggle"]').catch(() => {}); const c = await calls(500);
   return [a.length > 0 && b.length > 0, `toggle: ${a} ; style: ${b} ; mic: ${c}`];
+});
+item("music: the live meter is subscribed only while it is on screen", async () => {
+  await open("lamp=h60b0&patched=1&state=on&live=1&ws=scenes"); const before = await ev("QA.calls().join(' ; ')");
+  await click('.ll-dock [data-tab="music"], [data-act="tab"][data-tab="music"]').catch(() => ev("LibreveeHarness.cards[0]._selectTab('music')"));
+  await sleep(300);
+  const width = () => ev(`QA.q('[data-rt-el="mic-fill"]').style.width`);
+  const w = new Set(); for (let i = 0; i < 5; i++) { w.add(await width()); await sleep(130); }
+  await mark(); await ev("LibreveeHarness.cards[0]._selectTab('settings')"); const left = await calls();
+  await mark(); await ev("LibreveeHarness.cards[0]._selectTab('music')"); const back = await calls();
+  await mark(); await ev("LibreveeHarness.cards[0]._selectTab('light')"); const closed = await calls();
+  const sub = /subscribeMessage librevee\/microphone/, unsub = /unsubscribe librevee\/microphone/;
+  return [!sub.test(before) && w.size > 2 && unsub.test(left) && sub.test(back) && unsub.test(closed), `widths ${[...w]} ; leaving: ${left} ; back: ${back} ; closing: ${closed}`];
 });
 const setRow = async (row) => { await click(`.ll-set[data-row="${row}"] > summary`); await sleep(300); };
 item("settings: wake save", async () => {

@@ -10,7 +10,7 @@
  * "On today", toggle tiles (swing, night light, child lock, timer) and one settings sheet.
  */
 
-const CARD_VERSION = "1.2.0";
+const CARD_VERSION = "1.2.1";
 
 // [domain, suffix]: the entity is `<domain>.<heater>_<suffix>`. Suffix "$" means the entity that
 // carries the heater's own name (`climate.space_heater`, `switch.govee_h7131`). Names come from
@@ -2413,10 +2413,13 @@ class RoomSensorCtl {
     try {
       const info = await this.hass.callWS({ type: "librevee/room_sensor/get", entity_id: climate });
       if (this.climate === climate) this.info = info;
-    } catch (_err) {
+    } catch (err) {
       if (this.climate === climate) {
         this.error = true;
-        this.note = "Needs the Librevee integration (0.3.0 or newer) in Home Assistant.";
+        this.note =
+          err?.code === "unknown_command"
+            ? "Needs the Librevee integration (0.3.0 or newer) in Home Assistant."
+            : `Could not be read: ${err?.message || err}`;
       }
     }
     this.onChange();
@@ -2969,6 +2972,7 @@ class LibreveeHeaterCard extends HTMLElement {
   _bindStep(btn, dir) {
     let delay = null;
     let rep = null;
+    let undo = null;
     const stop = () => {
       window.clearTimeout(delay);
       window.clearInterval(rep);
@@ -2985,6 +2989,19 @@ class LibreveeHeaterCard extends HTMLElement {
     btn.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0 || btn.disabled) return;
       stop();
+      const value = this._getPending("temp");
+      const unsent = this._tempCommitTimer != null;
+      // The press turns out to be a scroll of the page: back to what was there before it.
+      undo = () => {
+        if (!this._stepHeld) return;
+        if (value === null) this._clearPending("temp");
+        else this._setPending("temp", value, 5000);
+        window.clearTimeout(this._tempCommitTimer);
+        this._tempCommitTimer = null;
+        if (!unsent) this._stepHeld = false; // nothing of an earlier tap left to send
+        stop();
+        this._render(true);
+      };
       this._stepHeld = true;
       this._stepTarget(dir);
       delay = window.setTimeout(() => {
@@ -2994,7 +3011,8 @@ class LibreveeHeaterCard extends HTMLElement {
         }, 120);
       }, 400);
     });
-    ["pointerup", "pointercancel", "pointerleave", "blur"].forEach((t) => btn.addEventListener(t, stop));
+    btn.addEventListener("pointercancel", () => undo?.());
+    ["pointerup", "pointerleave", "blur"].forEach((t) => btn.addEventListener(t, stop));
     btn.addEventListener("contextmenu", (ev) => ev.preventDefault());
     btn.addEventListener("click", (ev) => {
       if (ev.detail === 0) this._stepTarget(dir);
@@ -3399,7 +3417,12 @@ class LibreveeHeaterCard extends HTMLElement {
   _setRunMode(mode) {
     const m = this._lastModel;
     const link = m?.link;
-    if (!this._hass || !link?.ok || link.runMode === mode) return;
+    if (!this._hass || !link?.ok) return;
+    if (link.runMode === mode) {
+      // Already Off, but the heater was started another way (its own buttons, for one): Off still means off.
+      if (mode === "Off" && m.powerWanted) this._togglePower();
+      return;
+    }
     const option = link.optFor(mode);
     if (!option) return;
     if (mode === "On" && (m.inhibited || !m.online)) return;
@@ -3674,6 +3697,7 @@ class LibreveeHeaterCard extends HTMLElement {
     if (!m || !e) return;
     if (e.dialog.open && this._sheet?.kind === kind) return;
     this._sheetOpener = opener || this._sheetOpener;
+    if (kind === "gear") this._room.reset(""); // read again: it may have been changed elsewhere, or not readable before
     this._mountSheet(kind, m);
     if (!e.dialog.open) {
       e.dialog.removeAttribute("data-closing");

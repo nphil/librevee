@@ -82,7 +82,7 @@
  * segmented light's `segment_count` and `segment_colors` ([r,g,b] or null per segment).
  */
 
-const CARD_VERSION = "1.1.0";
+const CARD_VERSION = "1.1.1";
 const CARD_TAG = "librevee-light-card";
 
 const HD_MOTIONS = [
@@ -3232,7 +3232,8 @@ class LibreveeLightCard extends HTMLElement {
       return;
     }
     const seg = this._st(this._model === "h60b0" ? "lSide" : "primary");
-    const n = this._model === "h60b0" ? 8 : clamp(Math.round(toNum(seg?.attributes?.segment_count) || 8), 1, 16);
+    // An unavailable lamp has no attributes: keep the last count, a different one would rebuild the card.
+    const n = this._model === "h60b0" ? 8 : clamp(Math.round(toNum(seg?.attributes?.segment_count) || this._segN || 8), 1, 16);
     this._segN = n;
     const key = [this._map.primary, this._model, n, this._config.segment_order, this._config.name || ""].join("|");
     if (!this._built || key !== this._buildKey) {
@@ -4264,6 +4265,7 @@ class LibreveeLightCard extends HTMLElement {
       b.classList.toggle("is-live", Boolean(v && ((k === "music" && this._musicIsOn()) || (k === "studio" && (v.activeStream || this._sync.active)))));
     }
     r.dock.dataset.n = String(shown);
+    this._micWatch();
     if (!open) return;
     r.wsTitle.textContent = { scenes: "Scenes", studio: "Create a look", music: "Music", settings: "Settings" }[tab];
     r.wsLamp.textContent = v?.name || "";
@@ -6561,9 +6563,6 @@ class LibreveeLightCard extends HTMLElement {
       canSync: Boolean(a.can_sync_hardware),
       push: a.state_source === "esphome_push",
       micEnabled: micOpt !== undefined ? micOpt : srvMic,
-      micLevel: clamp(toNum(a.microphone_level) ?? 0, 0, 255),
-      micPeak: clamp(toNum(a.microphone_peak) ?? 0, 0, 255),
-      micBeat: Boolean(a.microphone_beat),
       lastRfKey: a.last_rf_key ? String(a.last_rf_key) : "",
       lastButtonEvent: v.lastButtonEvent,
       powerBudgetPct: budgetOpt !== undefined ? budgetOpt : srvBudget,
@@ -6776,6 +6775,7 @@ class LibreveeLightCard extends HTMLElement {
 
     const fw = this._rtFw;
     if (!fw) return;
+    this._micWatch();
     setTxt("about-note", fw.push ? "Power, brightness and colour push live from the lamp. Scenes and zones show what was last set." : "Scenes and zones show what was last set. Power, brightness and colour may lag behind the lamp.");
     setTxt("about-sum", fw.patched ? "Custom firmware" : "Stock firmware");
     if (fw.patched) {
@@ -6788,22 +6788,7 @@ class LibreveeLightCard extends HTMLElement {
         setTxt("mic-sub", micOn ? "Listening for live sound level and beat" : "Off by default; turn on for live level and beat");
         body.querySelector('[data-rt-el="mic-toggle"]')?.setAttribute("aria-pressed", String(micOn));
         const meter = body.querySelector('[data-rt-el="mic-meter"]');
-        if (meter) {
-          meter.hidden = !micOn;
-          if (micOn) {
-            const bar = meter.querySelector('[data-rt-el="mic-bar"]');
-            const fill = meter.querySelector('[data-rt-el="mic-fill"]');
-            const peak = meter.querySelector('[data-rt-el="mic-peak"]');
-            const beat = meter.querySelector('[data-rt-el="mic-beat"]');
-            const lvlPct = `${((fw.micLevel / 255) * 100).toFixed(1)}%`;
-            const pkNum = (fw.micPeak / 255) * 100;
-            const pkLeft = `calc(${pkNum.toFixed(1)}% - ${((2 * pkNum) / 100).toFixed(2)}px)`;
-            if (bar) bar.setAttribute("aria-valuenow", String(fw.micLevel));
-            if (fill && fill.style.width !== lvlPct) fill.style.width = lvlPct;
-            if (peak && peak.style.left !== pkLeft) peak.style.left = pkLeft;
-            if (beat) beat.classList.toggle("is-on", Boolean(fw.micBeat));
-          }
-        }
+        if (meter) meter.hidden = !micOn;
       }
       const rfLabel = fw.lastRfKey ? (Object.hasOwn(RF_KEY_LABELS, fw.lastRfKey) ? RF_KEY_LABELS[fw.lastRfKey] : fw.lastRfKey) : "None yet";
       const btnLabel = formatButtonEvent(fw.lastButtonEvent) || "None yet";
@@ -6934,11 +6919,6 @@ class LibreveeLightCard extends HTMLElement {
     if (!fw || !fw.patched) return;
     const next = !fw.micEnabled;
     fw.micEnabled = next;
-    if (!next) {
-      fw.micLevel = 0;
-      fw.micPeak = 0;
-      fw.micBeat = false;
-    }
     this._rtMicOpt = { val: next, until: Date.now() + 2500 };
     this._patchRoutinesDom();
     const ok = await this._call("librevee", "set_microphone", {
@@ -6951,6 +6931,38 @@ class LibreveeLightCard extends HTMLElement {
       this._rtMicOpt = null;
       if (this._v) this._renderRoutines(this._v);
     }
+  }
+
+  // The live sound level comes over its own subscription, open only while the meter is on screen.
+  _micWatch() {
+    const want = this._ws.open && this._tab === "music" && this._rtFw?.hasMic && this._rtFw.micEnabled ? this._map?.primary : null;
+    if (want === (this._mic?.id ?? null)) return;
+    this._mic?.sub.then((unsub) => unsub?.()).catch(() => {});
+    this._mic = null;
+    this._micPaint({});
+    if (!want || typeof this._hass?.connection?.subscribeMessage !== "function") return;
+    const mic = { id: want };
+    this._mic = mic;
+    mic.sub = this._hass.connection
+      .subscribeMessage((m) => this._mic === mic && this._micPaint(m), { type: "librevee/microphone/subscribe", entity_id: want })
+      .catch(() => {
+        // Refused, e.g. Home Assistant is still starting: the next update after a pause tries again.
+        window.setTimeout(() => {
+          if (this._mic === mic) this._mic = null;
+        }, 5000);
+        return null;
+      });
+  }
+
+  _micPaint({ level, peak, beat }) {
+    const meter = this.shadowRoot.querySelector('[data-rt-el="mic-meter"]');
+    if (!meter) return;
+    const lvl = clamp(toNum(level) ?? 0, 0, 255);
+    const pk = (clamp(toNum(peak) ?? 0, 0, 255) / 255) * 100;
+    meter.querySelector('[data-rt-el="mic-bar"]').setAttribute("aria-valuenow", String(lvl));
+    meter.querySelector('[data-rt-el="mic-fill"]').style.width = `${((lvl / 255) * 100).toFixed(1)}%`;
+    meter.querySelector('[data-rt-el="mic-peak"]').style.left = `calc(${pk.toFixed(1)}% - ${((2 * pk) / 100).toFixed(2)}px)`;
+    meter.querySelector('[data-rt-el="mic-beat"]').classList.toggle("is-on", Boolean(beat));
   }
 
   _musicIsOn() {

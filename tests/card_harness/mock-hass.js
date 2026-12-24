@@ -255,8 +255,7 @@
           controller_patch_caps: m.isUpl ? 0x1b : 0x13,
           controller_num_pixels: m.isUpl ? 8 : 132,
           last_rf_key: m.lastRf,
-          microphone_enabled: m.mic.enabled, microphone_level: m.mic.enabled ? m.mic.level : 0,
-          microphone_peak: m.mic.enabled ? m.mic.peak : 0, microphone_beat: m.mic.enabled && m.mic.beat,
+          microphone_enabled: m.mic.enabled,
           active_stream: m.activeStream ? clone(m.activeStream) : null,
         });
         if (m.isUpl) {
@@ -718,25 +717,24 @@
   };
   hass.connection = {
     sendMessagePromise: (msg) => hass.callWS(msg),
-    subscribeMessage: (_cb, msg) => { logLine("ws", `subscribeMessage ${msg?.type}`); return Promise.resolve(() => {}); },
+    subscribeMessage: (cb, msg) => {
+      logLine("ws", `subscribeMessage ${msg?.type}`);
+      if (msg?.type !== "librevee/microphone/subscribe") return Promise.resolve(() => {});
+      const { mic } = lampOf(msg);
+      const send = () => cb({ level: mic.level, peak: mic.peak, beat: mic.beat });
+      // One reading keeps the default page static for screenshots; ?live=1 moves like a real room.
+      const iv = Q.live ? setInterval(() => {
+        mic.level = clamp(Math.round(40 + Math.random() * 160), 0, 255);
+        mic.peak = Math.max(Math.round(mic.peak * 0.97), mic.level);
+        mic.beat = Math.random() > 0.8;
+        send();
+      }, 100) : 0;
+      setTimeout(send);
+      return Promise.resolve(() => { clearInterval(iv); logLine("ws", `unsubscribe ${msg.type}`); });
+    },
     subscribeEvents: (_cb, type) => { logLine("ws", `subscribeEvents ${type}`); return Promise.resolve(() => {}); },
     addEventListener() {}, removeEventListener() {}, connected: true,
   };
-
-  // Mic level wiggle (only with ?live=1; keeps the default page static for screenshots).
-  if (Q.live) {
-    setInterval(() => {
-      let ch = false;
-      for (const m of LAMPS) {
-        if (!m.patched || !m.mic.enabled) continue;
-        m.mic.level = clamp(Math.round(40 + Math.random() * 160), 0, 255);
-        m.mic.peak = Math.max(m.mic.peak * 0.97, m.mic.level);
-        m.mic.beat = Math.random() > 0.8;
-        ch = true;
-      }
-      if (ch) commit();
-    }, 400);
-  }
 
   window.LibreveeHarness = {
     Q, hass, cards, fail, lamps: LAMPS, errors, log: logRows, commit, mountLog, logLine,

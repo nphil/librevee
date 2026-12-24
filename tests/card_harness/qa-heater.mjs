@@ -808,6 +808,26 @@ item("leaving the page while holding the stepper stops the repeat and sends the 
   const c = await calls(200); const sets = c.filter((x) => x.text === "input_number.set_value").length;
   return [a === b && !timers && sets === 1, `value ${a} -> ${b} after removal, still held ${timers}, set_value calls ${sets}`];
 });
+item("stepper: a press that becomes a page scroll changes nothing, a tap just before it still counts", async () => {
+  const press = (type) => ev(`QA.q('.lv-step-up').dispatchEvent(new PointerEvent('${type}', { button: 0, bubbles: true, pointerType: 'touch' }))`);
+  await open(GL); await mark(); const v0 = await txt(".lv-stepper-val");
+  await press("pointerdown"); const during = await txt(".lv-stepper-val"); await press("pointercancel"); await press("pointerleave");
+  const after = await txt(".lv-stepper-val"); const a = await calls(800);
+  await mark(); await tap(".lv-step-up"); await press("pointerdown"); await press("pointercancel"); const b = await calls(800);
+  const sets = b.filter((c) => c.text === "input_number.set_value");
+  return [during !== v0 && after === v0 && !a.length && sets.length === 1 && has(b, "input_number.set_value", { value: 67 }), `${v0} -> ${during} -> ${after} ; scroll: ${fmt(a)} ; tap, then scroll: ${fmt(b)}`];
+});
+item("run mode Off also stops a heater that was started another way while the helper says Off", async () => {
+  await open("theme=glass&heater=esphome&link=1&state=heating&runmode=Off"); await mark(); await click('[data-run="off"]'); const on = await calls();
+  await open("theme=glass&heater=esphome&link=1&state=off&runmode=Off"); await mark(); await click('[data-run="off"]'); const off = await calls();
+  return [has(on, "climate.set_hvac_mode", { hvac_mode: "off" }) && !off.length, `running: ${fmt(on)} ; already off: ${fmt(off)}`];
+});
+item("settings sheet: the room sensor is read again every time it opens", async () => {
+  await open(GL); await mark();
+  await click(".lv-gear"); await sleep(300); await click(".lv-sheet-close"); await sleep(600); await click(".lv-gear"); const c = await calls(500);
+  const n = c.filter((x) => x.text === "librevee/room_sensor/get").length;
+  return [n === 2 && !(await prop(".lv-sheet .lv-select", "disabled")), `reads: ${n}`];
+});
 item("visual editor: typed text survives state changes inside Home Assistant's shadow roots", async () => {
   await open(`${GL}&editor=1`);
   const v = await J(`const H = LibreveeHarness, host = document.createElement("div"); host.attachShadow({ mode: "open" }); document.body.appendChild(host);
