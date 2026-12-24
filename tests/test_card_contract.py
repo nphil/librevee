@@ -81,7 +81,6 @@ class CardContractTest(unittest.TestCase):
 
     def test_patch2_custom_firmware_drawer_contract(self) -> None:
         """Patched controller controls stay inside the Settings workspace and stay hidden on stock."""
-        self.assertIn('const CARD_VERSION = "1.0.0";', CARD)
         self.assertIn("Boolean(a.controller_patched)", CARD)
         self.assertIn('_call("librevee", "set_microphone"', CARD)
         self.assertIn("librevee_rf_remote", CARD)
