@@ -286,23 +286,26 @@ event:
       id: light_button_event
       name: "Light Button"
 
-# 25 kHz hardware PWM RGB Night Light (PA2 = Red, PA11 = Green, PA3 = Blue)
+# RGB night light (PA2 = Red, PA11 = Green, PA3 = Blue) at the 2 kHz of the stock firmware: with a
+# higher frequency the pulses for low brightness get too short for the LEDs to light up at all.
 output:
   - platform: libretiny_pwm
     id: pwm_red
     pin: PA2
-    frequency: 25000 Hz
+    frequency: 2000 Hz
   - platform: libretiny_pwm
     id: pwm_green
     pin: PA11
-    frequency: 25000 Hz
+    frequency: 2000 Hz
   - platform: libretiny_pwm
     id: pwm_blue
     pin: PA3
-    frequency: 25000 Hz
+    frequency: 2000 Hz
 
 light:
-  - platform: rgb
+  # Drives the LEDs like the stock firmware: linear brightness, the three colours together limited to
+  # the power of one (the plain `rgb` platform would allow three times as much).
+  - platform: librevee_h7131
     id: night_light
     name: "Night Light"
     red: pwm_red

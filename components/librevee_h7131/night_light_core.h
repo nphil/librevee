@@ -72,6 +72,32 @@ inline float nl_shimmer_4(uint32_t now_ms, float rate) {
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
+// LED drive
+// ---------------------------------------------------------------------------
+
+struct NightLightDuty {
+  float r, g, b;
+};
+
+// Duty of the three LED channels, with the stock firmware's (1.00.29) numbers: the brightness is
+// linear, the colours together never get more than one full channel, green and blue are weakened to
+// make white white, and no pulse is shorter than 6 of its 2000 steps. The stock firmware takes the
+// colours as linear too; here they are sRGB, which keeps orange orange, and effects fade evenly.
+inline NightLightDuty night_light_duty(float brightness, float color_brightness, float r, float g, float b) {
+  static constexpr float COLOR_GAMMA = 2.2f;
+  static constexpr float GREEN = 0.6f;
+  static constexpr float BLUE = 0.9f;
+  static constexpr float STEP = 1.0f / 2000.0f;
+  const auto linear = [color_brightness](float c) {
+    return std::pow(detail::nl_clamp01(color_brightness * c), COLOR_GAMMA);
+  };
+  const float lr = linear(r), lg = linear(g), lb = linear(b);
+  const float scale = detail::nl_clamp01(brightness) / std::max(1.0f, lr + lg + lb);
+  const auto drive = [](float duty) { return duty < STEP ? 0.0f : std::max(duty, 6.0f * STEP); };
+  return {drive(lr * scale), drive(lg * scale * GREEN), drive(lb * scale * BLUE)};
+}
+
+// ---------------------------------------------------------------------------
 // A. 60 fps Custom Night Light Engine
 // ---------------------------------------------------------------------------
 

@@ -2209,6 +2209,32 @@ static void test_night_mode_from_home_assistant() {
   s.finish();
 }
 
+static void test_night_light_drive() {
+  g_test = "the night light is visible at every brightness and never gets more power than the stock firmware gives it";
+  const auto amber = [](float brightness) { return night_light_duty(brightness, 1.0f, 1.0f, 147 / 255.0f, 41 / 255.0f); };
+  CHECK(amber(0.22f).r > 0.10f);  // it was 1.4 % and looked off
+  float last = 0.0f;
+  for (int pct = 1; pct <= 100; pct++) {
+    const NightLightDuty d = amber(pct / 100.0f);
+    CHECK(d.r >= 0.003f && d.g >= 0.003f && d.r >= last);
+    last = d.r;
+  }
+  CHECK(std::fabs(amber(0.8f).r / amber(0.2f).r - 4.0f) < 0.01f);  // linear
+  CHECK(amber(0.5f).r > amber(0.5f).g && amber(0.5f).g > amber(0.5f).b);
+
+  const NightLightDuty red = night_light_duty(1.0f, 1.0f, 1.0f, 0.0f, 0.0f);
+  CHECK(red.r == 1.0f && red.g == 0.0f && red.b == 0.0f);
+  const NightLightDuty white = night_light_duty(1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+  CHECK(std::fabs(white.r - 1.0f / 3) < 0.001f && std::fabs(white.g - 0.2f) < 0.001f && std::fabs(white.b - 0.3f) < 0.001f);
+  for (int i = 0; i < 1000; i++) {
+    const NightLightDuty d = night_light_duty(1.0f, 1.0f, (i % 10) / 9.0f, (i / 10 % 10) / 9.0f, (i / 100) / 9.0f);
+    CHECK(d.r + d.g / 0.6f + d.b / 0.9f <= 1.02f);
+  }
+  const NightLightDuty off = night_light_duty(0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+  const NightLightDuty dark = night_light_duty(1.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+  CHECK(off.r == 0.0f && off.g == 0.0f && off.b == 0.0f && dark.r == 0.0f && dark.g == 0.0f && dark.b == 0.0f);
+}
+
 static void latency_report() {
   std::printf("latency in ms after the climate call, min/median/max over 39 phases of the poll cycle\n");
   print_latency("power on", Act::POWER_ON);
@@ -2297,6 +2323,7 @@ int main(int argc, char **argv) {
   test_light_button_double();
   test_light_button_night_mode();
   test_night_mode_from_home_assistant();
+  test_night_light_drive();
   test_night_light_custom_engine();
   test_heater_glow_states();
   test_night_light_ddp_receiver();

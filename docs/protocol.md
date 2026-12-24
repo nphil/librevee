@@ -17,9 +17,9 @@ The Govee H7131 uses a split two-processor architecture:
 | --- | --- | --- |
 | `PA14` | UART0 TX (Wi-Fi -> Control MCU) | `9600` baud, `8N1` |
 | `PA13` | UART0 RX (Control MCU -> Wi-Fi) | `9600` baud, `8N1` |
-| `PA2` | RGB Night Light — **Red** | Hardware PWM (`libretiny_pwm`), `25 kHz` |
-| `PA11` | RGB Night Light — **Green** | Hardware PWM (`libretiny_pwm`), `25 kHz` |
-| `PA3` | RGB Night Light — **Blue** | Hardware PWM (`libretiny_pwm`), `25 kHz` |
+| `PA2` | RGB Night Light — **Red** | Hardware PWM (`libretiny_pwm`), `2 kHz` |
+| `PA11` | RGB Night Light — **Green** | Hardware PWM (`libretiny_pwm`), `2 kHz` |
+| `PA3` | RGB Night Light — **Blue** | Hardware PWM (`libretiny_pwm`), `2 kHz` |
 
 > **Important:** Because `PA14`/`PA13` is UART0, ESPHome configs **must** set `logger: baud_rate: 0` so log output never corrupts the MCU serial protocol.
 
@@ -241,6 +241,7 @@ Panel keys and lights (traced 2026-12-24, with a person at the panel):
 - `16` (empty) every 5 s, as `librevee_h7131` does.
 - No call site sends `15` (target temperature), although the command table lists it. `librevee_h7131` no longer transmits `15` either (clamping, local state, immediate climate publish, and the RX boot-zero guard remain intact).
 - `F3` follows the network (`Govee_NetDisplay_WifiStatus_Handle`, `0x9B0203F8`): `01` while connecting or pairing, `02` when connected, `00` when the heater is off or its display sleeps.
+- The night light PWM runs at 2 kHz (`pwmout_period_us(500)`, `0x9B01E2EC`) in 2000 steps (`0x9B02FAF8`, `0x9B02FA70`): each colour is `value × 2000 / 255`; if the three add up to more than 2000 they are scaled down to 2000; then the brightness is applied linearly (`× percent / 100`), values of 1 to 5 become 6, green is multiplied by 0.6 and blue by 0.9. `night_light_duty()` uses the same limits. Until `heater-fw-2026.12.24c` ESPHome's `rgb` platform drove it at 25 kHz with gamma 2.8 and no common limit: 22 % came out as 1.4 % duty in 0.6 µs pulses, which the LEDs do not show, and white at 100 % got three times the power the stock firmware allows.
 - A light button press toggles the night light and nothing else (`Govee_DeviceClassServcie_NightLight_Handle(2)`, `0x9B02E1DC`), after clearing its copy of `F2[4]` so that the next press counts at once.
 - No retransmits and no acknowledgements in either direction; frames are at least about 95 ms apart.
 - **No independent fan-speed control (verified 2026-12-16):** Every call to `HAL_DeviceUart_Send` (`0x9B0398CC`) goes through `Govee_Uart_Protocol_Package` (`0x9B029B68`) and the 20-entry command table above. `Govee_DeviceClass_DeviceShift_Set` (`0x9B02DDD4`) accepts only shifts `1..4`, and `GOVEE_DEV_MODE_FAN` inside `Govee_DeviceClass_DeviceMode_Set` (`0x9B02DF98`) hardcodes shift `4` with no speed parameter. Cross-checked against the Govee Android app (`dex_006`/`dex_026`): the H7131 UI defines only five mode controls (`gear_1`, `gear_2`, `gear_3`, `fan`, `auto`). Modifying the Wi-Fi firmware cannot add separate fan-speed control because the RTL8720CF has no direct fan wiring.

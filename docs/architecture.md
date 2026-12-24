@@ -48,7 +48,7 @@ H7131 (RTL8720CF, SW 1.00.30)
 ```
 H7131 (RTL8720CF, ESPHome + LibreTiny)
    ├── UART0 (PA14 TX / PA13 RX, 9600 8N1) ◄──► H7131 Control MCU (55 10 / AA 10 protocol)
-   ├── Hardware PWM 25 kHz (PA2/PA11/PA3)  ───► Built-in RGB Night Light
+   ├── Hardware PWM 2 kHz (PA2/PA11/PA3)   ───► Built-in RGB Night Light
    └── Native Encrypted ESPHome API        ◄──► Home Assistant ESPHome Integration
                                                        │
                                                        ▼
