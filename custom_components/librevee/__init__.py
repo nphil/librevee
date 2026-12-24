@@ -357,6 +357,18 @@ def _mac_connections(entry: ConfigEntry) -> set[tuple[str, str]]:
     return {(dr.CONNECTION_NETWORK_MAC, mac)}
 
 
+def _mac_from_esphome_entry(hass: HomeAssistant, host: str, noise_psk: str) -> str | None:
+    """The lamp's MAC from Home Assistant's own ESPHome entry for it (same address and key), if any.
+
+    Librevee learns the MAC on its first connection. This covers a lamp that is already lost when a
+    version that can follow it starts for the first time.
+    """
+    for entry in hass.config_entries.async_entries("esphome"):
+        if entry.unique_id and entry.data.get(CONF_HOST) == host and entry.data.get("noise_psk") == noise_psk:
+            return dr.format_mac(entry.unique_id)
+    return None
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Librevee config entry."""
     if entry.data.get(CONF_AI):
@@ -438,7 +450,9 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             options=options,
             versions=data.get(CONF_VERSIONS),
             on_host_changed=_host_changed,
-            mac=data.get(CONF_MAC),
+            mac=data.get(CONF_MAC)
+            or (use_esphome and _mac_from_esphome_entry(hass, data[CONF_HOST], options[CONF_ESPHOME_NOISE_PSK].strip()))
+            or None,
             esphome_name=data.get(CONF_ESPHOME_NAME),
             on_identity=_identity_learnt,
         )

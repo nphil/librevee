@@ -266,6 +266,33 @@ class TestLampAddress(LampTestCase):
         await asyncio.sleep(0.2)
         self.assertEqual(self.queries, queries)  # nothing is broadcast while connected
 
+    async def test_a_lamp_lost_before_its_mac_was_learnt_is_found_through_the_esphome_entry(self) -> None:
+        """First start of a version that can follow lamps, with the lamp already at another address."""
+
+        def esphome_entry(host: str, mac: str) -> None:
+            native = ConfigEntry(
+                version=1,
+                minor_version=1,
+                domain="esphome",
+                title="Native",
+                data={"host": host, "noise_psk": VALID_PSK},
+                source="user",
+                unique_id=mac,
+                options={},
+                discovery_keys=MappingProxyType({}),
+                subentries_data=None,
+            )
+            self.hass.config_entries._entries[native.entry_id] = native
+
+        esphome_entry("192.0.2.30", OTHER_MAC)  # another device that shares the key
+        esphome_entry(OLD_IP, MAC)
+        self.net.devices[NEW_IP] = _Device()
+        self.replies = {NEW_IP: "H6072"}
+        entry = self._entry()
+        lamp = await self._setup(entry)
+        await self._moved(lamp, entry, NEW_IP)
+        self.assertEqual(entry.data[CONF_MAC], MAC)
+
     async def test_the_lookup_picks_the_right_one_of_two_lamps_of_a_model(self) -> None:
         other = "192.0.2.30"
         self.net.devices = {other: _Device(mac=OTHER_MAC, device_id="11:22"), NEW_IP: _Device()}
