@@ -173,7 +173,18 @@ Both chips on both lamps implement software-assisted A/B rollback so an applicat
 3. **6-boot confirmation & Bank B rollback:** Tracks unconfirmed boots in Bank B's last 4 KiB sector (`0x73000` on H6072; `0xD1000` on H60B0). Once BLE + app tasks run cleanly for >60 s, marks the sector `0xFC` (healthy). If Bank B crashes or hangs 6 times in a row, `BootGuard` verifies hardware remap registers (`0x50000018 == BANK_B_OFFSET && 0x50000014 == 0x01000000`), bit-clears Bank B's `+0x58` check word (`0x51525251 → 0`), and resets — causing the mask ROM to boot untouched golden stock from Bank A.
 
 ### Honest Residual Risk Boundaries
-Neither rollback mechanism can recover from (a) a corrupt header or early crash *before* `setup()` / `user_entry(0)` runs, or (b) power loss during the one-time write that places a golden stock anchor in Bank A. Those rare cases require wired serial recovery (`PA2`/`PA3` on FR801xH; UART download pins on AmebaZ2).
+Neither rollback mechanism can recover from (a) a corrupt header or early crash *before* `setup()` / `user_entry(0)` runs, or (b) power loss during the one-time write that places a golden stock anchor in Bank A. Those rare cases require wired serial recovery (`PA2`/`PA3` on FR801xH; UART download pins on AmebaZ2). A half-written Bank A is as dangerous as a corrupt one: the controller's boot ROM does not check images and a rollback does not look at Bank A first, so an interrupted Bank A flash must be repeated until it verifies.
+
+### Known Faults of the Live Controller Images (simulator review, 2026-12-24)
+None is worth a controller flash on its own. Bundle them into the next controller build:
+
+| Lamp | Fault | Smallest fix | Until then |
+|---|---|---|---|
+| H6072 `v9` | With microphone reports on (`E2 1`) the patch empties the audio buffer on every pass, so the stock music modes starve. | Drain only the samples above 256. | The Wi-Fi firmware pauses the reports while a stock music mode runs. |
+| H6072 `v9` | A stream that ends without its lease-0 frame within 1 s of the 23.3 h clock wrap can stay on screen; a fast baud rate can revert once at the same moment. | Compare elapsed time modulo `0x05000000`. | The Wi-Fi firmware always ends a stream with lease 0. |
+| H60B0 `v3` | Leaving a stock music mode stops the audio analysis, and `E2 1` alone does not restart it. | Restart the analysis on `E2 1`. | The Wi-Fi firmware sends `E2 0`, `E2 1` when the reports fall silent. |
+| H60B0 `v3` | An `E0` frame lights a lamp that is switched off (the H6072 image already ignores it). | Check bit 0 of `0x20004609` before switching the rails on; still accept lease 0. | The Wi-Fi firmware stops the stream when the lamp reports off. |
+| H60B0 `v3` | Rounding lets the combined power cap reach 1027.9 of 1024 (+0.38 %). | Round the load up. | Not noticeable. |
 
 ---
 
@@ -198,6 +209,7 @@ Neither rollback mechanism can recover from (a) a corrupt header or early crash 
 - **Hard safety invariants built into both uploaders:**
   - Always defaults to `--dry-run` (must pass `--flash` explicitly).
   - Enforces `--expect-running-version` and `--expect-target-bank` so Bank A is never overwritten accidentally.
+  - Refuses to write anything but the unmodified factory image (checked by SHA-256) into Bank A, the BootGuard fallback, and says what to do if a Bank A flash is interrupted.
   - Enforces a `< 3.8 s` chunk/erase window guard (under the FR801xH 5 s BLE OTA watchdog) with zero streaming retries.
   - Performs **100% pre-reboot `0x06` flash read-back verification** (using the `+0x80000` un-remapped alias for H6072 Bank A) before ever sending `0x09` commit/reboot.
   - Always ensures Bank A holds golden unmodified stock before flashing `BootGuard + Patch 2` into Bank B.

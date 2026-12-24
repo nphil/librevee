@@ -4,11 +4,13 @@
   "codeowners": ["@nphil"],
   "config_flow": true,
   "dependencies": ["http", "lovelace", "websocket_api"],
-  "after_dependencies": ["esphome"],
+  "after_dependencies": ["esphome", "network", "zeroconf"],
+  "dhcp": [{ "registered_devices": true }],
   "documentation": "https://github.com/nphil/librevee",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/nphil/librevee/issues",
   "requirements": [],
-  "version": "0.7.1"
+  "version": "0.8.0",
+  "zeroconf": ["_esphomelib._tcp.local."]
 }

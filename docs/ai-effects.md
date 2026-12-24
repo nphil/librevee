@@ -231,7 +231,7 @@ The LLM output schema is the spec minus anything the software can decide: no seg
 }
 ```
 
-Software then derives `parts`, speeds, directions, which H60B0 pair is lit, and roles. (When animated output is on, `motion` options come from capabilities; before the encoder is verified the prompt offers only `none`.)
+The model names no speed: motion speed follows `energy` (calm 28, medium 50, lively 76). Software then derives `parts`, directions, which H60B0 pair is lit, and roles. (When animated output is on, `motion` options come from capabilities; before the encoder is verified the prompt offers only `none`.)
 
 ## 6. Themes
 
