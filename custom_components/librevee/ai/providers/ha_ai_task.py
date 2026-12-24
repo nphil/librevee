@@ -108,7 +108,7 @@ class HaAiTaskProvider(Provider):
         self._s = settings
         self.local = settings.local  # unknown where it runs: the user says; else rate limited
 
-    async def async_complete(
+    async def _async_complete(
         self,
         messages: list[dict[str, Any]],
         *,

@@ -8,6 +8,7 @@ import base64
 from datetime import date
 import io
 import contextlib
+from dataclasses import replace
 import json
 import sys
 import types
@@ -409,6 +410,50 @@ class ManagerTest(AiCase):
             self.assertEqual(self.ai.status()["usage"]["requests_hour"], 2)
             self.ai.provider.local = True
             self.assertEqual((await self.generate(lamp, mode="prompt", prompt="4"))["source"], "ai")
+
+    async def test_an_odd_token_count_does_not_lose_the_answer(self) -> None:
+        self.configure()
+        status, body, delay = chat(GOOD)
+        self.fake.script = [(status, {**body, "usage": {"total_tokens": "lots"}}, delay)]
+        lamp, _ = await self.lamp("H6072")
+        res = await self.generate(lamp, mode="prompt", prompt="x")
+        self.assertEqual((res["source"], self.ai.status()["usage"]["tokens_day"]), ("ai", 0))
+
+    async def test_the_night_limit_leaves_a_look_the_user_holds_alone(self) -> None:
+        lamp, _ = await self.lamp("H6072")
+        self.context = replace(self.context, night=True)
+        made = (await self.generate(lamp, mode="surprise", seed=5))["spec"]
+        self.assertLessEqual(made["brightness_pct"], 40)
+        await self.ai.async_apply_spec({"light.test_lamp": lamp}, {"spec": {**made, "brightness_pct": 80}})
+        self.assertEqual(lamp.state.brightness, 80)
+
+    async def test_asking_for_brightness_works_at_night(self) -> None:
+        lamp, _ = await self.lamp("H6072")
+        self.context = replace(self.context, night=True)
+        base = {**(await self.generate(lamp, mode="surprise", seed=5))["spec"], "brightness_pct": 40}
+
+        async def refine(spec: dict[str, Any], text: str) -> dict[str, Any]:
+            res = await self.generate(lamp, mode="refine", refine=text, base_spec=spec, seed=1, use_ai="never")
+            return res["spec"]
+
+        brighter = await refine(base, "brighter")
+        self.assertEqual(brighter["brightness_pct"], 60)
+        self.assertEqual((await refine(brighter, "warmer"))["brightness_pct"], 60)  # kept
+        self.configure()
+        self.fake.script = [chat({**GOOD, "brightness_pct": 90})]
+        asked = await self.generate(lamp, mode="prompt", prompt="a sunset at 90%", seed=2)
+        self.assertEqual(asked["spec"]["brightness_pct"], 90)
+        invented = await self.generate(lamp, mode="prompt", prompt="a sunset", seed=3)
+        self.assertEqual(invented["spec"]["brightness_pct"], 40)
+
+    async def test_undo_brings_back_what_was_showing(self) -> None:
+        lamp, _ = await self.lamp("H6072")
+        await lamp.async_turn_on(brightness_pct=33)
+        await lamp.async_save_look("Mine")
+        await lamp.async_apply_look("snapshot", "Mine")
+        res = await self.ai.async_generate({"light.test_lamp": lamp}, {"mode": "surprise", "seed": 4})
+        await self.ai.async_revert(res["undo_token"])
+        self.assertEqual((lamp.state.active, lamp.state.brightness), ({"kind": "snapshot", "name": "Mine"}, 33))
 
     async def test_apply_changes_the_lamp_and_undo_restores_it(self) -> None:
         lamp, fake = await self.lamp("H6072")

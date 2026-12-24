@@ -5,8 +5,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import json
+import logging
 import re
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProviderError(Exception):
@@ -28,7 +31,6 @@ class Provider(ABC):
     kind: str
     local: bool = True  # local providers are not rate limited
 
-    @abstractmethod
     async def async_complete(
         self,
         messages: list[dict[str, Any]],
@@ -38,7 +40,32 @@ class Provider(ABC):
         seed: int,
         image: str | None = None,
     ) -> Completion:
-        """One model call. `image` is a data URL (JPEG). Raises ProviderError."""
+        """One model call. `image` is a data URL (JPEG). Raises ProviderError only."""
+        try:
+            return await self._async_complete(
+                messages, schema=schema, temperature=temperature, seed=seed, image=image
+            )
+        except ProviderError:
+            raise
+        except Exception as err:  # noqa: BLE001 - e.g. a missing agent raises voluptuous.Invalid
+            _LOGGER.warning("The AI provider (%s) failed", self.kind, exc_info=True)
+            raise ProviderError(
+                "ai_error",
+                "the AI service failed; check that it is still set up and running "
+                "(the Home Assistant log has the cause)",
+            ) from err
+
+    @abstractmethod
+    async def _async_complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        schema: dict[str, Any],
+        temperature: float,
+        seed: int,
+        image: str | None = None,
+    ) -> Completion:
+        """The provider's own call; anything it raises reaches the caller as a ProviderError."""
 
     @abstractmethod
     async def async_test(self) -> dict[str, Any]:

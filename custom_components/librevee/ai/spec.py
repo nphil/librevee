@@ -312,9 +312,12 @@ def derive_spec(
 
 
 def validate_spec(
-    raw: object, sku: str, *, night: bool = False, hd: bool = False
+    raw: object, sku: str, *, night: bool = False, night_ceiling: int = NIGHT_BRIGHTNESS, hd: bool = False
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """Clamp any spec to what `sku` can show. Returns the clean spec and a report.
+
+    `night` limits a look being made now (warmer, at most `night_ceiling` percent). A look the user
+    already holds or picked is played without it.
 
     Raises ValueError only when nothing usable is left (not an object, no colours).
     """
@@ -350,7 +353,7 @@ def validate_spec(
 
     brightness = _int(raw.get("brightness_pct"), 80)
     min_bri = H60B0_HD_MIN_BRIGHTNESS if (hd and sku == "H60B0") else MIN_BRIGHTNESS
-    clean_brightness = int(_clamp(brightness, min_bri, NIGHT_BRIGHTNESS if night else 100))
+    clean_brightness = int(_clamp(brightness, min_bri, night_ceiling if night else 100))
     if clean_brightness != brightness:
         report["clamped"].append("brightness_pct")
 
@@ -593,7 +596,8 @@ def llm_schema(*, hd: bool = False, sku: str = "H6072") -> dict[str, Any]:
 
 
 def spec_from_model(
-    raw: object, sku: str, *, theme: str | None = None, night: bool = False, hd: bool = False
+    raw: object, sku: str, *, theme: str | None = None, night: bool = False,
+    night_ceiling: int = NIGHT_BRIGHTNESS, hd: bool = False
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """Model output (already parsed JSON) to a validated spec. Raises ValueError if unusable."""
     if not isinstance(raw, dict):
@@ -637,4 +641,4 @@ def spec_from_model(
         smooth=smooth if hd else None,
         speed=speed if hd else None,
     )
-    return validate_spec(spec, sku, night=night, hd=hd)
+    return validate_spec(spec, sku, night=night, night_ceiling=night_ceiling, hd=hd)

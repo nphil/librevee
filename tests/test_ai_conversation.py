@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import voluptuous as vol
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 
@@ -87,6 +88,14 @@ class ConversationProviderTest(ConversationCase):
             self.replies = [reply]
             res = await self.generate(lamp, mode="prompt", prompt="x", seed=1)
             self.assertEqual((res["source"], res["fallback_reason"]), ("rules", reason))
+
+    async def test_a_missing_agent_falls_back_to_the_rules(self) -> None:
+        # `conversation.process` validates the agent id and raises voluptuous.Invalid, not a HA error.
+        lamp, _ = await self.lamp()
+        self.replies = [vol.Invalid("invalid agent ID")]
+        res = await self.generate(lamp, mode="prompt", prompt="x", seed=1)
+        self.assertEqual((res["source"], res["fallback_reason"]), ("rules", "ai_error"))
+        self.assertEqual((await self.ai.provider.async_test())["code"], "ai_error")
 
     async def test_photo_uses_the_local_extractor_and_sends_no_image(self) -> None:
         provider = self.ai.provider

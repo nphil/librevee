@@ -14,7 +14,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
 from ..ai import AiError
-from ..ai.context import build_context
 from ..ai.render import Render, async_apply, render
 from ..ai.spec import validate_spec
 from ..lamp import LampState, LibreveeLamp, approx_rgb
@@ -193,14 +192,9 @@ def _palette(lamp: LibreveeLamp, item: dict[str, Any]):
     return stops, gradient, options
 
 
-def _spec(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, Any]) -> dict[str, Any]:
+def _spec(lamp: LibreveeLamp, item: dict[str, Any]) -> dict[str, Any]:
     try:
-        spec, _ = validate_spec(
-            item.get("spec"),
-            lamp.sku,
-            night=build_context(hass).night,
-            hd=lamp.supports_hd_stream,
-        )
+        spec, _ = validate_spec(item.get("spec"), lamp.sku, hd=lamp.supports_hd_stream)
     except ValueError as err:
         raise AiError("invalid_format", f"not a usable look: {err}") from err
     return spec
@@ -245,7 +239,7 @@ def frames_result_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, A
                 normalize_stream_spec(rendered.stream_spec), num_pixels=px, h60b0=is_h60b0
             )
     if kind == "spec" and lamp.supports_hd_stream:
-        rendered = render(_spec(hass, lamp, item), lamp)
+        rendered = render(_spec(lamp, item), lamp)
         if rendered.stream_spec is not None:
             return render_stream_preview_frames(
                 normalize_stream_spec(rendered.stream_spec), num_pixels=px, h60b0=is_h60b0
@@ -272,7 +266,7 @@ def loop_for(hass: HomeAssistant, lamp: LibreveeLamp, item: dict[str, Any]) -> L
     if kind == "palette":
         stops, gradient, options = _palette(lamp, item)
         return render_loop(lamp, render_palette(lamp, stops, gradient=gradient, motion=_motion_of(item), **options))
-    return render_loop(lamp, render(_spec(hass, lamp, item), lamp))
+    return render_loop(lamp, render(_spec(lamp, item), lamp))
 
 
 # -- playing an item (the preview) -----------------------------------------------------------
@@ -311,7 +305,7 @@ def prepare_apply(
         rendered.name = item.get("name") or "Palette"
         return rendered.name, lambda: async_apply(lamp, rendered)
     if kind == "spec":
-        spec = _spec(hass, lamp, item)
+        spec = _spec(lamp, item)
         rendered = render(spec, lamp)
         return str(spec.get("name") or "AI look"), lambda: async_apply(lamp, rendered)
     raise AiError("invalid_format", f"a {kind!r} cannot be previewed")

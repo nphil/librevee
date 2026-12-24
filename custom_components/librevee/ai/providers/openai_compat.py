@@ -75,7 +75,7 @@ class OpenAICompatProvider(Provider):
         except aiohttp.ClientError as err:
             raise ProviderError("ai_error", f"cannot reach the model server: {err}") from err
 
-    async def async_complete(
+    async def _async_complete(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -126,7 +126,9 @@ class OpenAICompatProvider(Provider):
                     content = body["choices"][0]["message"]["content"]
                 except (KeyError, IndexError, TypeError) as err:
                     raise ProviderError("ai_invalid", "unexpected answer shape") from err
-                tokens = int((body.get("usage") or {}).get("total_tokens") or 0)
+                usage = body.get("usage")  # only counted: an odd one must not lose a good answer
+                tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+                tokens = tokens if isinstance(tokens, int) else 0
                 return Completion(content, round((time.monotonic() - started) * 1000), tokens)
         raise ProviderError("ai_error", "no response format accepted")  # pragma: no cover
 

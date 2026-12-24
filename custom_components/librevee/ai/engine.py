@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 import random
+import re
 from typing import Any
 
 from . import palette as pal
@@ -145,6 +146,15 @@ def _energy(wildness: str, ctx: Context, theme: dict[str, Any] | None) -> str:
 
 def _has_word(text: str, words: tuple[str, ...]) -> bool:
     return any(themes.find_word(text, w) >= 0 for w in words)
+
+
+_BRIGHTER = ("brighter", "lighter", "brighten")
+
+
+def asks_brightness(text: str) -> bool:
+    """True when a request says itself how bright: "brighter", or a percentage."""
+    text = text.lower()
+    return _has_word(text, _BRIGHTER) or re.search(r"\d\s*(%|percent)", text) is not None
 
 
 def _prompt_colours(text: str) -> list[pal.Rgb]:
@@ -458,7 +468,7 @@ def _from_base(
         energy = ENERGIES[max(0, min(2, step))]
         if any(w in text for w in ("darker", "dimmer", "dim")):
             brightness -= 20
-        if any(w in text for w in ("brighter", "lighter")):
+        if any(w in text for w in _BRIGHTER):
             brightness += 20
     if hd:
         base_motion = (body.get("motion") or {}).get("type", "none")

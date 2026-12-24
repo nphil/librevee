@@ -64,7 +64,7 @@ class HaConversationProvider(Provider):
     def control(self) -> bool | None:
         return has_control(self._hass, self._s.entity_id)
 
-    async def async_complete(
+    async def _async_complete(
         self,
         messages: list[dict[str, Any]],
         *,
