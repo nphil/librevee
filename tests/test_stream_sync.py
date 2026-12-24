@@ -7,6 +7,7 @@ import base64
 import json
 from typing import Any
 import unittest
+from unittest.mock import patch
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
@@ -892,6 +893,53 @@ class StreamSyncIntegrationTest(PlatformTestCase):
             await lyra.async_stop()
             await upl.async_stop()
 
+    async def test_unloading_the_synced_mic_lamp_leaves_the_group_and_gives_the_mic_back(self) -> None:
+        lyra, cli_lyra = await self._make_h6072(initial_mic_on=False)
+        upl, _cli_upl = await self._make_h60b0()
+        try:
+            e_lyra = lyra.primary_entity_id
+            e_upl = upl.primary_entity_id
+            assert e_lyra and e_upl
+            sound_spec = {"colors": ["#ff4000", "#0080ff"], "motion": "sound", "speed": 60}
+            await self.sync_mgr.async_start_sync([e_lyra, e_upl], sound_spec, mode="mirror")
+            cli_lyra.switch_calls.clear()
+
+            await lyra.async_stop()  # what unloading (reloading) the lamp's config entry does
+            await self.hass.async_block_till_done()
+
+            self.assertEqual(self.sync_mgr.status()["groups"], [])
+            self.assertEqual(cli_lyra.switch_calls, [(7, False)])
+            self.assertIs(upl.stream_runner._mic_reader, upl.stream_runner._default_mic_reader)
+        finally:
+            await self.sync_mgr.async_stop_sync(None)
+            await upl.async_stop()
+
+    async def test_a_lamp_reloaded_before_its_mic_could_be_switched_off_gets_it_switched_off(self) -> None:
+        lyra, cli_lyra = await self._make_h6072(initial_mic_on=False)
+        upl, _cli_upl = await self._make_h60b0()
+        lyra2 = None
+        try:
+            e_lyra = lyra.primary_entity_id
+            e_upl = upl.primary_entity_id
+            assert e_lyra and e_upl
+            sound_spec = {"colors": ["#ff4000", "#0080ff"], "motion": "sound", "speed": 60}
+            await self.sync_mgr.async_start_sync([e_lyra, e_upl], sound_spec, mode="mirror")
+            cli_lyra.push_state(5, False)  # the mic lamp is offline when its entry is reloaded
+            await self.hass.async_block_till_done()
+            await lyra.async_stop()
+
+            lyra2, cli_lyra2 = await self._make_h6072(initial_mic_on=True)  # the sync left it on
+            for _ in range(100):
+                if cli_lyra2.switch_calls:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(cli_lyra2.switch_calls, [(7, False)])
+        finally:
+            await self.sync_mgr.async_stop_sync(None)
+            if lyra2 is not None:
+                await lyra2.async_stop()
+            await upl.async_stop()
+
     async def test_non_sound_motion_with_mic_source_does_not_enable_mic(self) -> None:
         lyra, cli_lyra = await self._make_h6072(initial_mic_on=False)
         upl, cli_upl = await self._make_h60b0()
@@ -913,6 +961,29 @@ class StreamSyncIntegrationTest(PlatformTestCase):
             self.assertEqual(cli_upl.switch_calls, [])
             self.assertIs(lyra.stream_runner._mic_reader, lyra.stream_runner._default_mic_reader)
             self.assertIs(upl.stream_runner._mic_reader, upl.stream_runner._default_mic_reader)
+        finally:
+            await self.sync_mgr.async_stop_sync(None)
+            await lyra.async_stop()
+            await upl.async_stop()
+
+    async def test_a_refused_mic_leaves_the_running_sync_as_it_was(self) -> None:
+        lyra, _cli_lyra = await self._make_h6072(initial_mic_on=False)
+        upl, _cli_upl = await self._make_h60b0()
+        try:
+            eids = [lyra.primary_entity_id, upl.primary_entity_id]
+            flow = {"colors": ["#ff0000", "#0000ff"], "motion": "flow", "speed": 50}
+            started = await self.sync_mgr.async_start_sync(eids, flow, mode="wave")
+            with (
+                patch.object(lyra, "async_set_microphone", side_effect=HomeAssistantError("busy")),
+                self.assertRaises(HomeAssistantError),
+            ):
+                await self.sync_mgr.async_start_sync(eids, {**flow, "motion": "sound"}, mode="wave")
+
+            (group,) = self.sync_mgr._groups.values()
+            self.assertEqual(group.group_id, started["group_id"])
+            self.assertEqual(group.entity_ids, eids)
+            self.assertEqual(group.spec.motion, "flow")
+            self.assertTrue(lyra.stream_runner.active and upl.stream_runner.active)
         finally:
             await self.sync_mgr.async_stop_sync(None)
             await lyra.async_stop()

@@ -11,7 +11,7 @@ from typing import Any
 
 from .. import frames as fr
 from ..ai import palette as pal
-from ..ai.render import Render, _groups, native_frames
+from ..ai.render import Render, _groups, native_frames, show_stream_colors
 from ..lamp import LibreveeLamp
 from ..models import ZONE_IDS
 from ..stream_engine import (
@@ -133,16 +133,22 @@ def palette_to_stream_spec(
     brightness: int = 100,
 ) -> StreamSpec:
     """Convert a palette (up to 16 stops with true positions) into a live `StreamSpec`."""
+    smooth = layout == "smooth" or (layout is None and (gradient or len(stops) >= 5))
+    crisp_bands = not smooth and not gradient
     # Downsample to at most 16 stops while preserving first/last endpoints and true positions
     work: list[Stop]
     if len(stops) <= STREAM_MAX_STOPS:
         work = [(min(1.0, max(0.0, float(p))), c) for p, c in stops]
     else:
         work = [(i / (STREAM_MAX_STOPS - 1), sample(stops, i / (STREAM_MAX_STOPS - 1))) for i in range(STREAM_MAX_STOPS)]
+    if crisp_bands:
+        # Crisp bands change half way between two stops, so stops in the band centres give equal bands.
+        work = [((i + 0.5) / len(work), c) for i, (_, c) in enumerate(work)]
 
     if mirror and len(work) > 1:
         half = [(p * 0.5, c) for p, c in work]
-        back = [(1.0 - p * 0.5, c) for p, c in reversed(work[:-1])]
+        # A last stop short of the end has its own counterpart in the other half.
+        back = [(1.0 - p * 0.5, c) for p, c in reversed(work[:-1] if work[-1][0] >= 1.0 else work)]
         combined = half + back
         if len(combined) > STREAM_MAX_STOPS:
             work = [(i / (STREAM_MAX_STOPS - 1), sample(combined, i / (STREAM_MAX_STOPS - 1))) for i in range(STREAM_MAX_STOPS)]
@@ -163,12 +169,20 @@ def palette_to_stream_spec(
             ((((p + shift) % 1.0) if p + shift > 1.0 else p + shift, p + shift > 1.0, c) for p, c in work),
             key=lambda item: (item[0], 0 if item[1] else 1),
         )
-        edge = sample(work, 1.0 - shift)
+        seam = 1.0 - shift
+        if crisp_bands:
+            # The band starting at the seam moves to the top, the one ending there to the bottom.
+            def off(stop: Stop) -> float:
+                return round(abs(stop[0] - seam), 6)
+
+            top, bottom = min(reversed(work), key=off)[1], min(work, key=off)[1]
+        else:
+            top = bottom = sample(work, seam)
         work = [(p, c) for p, _, c in moved]
         if work[0][0] > 0.0:
-            work.insert(0, (0.0, edge))
+            work.insert(0, (0.0, top))
         if work[-1][0] < 1.0:
-            work.append((1.0, edge))
+            work.append((1.0, bottom))
 
     formatted_stops: list[dict[str, Any]] = []
     for pos, rgb in work:
@@ -176,7 +190,6 @@ def palette_to_stream_spec(
         c = floor(c)
         formatted_stops.append({"pos": round(pos, 4), "color": [c[0], c[1], c[2]]})
 
-    smooth = layout == "smooth" or (layout is None and (gradient or len(stops) >= 5))
     m_raw = str((motion or {}).get("type") or "still").strip().lower()
     if m_raw in ("static", "none"):
         m_type = "still"
@@ -257,6 +270,7 @@ def render_palette(
                 brightness=lamp.state.brightness,
             )
             fallback = stream_spec_fallback_frames(lamp, stream_spec)
+            show_stream_colors(preview, stream_spec, n)
             preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
             preview["white_blend"] = {"warm": stream_spec.warm_white, "cold": stream_spec.cold_white}
             return Render(
@@ -321,6 +335,7 @@ def render_palette(
             brightness=lamp.state.brightness,
         )
         fallback = stream_spec_fallback_frames(lamp, stream_spec)
+        show_stream_colors(preview, stream_spec, n)
         preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
         preview["projector"] = {
             "on": use_ripple or ripple_warm_white > 0 or ripple_cold_white > 0,

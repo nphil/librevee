@@ -13,7 +13,7 @@ from typing import Any
 
 from . import palette as pal
 from . import themes
-from .spec import COLOR_NAMES, ENERGIES, derive_spec, palette_rgb
+from .spec import COLOR_NAMES, ENERGIES, clean_stops, derive_spec, palette_rgb
 
 CANDIDATES = 24
 WILDNESS = ("calm", "balanced", "wild")
@@ -143,11 +143,16 @@ def _energy(wildness: str, ctx: Context, theme: dict[str, Any] | None) -> str:
     return {"calm": "calm", "balanced": "medium", "wild": "lively"}[wildness]
 
 
+def _has_word(text: str, words: tuple[str, ...]) -> bool:
+    return any(themes.find_word(text, w) >= 0 for w in words)
+
+
 def _prompt_colours(text: str) -> list[pal.Rgb]:
     found = []
     for word, hex_ in COLOR_NAMES.items():
-        if word in text:
-            found.append((text.index(word), pal.parse_hex(hex_)))
+        at = themes.find_word(text, word)
+        if at >= 0:
+            found.append((at, pal.parse_hex(hex_)))
     return [c for _, c in sorted(found) if c]
 
 
@@ -156,17 +161,17 @@ def _entries(colours: list[pal.Rgb]) -> list[dict[str, Any]]:
 
 
 _HD_WARM_KEYWORDS = (
-    "cozy", "cosy", "warm", "fireplace", "fire", "hearth", "candle", "reading", "read",
+    "cozy", "cosy", "warm", "fireplace", "fire", "firelight", "fireside", "hearth", "candle", "candlelight", "reading", "read",
     "autumn", "fall", "sunset", "golden", "amber", "honey", "hygge", "lounge", "date", "dinner",
 )
 _HD_MOTION_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("fire", "fireplace", "ember", "hearth", "campfire", "candle", "lava"), "embers"),
+    (("fire", "fireplace", "firelight", "fireside", "ember", "hearth", "campfire", "candle", "candlelight", "lava"), "embers"),
     (("aurora", "northern", "nebula", "cosmos", "galaxy", "twilight", "ocean", "sea", "lagoon"), "aurora"),
-    (("rain", "rainy", "storm", "drizzle", "shower", "waterfall"), "rain"),
+    (("rain", "rainfall", "storm", "drizzle", "shower", "waterfall"), "rain"),
     (("comet", "meteor", "shooting", "star", "laser", "race"), "comet"),
     (("prism", "rainbow", "crystal", "disco", "neon", "cyber", "party", "festival", "pride"), "prism"),
     (("music", "sound", "beat", "rhythm", "audio", "bass", "concert"), "sound"),
-    (("twinkle", "sparkle", "starlight", "fairy", "christmas", "holiday", "snow"), "twinkle"),
+    (("twinkle", "sparkle", "starlight", "fairy", "christmas", "holiday", "snow", "snowfall"), "twinkle"),
     (("calm", "meditate", "sleep", "relax", "breathe", "zen", "reading"), "breathe"),
 )
 
@@ -190,7 +195,7 @@ def _hd_pick_motion(
         if part
     )
     for keywords, motion in _HD_MOTION_KEYWORDS:
-        if any(w in haystack for w in keywords):
+        if _has_word(haystack, keywords):
             speed = {"calm": 28, "balanced": 48, "wild": 72}[wildness]
             if ctx.night:
                 speed = min(speed, 35)
@@ -227,9 +232,9 @@ def _hd_white_blend(
         )
         if part
     )
-    if any(w in haystack for w in ("reading", "read", "study", "focus", "work")):
+    if _has_word(haystack, ("reading", "read", "study", "focus", "work")):
         return {"warm_white": 32, "cold_white": 0 if ctx.night else 18}
-    if any(w in haystack for w in _HD_WARM_KEYWORDS):
+    if _has_word(haystack, _HD_WARM_KEYWORDS):
         return {"warm_white": 22 if energy == "calm" else 16, "cold_white": 0}
     # Check if the palette itself is predominantly warm (orange/gold/amber hues)
     warm_count = 0
@@ -251,9 +256,9 @@ def _h60b0_hd_motor(
 ) -> dict[str, Any]:
     """Choose a tasteful H60B0 Patch 2 custom ripple motor profile for the rules engine."""
     text = prompt.lower()
-    if any(w in text for w in ("pendulum", "sway", "oscillate", "wave", "ocean", "sea", "meditate", "zen")):
+    if _has_word(text, ("pendulum", "sway", "oscillate", "wave", "ocean", "sea", "meditate", "zen")):
         return {"mode": "pendulum", "freq_hz": 20 if ctx.night else 26, "osc_period_s": 10}
-    if any(w in text for w in ("reverse", "backward", "rain", "storm")):
+    if _has_word(text, ("reverse", "backward", "rain", "storm")):
         return {"mode": "reverse", "freq_hz": 22 if ctx.night else 38, "osc_period_s": 6}
     if motion in ("aurora", "breathe", "embers") or energy == "calm" or ctx.night:
         return {"mode": "pendulum", "freq_hz": 20 if ctx.night else 28, "osc_period_s": 9}
@@ -269,19 +274,6 @@ def _h60b0_hd_ripple_white(white_blend: dict[str, int], *, ctx: Context) -> dict
     ww = round(white_blend.get("warm_white", 0) * 0.75)
     cw = 0 if ctx.night else round(white_blend.get("cold_white", 0) * 0.5)
     return {"warm_white": max(0, min(100, ww)), "cold_white": max(0, min(100, cw))}
-
-
-def _hd_stops(palette: list[pal.Rgb]) -> list[dict[str, Any]]:
-    """Build positioned stops from a palette (preserving endpoints with rich intermediate spacing)."""
-    n = len(palette)
-    if n <= 1:
-        c = palette[0] if palette else (255, 255, 255)
-        return [{"pos": 0.0, "color": [c[0], c[1], c[2]]}]
-    denom = n - 1
-    return [
-        {"pos": round(i / denom, 4), "color": [c[0], c[1], c[2]]}
-        for i, c in enumerate(palette)
-    ]
 
 
 def generate(
@@ -386,7 +378,6 @@ def generate(
             white_blend=white_blend,
             ripple_white_blend=ripple_wb,
             motor=motor,
-            stops=_hd_stops(palette),
             smooth=layout != "bands",
         )
     return derive_spec(
@@ -430,6 +421,7 @@ def _from_base(
     if not entries:
         return generate(sku=sku, ctx=ctx, seed=rng.randrange(2**31), hd=hd)
     colours = [palette_rgb(e) for e in entries]
+    before = list(colours)
     energy = base.get("energy") if base.get("energy") in ENERGIES else "medium"
     brightness = int(base.get("brightness_pct") or 70)
     text = refine.lower()
@@ -474,7 +466,7 @@ def _from_base(
         motion = base_motion
         if mode == "refine":
             for keywords, m_name in _HD_MOTION_KEYWORDS:
-                if any(w in text for w in keywords):
+                if _has_word(text, keywords):
                     motion = m_name
                     break
             if any(w in text for w in ("still", "static", "no motion", "stop moving")):
@@ -520,6 +512,11 @@ def _from_base(
                     motor["freq_hz"] = max(15, int(motor.get("freq_hz") or 40) - 15)
                 if any(w in text for w in ("livelier", "faster", "energetic", "wilder")):
                     motor["freq_hz"] = min(180, int(motor.get("freq_hz") or 40) + 20)
+        # A model's own stops keep their places; each takes the new colour of the palette entry it was.
+        stops = [
+            {"pos": s["pos"], "color": colours[min(range(len(before)), key=lambda i: pal.distance(before[i], s["color"]))]}
+            for s in clean_stops(base.get("stops"))
+        ]
         return derive_spec(
             name=str(base.get("name") or "Variation")[:40],
             reason=("A close variation." if mode == "similar" else f"Adjusted: {refine.strip()}"[:90]),
@@ -535,8 +532,8 @@ def _from_base(
             white_blend={"warm_white": ww, "cold_white": cw},
             ripple_white_blend=ripple_wb,
             motor=motor,
-            stops=_hd_stops(colours),
             smooth=base.get("smooth", layout != "bands"),
+            stops=stops,
         )
     return derive_spec(
         name=str(base.get("name") or "Variation")[:40],
@@ -577,7 +574,8 @@ def echo(spec: dict[str, Any]) -> dict[str, Any]:
     body = out["parts"].get("body")
     if body:
         look = dict(body["look"])
-        look["colors"] = list(reversed(look["colors"]))
+        kept = 1 if look.get("type") == "spots" else 0  # the first colour of "spots" is the base
+        look["colors"] = look["colors"][:kept] + look["colors"][kept:][::-1]
         body["look"] = look
     if isinstance(spec.get("stops"), list):
         flipped = [

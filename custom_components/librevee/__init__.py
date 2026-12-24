@@ -47,8 +47,10 @@ from .const import (
     CONF_DEVICE_ID,
     CONF_ENABLE_MQTT_HUB,
     CONF_ENABLE_OTA_ENDPOINT,
+    CONF_ESPHOME_NAME,
     CONF_ESPHOME_NOISE_PSK,
     CONF_HOST,
+    CONF_MAC,
     CONF_LAMP_NAME,
     CONF_MIGRATION,
     CONF_MQTT_HOST,
@@ -64,6 +66,7 @@ from .const import (
     DOMAIN,
     TRANSPORT_ESPHOME,
 )
+from .address import async_take_pending
 from .ai import DATA_KEY as AI_DATA_KEY, AiManager
 from .ai.providers import AiSettings
 from .ai.ws_api import async_register as async_register_ai_api
@@ -343,6 +346,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+def _mac_connections(entry: ConfigEntry) -> set[tuple[str, str]]:
+    """The device-registry MAC that lets Home Assistant's DHCP discovery report this lamp's address.
+
+    Only where every config entry has its own devices: on older Home Assistant a shared MAC would
+    merge the lamp's device with the ESPHome integration's.
+    """
+    if not (mac := entry.data.get(CONF_MAC)) or not hasattr(dr.DeviceRegistry, "async_get_devices"):
+        return set()
+    return {(dr.CONNECTION_NETWORK_MAC, mac)}
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Librevee config entry."""
     if entry.data.get(CONF_AI):
@@ -402,6 +416,16 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     def _host_changed(host: str) -> None:
         hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_HOST: host})
 
+    @callback
+    def _identity_learnt(mac: str, name: str) -> None:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_MAC: mac, CONF_ESPHOME_NAME: name}
+        )
+        if connections := _mac_connections(entry):
+            dev_reg = dr.async_get(hass)
+            for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+                dev_reg.async_update_device(device.id, merge_connections=connections)
+
     try:
         lamp = LibreveeLamp(
             hass,
@@ -414,6 +438,9 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             options=options,
             versions=data.get(CONF_VERSIONS),
             on_host_changed=_host_changed,
+            mac=data.get(CONF_MAC),
+            esphome_name=data.get(CONF_ESPHOME_NAME),
+            on_identity=_identity_learnt,
         )
     except Exception:
         if client is not None:
@@ -442,6 +469,7 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             manufacturer="Govee",
             model=lamp.sku,
             name=lamp.name,
+            connections=_mac_connections(entry),
         )
         if first_setup:
             apply_device_snapshot(hass, lamp.device_id, snapshot)
@@ -473,6 +501,8 @@ async def _async_setup_lamp(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             lamp.state.migrated = True
         lamp.commit()
         await _async_register_card(hass, CARD_LIGHT_URL)
+        if address := async_take_pending(hass, entry.entry_id):
+            lamp.offer_address(address)
     except Exception:
         await lamp.async_stop()
         if client is not None:

@@ -80,6 +80,10 @@ CONF_TRANSPORT = "transport"
 CONF_ESPHOME_PORT = "esphome_port"
 CONF_ESPHOME_NOISE_PSK = "esphome_noise_psk"
 CONF_UDP_STREAM = "udp_stream"
+# Hardware identity of an ESPHome-mode lamp, learned from the lamp itself; the integration only
+# follows it to a new address when a device there proves to have this MAC.
+CONF_MAC = "mac"
+CONF_ESPHOME_NAME = "esphome_name"
 
 TRANSPORT_LAN = "lan"
 TRANSPORT_ESPHOME = "esphome"

@@ -74,14 +74,24 @@ class PacingTest(LanTestBase):
         fake = await self.fake()
         lamp = await self.lan_lamp(poll_interval=60, post_command_status_delay=60)
         frames = [fr.zone_power(1, True)] * 30
-        lamp.send_frames(frames)
-        lamp.send_message(msg_turn(True))
-        await until(lambda: len(fake.actuations()) >= 4)
+        # Times are taken where the queue sends: a loaded machine delivers the packets unevenly.
+        loop = asyncio.get_running_loop()
+        sent: list[float] = []
+        send = self.client.send
+
+        def timed_send(ip, payload, port=None):
+            if payload["msg"]["cmd"] != "devStatus":
+                sent.append(loop.time())
+            send(ip, payload, port)
+
+        with patch.object(self.client, "send", timed_send):
+            lamp.send_frames(frames)
+            lamp.send_message(msg_turn(True))
+            await until(lambda: len(fake.actuations()) >= 4)
         sizes = [len(m["data"]["command"]) for m in fake.actuations() if m["cmd"] == "ptReal"]
         self.assertEqual(sizes, [12, 12, 6])
-        times = [t for t, m in fake.received if m["cmd"] not in ("devStatus", "scan")]
-        self.assertEqual(len(times), 4)
-        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertEqual(len(sent), 4)
+        gaps = [b - a for a, b in zip(sent, sent[1:])]
         self.assertTrue(all(g >= 0.145 for g in gaps), gaps)
         self.assertEqual(fake.actuations()[-1]["cmd"], "turn")  # order kept
 

@@ -102,7 +102,7 @@ class _FakeApiClient:
             raise self.fail_connect
         self.connected = True
 
-    async def disconnect(self) -> None:
+    async def disconnect(self, force: bool = False) -> None:
         self.connected = False
         self.disconnected = True
 
@@ -521,3 +521,71 @@ class TestEsphomeLampTransport(LampTestCase):
         )
         self.assertEqual(res["type"], "create_entry")
         self.assertEqual(res["data"][CONF_TRANSPORT], TRANSPORT_LAN)
+
+
+class _NewStateApiClient(_FakeApiClient):
+    """Firmware whose `state_json` leaves the patch keys to the `controller_patch` sensor."""
+
+    async def list_entities_services(self) -> tuple[list[_FakeEntity], list[_FakeService]]:
+        entities, services = await super().list_entities_services()
+        return [*entities, _FakeEntity(6, "controller_patch")], services
+
+
+class TestControllerPatchSensor(LampTestCase):
+    """The patched-controller state survives it moving from `state_json` to its own sensor."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.clients: list[_NewStateApiClient] = []
+
+    def _client_factory(self, *args: Any, **kwargs: Any) -> _NewStateApiClient:
+        self.clients.append(_NewStateApiClient(*args, **kwargs))
+        return self.clients[-1]
+
+    async def _lamp(self) -> tuple[LibreveeLamp, _NewStateApiClient]:
+        looks = LooksStore(self.hass)
+        await looks.async_load()
+        lamp = LibreveeLamp(
+            self.hass,
+            device_id=DEVICE_ID,
+            sku="H60B0",
+            name="Uplighter",
+            host="127.0.0.1",
+            looks=looks,
+            options={CONF_TRANSPORT: TRANSPORT_ESPHOME, CONF_ESPHOME_NOISE_PSK: VALID_PSK},
+            auto_fetch_scenes=False,
+            esphome_kwargs={"client_factory": self._client_factory, "reconnect_factory": _FakeReconnect},
+        )
+        self._lamps.append(lamp)
+        await lamp.async_start(first_reply_timeout=1.0)
+        await self.hass.async_block_till_done()
+        return lamp, self.clients[0]
+
+    PATCH = "patched proto 2 id 4 caps 0x7F px 8 lease 1000 ms baud 115200 | stream 0"
+    STATE = {"onOff": 1, "brightness": 40, "motor": {"mode": 2, "freq_hz": 60}, "power_budget": 120}
+
+    async def test_patch_sensor_and_state_arrive_in_either_order(self) -> None:
+        for sensor_first in (True, False):
+            with self.subTest(sensor_first=sensor_first):
+                lamp, client = await self._lamp()
+                pushes = [(6, self.PATCH), (1, json.dumps(self.STATE))]
+                for key, value in pushes if sensor_first else pushes[::-1]:
+                    client.push_state(key, value)
+                self.assertTrue(lamp.supports_hd_stream and lamp.supports_motor_control)
+                self.assertEqual((lamp.controller_patch_id, lamp.motor_freq_hz), (4, 60))
+                self.assertEqual(lamp.power_budget_pct, 120)
+                # A later status without those keys keeps what the sensor said.
+                client.push_state(1, json.dumps({"onOff": 0, "brightness": 40}))
+                self.assertTrue(lamp.supports_hd_stream)
+                client.push_state(6, "stock (no E3 answer): E-commands off")
+                self.assertFalse(lamp.controller_patched)
+                await lamp.async_stop()
+                self._lamps.clear()
+                self.clients.clear()
+
+    async def test_microphone_switch_state_survives_a_status_before_the_patch_sensor(self) -> None:
+        lamp, client = await self._lamp()
+        lamp.microphone_enabled = True  # the switch state arrives first
+        client.push_state(1, json.dumps({"onOff": 1, "brightness": 40}))
+        client.push_state(6, self.PATCH)
+        self.assertIs(lamp.microphone_enabled, True)

@@ -366,6 +366,19 @@ class ManagerTest(AiCase):
         await self.generate(lamp, mode="prompt", prompt="x", request_id="same", seed=2)  # a re-roll is new
         self.assertEqual(len(self.fake.requests), 2)
 
+    async def test_a_reused_request_id_can_still_be_cancelled(self) -> None:
+        self.configure()
+        lamp, _ = await self.lamp("H6072")
+        self.fake.script = [(200, chat(GOOD)[1], 0.6), (200, chat(GOOD)[1], 0.6)]
+        first = asyncio.ensure_future(self.generate(lamp, mode="prompt", prompt="a", request_id="same", seed=1))
+        await asyncio.sleep(0.1)
+        second = asyncio.ensure_future(self.generate(lamp, mode="prompt", prompt="b", request_id="same", seed=2))
+        with self.assertRaises(AiError):
+            await first
+        self.assertTrue(self.ai.cancel("same"))
+        with self.assertRaises(AiError):
+            await second
+
     async def test_newer_request_cancels_older_and_cancel_by_id(self) -> None:
         self.configure()
         lamp, _ = await self.lamp("H6072")

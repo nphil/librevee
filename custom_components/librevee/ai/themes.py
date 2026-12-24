@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 THEMES_FILE = Path(__file__).with_name("themes.json")
@@ -103,13 +104,33 @@ def swatch(theme: dict[str, Any]) -> list[str]:
     return [c for c in theme["palettes"][0]["colors"]][:4]
 
 
+def find_word(text: str, word: str, *, compounds: bool = False) -> int:
+    """Where `word` starts in lower-case `text` as a word of its own, else -1.
+
+    Plurals and the usual endings count (`sunny`, `reddish`, `parties`), a word that merely contains
+    it does not (`ice` in "nice", `red` in "tired", `rain` in "rainbow"). `compounds` also takes
+    `candlelight`, `springtime` and the like.
+    """
+    if word[:-1] not in text:  # every form below contains it; skips nearly all of the ~500 words
+        return -1
+    last = re.escape(word[-1])
+    endings = rf"s|es|{last}?(?:y|er|ed|ing|ish|en)"
+    if compounds:
+        endings += "|light|lit|fall|time|side"
+    stem = re.escape(word)
+    if word.endswith("y"):
+        stem = f"(?:{stem}|{re.escape(word[:-1])}ies)"
+    found = re.search(rf"(?<![a-z]){stem}(?:{endings})?(?![a-z])", text)
+    return found.start() if found else -1
+
+
 def match_prompt(text: str) -> dict[str, Any] | None:
-    """The theme whose name or keywords occur in `text` (the longest keyword wins), else None."""
+    """The theme whose name or keywords are words of `text` (the longest keyword wins), else None."""
     text = text.lower()
     best: tuple[int, dict[str, Any]] | None = None
     for theme in load_themes():
         for word in (theme["name"].lower(), *theme["keywords"]):
-            if word in text and (best is None or len(word) > best[0]):
+            if (best is None or len(word) > best[0]) and find_word(text, word, compounds=True) >= 0:
                 best = (len(word), theme)
     return best[1] if best else None
 

@@ -23,6 +23,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import format_mac
 
 from .const import DEFAULT_ESPHOME_PORT, DEFAULT_UDP_STREAM
 from .frames import frames_to_b64
@@ -59,6 +60,25 @@ H60B0_POWER_BUDGET_MAX = 150
 ESPHOME_MESSAGE_INTERVAL_S = 0.04
 # One warning at most this often when an API action fails (the details stay at debug).
 FAIL_WARN_INTERVAL_S = 30.0
+# Ping this often; a lamp that stops answering (moved, unplugged) is dropped after 4.5 intervals
+# (about 27 s, instead of the client's default 110 s).
+KEEPALIVE_S = 5.0
+
+# The firmware's "Controller Patch" text sensor: what the patched controller announced, or why not.
+_PATCHED_RE = re.compile(r"patched proto \d+ id (\d+) caps 0x([0-9A-Fa-f]+) px (\d+)")
+_UNPATCHED = ("stock", "not probed")
+
+
+def _parse_controller_patch(text: str) -> dict[str, Any] | None:
+    """`state_json`-shaped patch keys from the sensor text; `None` while the answer is not known."""
+    if m := _PATCHED_RE.match(text):
+        return {
+            "patched": True,
+            "patch_id": int(m[1]),
+            "patch_caps": int(m[2], 16),
+            "num_pixels": int(m[3]),
+        }
+    return {"patched": False} if text.startswith(_UNPATCHED) else None
 
 
 def _import_aioesphomeapi() -> Any:
@@ -91,6 +111,10 @@ class EsphomeLampTransport:
         device_id: str | None = None,
         sku: str = "",
         udp_stream: bool = DEFAULT_UDP_STREAM,
+        mac: str | None = None,
+        esphome_name: str | None = None,
+        on_identity: Callable[[str, str], None] | None = None,
+        on_patch: Callable[[dict[str, Any]], None] | None = None,
         udp_client: LanClient | None = None,
         udp_port: int = COMMAND_PORT,
         min_interval: float = ESPHOME_MESSAGE_INTERVAL_S,
@@ -111,6 +135,15 @@ class EsphomeLampTransport:
         self._port = int(port)
         self._noise_psk = noise_psk.strip()
         self.device_id = device_id
+        self.mac = mac
+        self.esphome_name = esphome_name
+        self._on_identity = on_identity
+        self._on_patch = on_patch
+        self._info_mac = ""
+        self._info_name = ""
+        self._patch: dict[str, Any] | None = None
+        # Home Assistant's shared zeroconf instance, so an mDNS announcement ends a retry wait.
+        self.zeroconf: Any = None
         self._sku = sku
         self._udp_stream = bool(udp_stream)
         self._udp_client = udp_client
@@ -135,13 +168,6 @@ class EsphomeLampTransport:
         self.controller_link_ok: bool | None = None
         self.last_command_at: float | None = None
         self.last_pt_reply: str | None = None
-        self.controller_patched: bool = False
-        self.controller_patch_id: int | None = None
-        self.controller_patch_caps: int = 0
-        self.controller_num_pixels: int | None = None
-        self.live_zones_reported: bool = False
-        self.motor_state: dict[str, int] | None = None
-        self.power_budget_pct: int | None = None
         self.microphone_enabled: bool | None = None
         self.microphone_level: int | None = None
         self.microphone_peak: int | None = None
@@ -151,7 +177,7 @@ class EsphomeLampTransport:
         self._reconnect: Any = None
         self._connect_task: asyncio.Task[None] | None = None
         self._rebind_task: asyncio.Task[None] | None = None
-        self._rebind_lock = asyncio.Lock()
+        self._client_ip = ip
         self._services: dict[str, Any] = {}
         self._entity_keys: dict[int, str] = {}
         self._mic_switch_key: int | None = None
@@ -213,17 +239,37 @@ class EsphomeLampTransport:
     def has_power_budget(self) -> bool:
         return "lamp_power_budget" in self._services
 
+    @property
+    def api_connected(self) -> bool:
+        """The API link to the right device is up (the controller behind it may still be quiet)."""
+        return self._api_connected and not self._identity_mismatch
+
     def set_ip(self, ip: str) -> None:
         if ip == self._ip:
             return
         self._ip = ip
-        if self._started and not self._stopping:
-            if self._rebind_task is not None and not self._rebind_task.done():
-                self._rebind_task.cancel()
+        # One task moves the client; a move requested while it runs is picked up by its loop.
+        if self._started and not self._stopping and (self._rebind_task is None or self._rebind_task.done()):
             self._rebind_task = self._hass.async_create_background_task(
                 self._async_reconnect_new_ip(),
                 f"librevee-esphome-rebind-{self.device_id or ip}",
             )
+
+    def notify_seen(self) -> None:
+        """The lamp was just seen on the network: try now instead of waiting out the backoff."""
+        if (seen := getattr(self._reconnect, "notify_device_seen", None)) is not None:
+            seen()
+
+    async def async_probe(self, ip: str) -> str | None:
+        """MAC of the device at `ip` if it takes this lamp's key, else `None`."""
+        try:
+            result = await async_test_esphome_connection(
+                ip, self._port, self._noise_psk, client_factory=self._client_factory
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("No ESPHome lamp with this key at %s: %s", ip, err)
+            return None
+        return format_mac(result["mac"]) if result["mac"] else None
 
     def start(self) -> None:
         if self._started:
@@ -236,6 +282,7 @@ class EsphomeLampTransport:
         self._start_client()
 
     def _start_client(self) -> None:
+        self._client_ip = self._ip
         if self._client_factory is not None:
             client = self._client_factory(
                 self._ip,
@@ -251,16 +298,19 @@ class EsphomeLampTransport:
                 "",
                 noise_psk=self._noise_psk,
                 client_info="Librevee Home Assistant",
+                keepalive=KEEPALIVE_S,
+                zeroconf_instance=self.zeroconf,
             )
         self._client = client
 
+        name = self.esphome_name or f"librevee-{self.device_id or self._ip}"
         if self._reconnect_factory is not None:
             reconnect = self._reconnect_factory(
                 client=client,
                 on_connect=self._on_api_connect,
                 on_disconnect=self._on_api_disconnect,
                 on_connect_error=self._on_api_connect_error,
-                name=f"librevee-{self.device_id or self._ip}",
+                name=name,
             )
         else:
             api = _import_aioesphomeapi()
@@ -269,8 +319,9 @@ class EsphomeLampTransport:
                 on_connect=self._on_api_connect,
                 on_disconnect=self._on_api_disconnect,
                 on_connect_error=self._on_api_connect_error,
-                name=f"librevee-{self.device_id or self._ip}",
-                zeroconf_wake=False,
+                name=name,
+                zeroconf_instance=self.zeroconf,
+                zeroconf_wake=self.zeroconf is not None and self.esphome_name is not None,
             )
         self._reconnect = reconnect
         self._connect_task = self._hass.async_create_background_task(
@@ -279,12 +330,13 @@ class EsphomeLampTransport:
         )
 
     async def _async_reconnect_new_ip(self) -> None:
-        async with self._rebind_lock:
-            await self._stop_client()
+        while not self._stopping and self._client_ip != self._ip:
+            # The old address is abandoned: do not wait for a goodbye from whatever is there now.
+            await self._stop_client(force=True)
             if not self._stopping:
                 self._start_client()
 
-    async def _stop_client(self) -> None:
+    async def _stop_client(self, *, force: bool = False) -> None:
         connect_task = self._connect_task
         self._connect_task = None
         if connect_task is not None and not connect_task.done():
@@ -303,7 +355,6 @@ class EsphomeLampTransport:
         self._mic_switch_device_id = 0
         self._rf_primed_keys.clear()
         self._last_rf_seq = None
-        self.live_zones_reported = False
         self.microphone_level = None
         self.microphone_peak = None
         self.microphone_beat = None
@@ -314,7 +365,7 @@ class EsphomeLampTransport:
                 _LOGGER.debug("Error stopping ESPHome reconnect logic for %s: %s", self._ip, err)
         if client is not None:
             try:
-                await client.disconnect()
+                await (client.disconnect(force=True) if force else client.disconnect())
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Error disconnecting ESPHome client for %s: %s", self._ip, err)
         self._api_connected = False
@@ -326,11 +377,8 @@ class EsphomeLampTransport:
         rebind_task = self._rebind_task
         self._rebind_task = None
         if rebind_task is not None and not rebind_task.done():
-            rebind_task.cancel()
-            try:
-                await rebind_task
-            except asyncio.CancelledError:
-                pass
+            # Not cancelled: cut off half-way it would leave the old reconnect loop running.
+            await rebind_task
         if self._sender_task is not None:
             self._sender_task.cancel()
             try:
@@ -379,7 +427,20 @@ class EsphomeLampTransport:
                 pass
             return
 
+        mac = str(getattr(info, "mac_address", "") or "")
+        mac = format_mac(mac) if mac else ""
+        if self.mac and mac and mac != self.mac:
+            if not self._identity_mismatch:
+                _LOGGER.warning(
+                    "The device at %s is not this lamp (MAC %s, expected %s)", self._ip, mac, self.mac
+                )
+            self._identity_mismatch = True
+            await client.disconnect()
+            return
+
         self._identity_mismatch = False
+        self._info_mac = mac
+        self._info_name = str(getattr(info, "name", "") or "")
         self._wifi_sw = (
             f"ESPHome {info.esphome_version}" if getattr(info, "esphome_version", "") else "ESPHome"
         )
@@ -405,6 +466,8 @@ class EsphomeLampTransport:
                 self._entity_keys[key] = "device_id"
             elif oid.endswith("controller_link_ok"):
                 self._entity_keys[key] = "controller_link_ok"
+            elif oid.endswith("controller_patch"):
+                self._entity_keys[key] = "controller_patch"
             elif (
                 oid.endswith("rf_event")
                 or oid.endswith("rf_remote_event")
@@ -423,6 +486,9 @@ class EsphomeLampTransport:
                 self._mic_switch_key = key
                 self._mic_switch_device_id = int(getattr(ent, "device_id", 0) or 0)
 
+        roles = self._entity_keys.values()
+        if "controller_patch" not in roles:
+            self._patch = None
         client.subscribe_states(self._on_entity_state)
         self._api_connected = True
         self._refresh_connected()
@@ -430,8 +496,17 @@ class EsphomeLampTransport:
         self._emit_seen()
         # Ask for a fresh state snapshot right after subscribing (in case state_json is empty).
         self.request_status()
-        if "state_json" not in self._entity_keys.values():
+        if "state_json" not in roles:
             self._first_reply.set()
+        if "device_id" not in roles:  # otherwise learnt once the lamp proves its device id
+            self._report_identity()
+
+    def _report_identity(self) -> None:
+        if not self._info_mac or (self._info_mac, self._info_name) == (self.mac, self.esphome_name):
+            return
+        self.mac, self.esphome_name = self._info_mac, self._info_name
+        if self._on_identity is not None:
+            self._on_identity(self.mac, self.esphome_name)
 
     async def _on_api_disconnect(self, expected_disconnect: bool) -> None:
         if not expected_disconnect:
@@ -441,17 +516,24 @@ class EsphomeLampTransport:
         self._mic_switch_device_id = 0
         self._rf_primed_keys.clear()
         self._last_rf_seq = None
-        self.live_zones_reported = False
         self.microphone_level = None
         self.microphone_peak = None
         self.microphone_beat = None
         self._api_connected = False
+        self._cap_backoff()
         self._refresh_connected()
 
     async def _on_api_connect_error(self, err: Exception) -> None:
         _LOGGER.debug("ESPHome connect error for %s:%s: %s", self._ip, self._port, err)
         self._api_connected = False
+        self._cap_backoff()
         self._refresh_connected()
+
+    def _cap_backoff(self) -> None:
+        # ReconnectLogic backs off to 60 s; a lamp back after a power cut should be usable sooner.
+        # Its 15 s deep-sleep cap applies while this flag is set (it resets it on each connect).
+        if self._reconnect is not None:
+            self._reconnect.deep_sleep = True
 
     def _refresh_connected(self) -> None:
         effective = (
@@ -567,55 +649,13 @@ class EsphomeLampTransport:
                 return
             if not isinstance(data, dict):
                 return
-            patched = bool(data.get("patched", False))
-            self.controller_patched = patched
-            if patched:
-                try:
-                    self.controller_patch_caps = int(data.get("patch_caps") or 0)
-                except (TypeError, ValueError):
-                    self.controller_patch_caps = 0
-                try:
-                    num_px = int(data.get("num_pixels") or 0)
-                except (TypeError, ValueError):
-                    num_px = 0
-                self.controller_num_pixels = num_px if num_px > 0 else None
-                if "patch_id" in data and data.get("patch_id") is not None:
-                    try:
-                        self.controller_patch_id = int(data["patch_id"])
-                    except (TypeError, ValueError):
-                        self.controller_patch_id = None
-                else:
-                    self.controller_patch_id = None
-                raw_motor = data.get("motor")
-                if isinstance(raw_motor, dict):
-                    try:
-                        motor_clean = {
-                            "mode": int(raw_motor.get("mode", 0)),
-                            "freq_hz": int(raw_motor.get("freq_hz", 0)),
-                            "osc_period_s": int(raw_motor.get("osc_period_s", 6)),
-                            "dir": int(raw_motor.get("dir", 0)),
-                        }
-                    except (TypeError, ValueError):
-                        motor_clean = None
-                    if motor_clean is not None:
-                        self.motor_state = motor_clean
-                        data = {**data, "motor": motor_clean}
-                if "power_budget" in data and data.get("power_budget") is not None:
-                    try:
-                        pb = int(data["power_budget"])
-                    except (TypeError, ValueError):
-                        pb = 0
-                    if H60B0_POWER_BUDGET_MIN <= pb <= H60B0_POWER_BUDGET_MAX:
-                        self.power_budget_pct = pb
-                        data = {**data, "power_budget": pb}
-                elif "onOff" in data:
-                    self.power_budget_pct = None
-            else:
-                self.controller_patch_id = None
-                self.controller_patch_caps = 0
-                self.controller_num_pixels = None
-                self.motor_state = None
-                self.power_budget_pct = None
+            # Newer firmware keeps the patch keys out of the 255-character state; they come from the
+            # patch sensor. Until that has spoken, the status carries no "patched" key at all.
+            if self._patch is not None and (self._patch["patched"] or "patched" not in data):
+                data = {**self._patch, **data}
+            elif "patched" not in data and "controller_patch" not in self._entity_keys.values():
+                data = {**data, "patched": False}  # firmware without that sensor: absent means stock
+            if data.get("patched") is False:
                 self.microphone_enabled = None
                 self.microphone_level = None
                 self.microphone_peak = None
@@ -637,7 +677,6 @@ class EsphomeLampTransport:
                 except (TypeError, ValueError):
                     zones_clean = None
                 if zones_clean is not None:
-                    self.live_zones_reported = True
                     data = {**data, "zones": zones_clean}
             # Firmware `state_json` emits flat `r`/`g`/`b`/`kelvin` fields; normalize into
             # the `devStatus` shape (`color: {r, g, b}`, `colorTemInKelvin`) expected by `LibreveeLamp`.
@@ -687,10 +726,17 @@ class EsphomeLampTransport:
                 if self._identity_mismatch:
                     self._identity_mismatch = False
                     self._refresh_connected()
+                self._report_identity()
                 self._emit_seen()
         elif role == "controller_link_ok":
             self.controller_link_ok = bool(val)
             self._refresh_connected()
+        elif role == "controller_patch":
+            patch = _parse_controller_patch(val) if isinstance(val, str) else None
+            if patch is not None and patch != self._patch:
+                self._patch = patch
+                if self._on_patch is not None:
+                    self._on_patch(patch)
         elif role == "microphone":
             self.microphone_enabled = bool(val)
             if not self.microphone_enabled:
@@ -1117,6 +1163,7 @@ async def async_test_esphome_connection(
             "has_state_json": has_state_json,
             "esphome_version": getattr(info, "esphome_version", ""),
             "name": getattr(info, "name", ""),
+            "mac": getattr(info, "mac_address", ""),
         }
     finally:
         try:

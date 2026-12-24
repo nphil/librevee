@@ -17,6 +17,7 @@ from custom_components.librevee.palettes import DATA_KEY, PaletteManager
 from custom_components.librevee.palettes import layout
 from custom_components.librevee.palettes import sources
 from custom_components.librevee.palettes.ws_api import ws_apply, ws_search
+from custom_components.librevee.stream_engine import still_colors
 
 from .fake_http import use_plain_session
 from .lamp_harness import LampTestCase
@@ -237,6 +238,13 @@ class LayoutTest(LampTestCase):
         self.assertEqual(len(set(smooth)), 8)
         forced = layout.segment_colors(five, 8, gradient=False, ring=False, layout="bands")
         self.assertEqual(forced[0], forced[1])
+
+    def test_streamed_bands_match_the_static_ones(self) -> None:
+        stops = self.stops(RED, GREEN, BLUE, (255, 255, 0))[0]
+        for kw in ({}, {"mirror": True}, {"rotate": 2}, {"reverse": True}):
+            spec = layout.palette_to_stream_spec(stops, gradient=False, **kw)
+            want = layout.segment_colors(stops, 8, gradient=False, ring=False, **kw)
+            self.assertEqual(still_colors(spec, 8), want, kw)
 
     def test_ring_has_no_seam(self) -> None:
         stops = self.stops(RED, BLUE, gradient=True)[0]

@@ -139,26 +139,28 @@ class StreamSyncManager:
             self._mic_restore[lamp.device_id] = lamp
 
     @callback
-    def on_lamp_connected(self, device_id: str) -> None:
+    def on_lamp_connected(self, lamp: LibreveeLamp) -> None:
         """A lamp came back: put its microphone back to the pre-sync state if a sync left it on."""
-        lamp = self._mic_restore.get(device_id)
-        if lamp is None:
+        device_id = lamp.device_id
+        if device_id not in self._mic_restore:
             return
+        self._mic_restore[device_id] = lamp  # it may have been reloaded since the sync
         running = self._mic_restore_tasks.get(device_id)
         if running is not None and not running.done():
             return
         task = self.hass.async_create_background_task(
-            self._async_restore_mic(lamp), f"librevee-sync-mic-restore-{device_id}"
+            self._async_restore_mic(device_id), f"librevee-sync-mic-restore-{device_id}"
         )
         self._mic_restore_tasks[device_id] = task
         task.add_done_callback(lambda _t, d=device_id: self._mic_restore_tasks.pop(d, None))
 
-    async def _async_restore_mic(self, lamp: LibreveeLamp) -> None:
+    async def _async_restore_mic(self, device_id: str) -> None:
         for _ in range(MIC_RESTORE_TRIES):
-            if self._mic_restore.get(lamp.device_id) is not lamp:
+            lamp = self._mic_restore.get(device_id)
+            if lamp is None:
                 return  # a new sync took the microphone over
-            if self._mic_in_use_by_other_group(lamp.device_id):
-                self._mic_restore.pop(lamp.device_id, None)
+            if self._mic_in_use_by_other_group(device_id):
+                self._mic_restore.pop(device_id, None)
                 return
             if lamp.connected and lamp.controller_patched and lamp.microphone_enabled is not None:
                 if lamp.microphone_enabled:
@@ -284,6 +286,22 @@ class StreamSyncManager:
         new_device_ids = [lamp.device_id for _eid, lamp in resolved]
         new_device_set = set(new_device_ids)
 
+        # Switch the shared microphone on before touching any group: if the lamp refuses, the running
+        # sync stays as it is (detaching first would leave its lamps streaming with no group).
+        newly_enabled_mic = False
+        owed_restore = False
+        if mic_lamp is not None:
+            owed_lamp = self._mic_restore.pop(mic_lamp.device_id, None)
+            owed_restore = owed_lamp is not None
+            if mic_lamp.microphone_enabled is not True:
+                try:
+                    await mic_lamp.async_set_microphone(True)
+                except Exception:
+                    if owed_lamp is not None:
+                        self._spawn_disable_mic(owed_lamp)
+                    raise
+                newly_enabled_mic = True
+
         # Cleanly detach these lamps from any previous sync groups, preserving master clock
         # on in-place live updates and transferring auto-enabled mic ownership seamlessly.
         preserved_group_id: str | None = None
@@ -326,16 +344,8 @@ class StreamSyncManager:
             if not self._mic_in_use_by_other_group(mic_dev_id):
                 await self._async_disable_mic_quietly(old_mic_lamp)
 
-        auto_enabled_mic = inherited_auto_mic
-        newly_enabled_mic = False
-        if mic_lamp is not None and not inherited_auto_mic:
-            owed = self._mic_restore.pop(mic_lamp.device_id, None) is not None
-            if mic_lamp.microphone_enabled is not True:
-                await mic_lamp.async_set_microphone(True)
-                auto_enabled_mic = True
-                newly_enabled_mic = True
-            elif owed:
-                auto_enabled_mic = True  # left on by an earlier sync: this one owns the restore
+        # A microphone left on by an earlier sync (owed restore) is now this group's to switch off.
+        auto_enabled_mic = inherited_auto_mic or newly_enabled_mic or owed_restore
 
         mic_reader: Callable[[], tuple[int, int, bool]] | None = None
         if mic_lamp is not None:
@@ -420,7 +430,7 @@ class StreamSyncManager:
                 return_exceptions=True,
             )
             if (
-                (newly_enabled_mic or inherited_auto_mic)
+                auto_enabled_mic
                 and mic_lamp is not None
                 and not self._mic_in_use_by_other_group(mic_lamp.device_id)
             ):
@@ -505,15 +515,33 @@ class StreamSyncManager:
     def on_lamp_disconnected(self, device_id: str) -> None:
         """Handle a lamp going offline: detach it and release if it was a mic source."""
         self.detach_lamp_now(device_id, device_id=device_id)
+        for lamp in self._drop_mic_source(device_id):
+            self._mic_restore[device_id] = lamp
+
+    def _drop_mic_source(self, device_id: str) -> list[LibreveeLamp]:
+        """Stop every group reading this lamp's microphone; return the lamp if a sync had switched it on."""
+        owed: list[LibreveeLamp] = []
         for grp in self._groups.values():
             if grp.mic_source_lamp is not None and grp.mic_source_lamp.device_id == device_id:
                 if grp.auto_enabled_mic:
-                    self._mic_restore[grp.mic_source_lamp.device_id] = grp.mic_source_lamp
+                    owed.append(grp.mic_source_lamp)
                 grp.auto_enabled_mic = False
                 grp.mic_source_lamp = None
                 grp.mic_source_entity_id = None
                 for rem_lamp in grp.lamps.values():
                     rem_lamp.stream_runner.clear_shared_mic()
+        return owed
+
+    async def async_release_lamp(self, lamp: LibreveeLamp) -> None:
+        """Before a lamp is unloaded: leave its group and give back a microphone a sync switched on."""
+        async with self._lock:
+            _detached, owed = self._detach_sync_core(
+                lamp.primary_entity_id or lamp.device_id, device_id=lamp.device_id
+            )
+            owed += self._drop_mic_source(lamp.device_id)
+            if owed or lamp.device_id in self._mic_restore:
+                self._mic_restore.pop(lamp.device_id, None)
+                await self._async_disable_mic_quietly(lamp)
 
     async def async_detach_lamp(
         self,

@@ -43,6 +43,7 @@ MOTOR_OSC_DEFAULT_S = 6
 # Lit parts of an H60B0 may be any two of three. Preferred pairs, best first.
 PAIR_PREFERENCE = (("body", "projector"), ("body", "base"), ("projector", "base"))
 RIPPLE_SPEED = {"calm": 12, "medium": 30, "lively": 55}
+ENERGY_SPEED = {"calm": 28, "medium": 50, "lively": 76}  # body motion when the spec names no speed
 
 
 @dataclass(frozen=True)
@@ -144,7 +145,7 @@ def _parse_stop_color(value: object) -> list[int] | None:
     return None
 
 
-def _clean_stops(raw_stops: object, limit: int = 16) -> list[dict[str, Any]]:
+def clean_stops(raw_stops: object, limit: int = 16) -> list[dict[str, Any]]:
     if not isinstance(raw_stops, list):
         return []
     out: list[dict[str, Any]] = []
@@ -302,7 +303,7 @@ def derive_spec(
                 if clean_m is not None:
                     out["motor"] = clean_m
         if stops:
-            cleaned = _clean_stops(stops)
+            cleaned = clean_stops(stops)
             if cleaned:
                 out["stops"] = cleaned
         if smooth is not None:
@@ -354,6 +355,7 @@ def validate_spec(
         report["clamped"].append("brightness_pct")
 
     raw_parts = raw.get("parts") if isinstance(raw.get("parts"), dict) else {}
+    energy = raw.get("energy") if raw.get("energy") in ENERGIES else "medium"
     parts: dict[str, Any] = {}
     for name, part_caps in caps.items():
         part = raw_parts.get(name)
@@ -384,7 +386,7 @@ def validate_spec(
             m_type = "none"
         clean_motion: dict[str, Any] = {"type": m_type}
         if m_type != "none":
-            clean_motion["speed"] = int(_clamp(_int(motion.get("speed"), 30), 0, 100))
+            clean_motion["speed"] = int(_clamp(_int(motion.get("speed"), ENERGY_SPEED[energy]), 0, 100))
             if motion.get("dir") in DIRECTIONS:
                 clean_motion["dir"] = motion["dir"]
             clean_motion["depth"] = int(_clamp(_int(motion.get("depth"), 50), 0, 100))
@@ -416,7 +418,7 @@ def validate_spec(
         "reason": str(raw.get("reason") or "").strip()[:140],
         "tags": [str(t)[:24] for t in (raw.get("tags") or []) if isinstance(t, str)][:6],
         "theme": raw.get("theme") if isinstance(raw.get("theme"), str) else None,
-        "energy": raw.get("energy") if raw.get("energy") in ENERGIES else "medium",
+        "energy": energy,
         "palette": entries,
         "brightness_pct": clean_brightness,
         "parts": parts,
@@ -451,7 +453,7 @@ def validate_spec(
                     if m_clamped:
                         report["clamped"].append("motor")
         if "stops" in raw and isinstance(raw.get("stops"), list):
-            cleaned_stops = _clean_stops(raw["stops"])
+            cleaned_stops = clean_stops(raw["stops"])
             if cleaned_stops:
                 spec["stops"] = cleaned_stops
         if "smooth" in raw and raw["smooth"] is not None:
@@ -604,8 +606,11 @@ def spec_from_model(
     entries = [e for e in (_entry(c) for c in palette) if e]
     if not entries:
         raise ValueError("model gave no usable colours")
-    layout = raw.get("layout") if raw.get("layout") in LAYOUTS else "gradient"
-    energy = raw.get("energy") if raw.get("energy") in ENERGIES else "medium"
+    layout, energy, motion_word = (
+        str(raw.get(key) or "").strip().lower() for key in ("layout", "energy", "motion")
+    )
+    layout = layout if layout in LAYOUTS else "gradient"
+    energy = energy if energy in ENERGIES else "medium"
     white_blend = raw.get("white_blend") if isinstance(raw.get("white_blend"), dict) else None
     ripple_white_blend = (
         raw.get("ripple_white_blend") if isinstance(raw.get("ripple_white_blend"), dict) else None
@@ -623,7 +628,7 @@ def spec_from_model(
         brightness_pct=_int(raw.get("brightness_pct"), 80),
         sku=sku,
         theme=theme,
-        motion=str(raw.get("motion") or "none"),
+        motion=motion_word or "none",
         hd=hd,
         white_blend=white_blend if hd else None,
         ripple_white_blend=ripple_white_blend if (hd and sku == "H60B0") else None,

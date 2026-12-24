@@ -173,7 +173,37 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(any(160 < h < 210 for h in hues), hues)
         self.assertTrue(any(30 < h < 70 for h in hues), hues)
 
-    def test_refine_and_similar_and_lock(self) -> None:
+    def test_words_inside_other_words_are_not_requests(self) -> None:
+        for text in ("something nice for dinner", "a rainbow", "a holiday", "calm blue colors"):
+            theme = themes.match_prompt(text)
+            self.assertNotIn(theme and theme["id"], ("winter", "rainy", "holi"), text)
+        self.assertEqual(themes.find_word("i am tired", "red"), -1)
+        self.assertEqual(themes.find_word("a reddish glow", "red"), 2)
+
+    def test_energy_sets_the_speed_of_a_model_look(self) -> None:
+        def speed(energy: str) -> int:
+            raw = {"palette": ["#112233", "#445566"], "motion": "Flow", "energy": energy}
+            return spec_from_model(raw, "H6072")[0]["parts"]["body"]["motion"]["speed"]
+
+        self.assertLess(speed("calm"), speed("medium"))
+        self.assertLess(speed("medium"), speed(" Lively "))
+
+    def test_variations_keep_a_model_looks_own_stops(self) -> None:
+        raw = {
+            "palette": ["#ff0000", "#0000ff"],
+            "stops": [{"pos": 0.0, "color": [0, 0, 255]}, {"pos": 0.2, "color": [255, 0, 0]}],
+        }
+        base = spec_from_model(raw, "H6072", hd=True)[0]
+        again = engine.generate(
+            sku="H6072", ctx=CTX, seed=2, mode="refine", base_spec=base, refine="brighter", hd=True
+        )
+        self.assertEqual(again["stops"], base["stops"])
+
+    def test_echo_keeps_the_base_colour_of_spots(self) -> None:
+        look = {"type": "spots", "colors": [0, 1, 2], "spread": "along"}
+        flipped = engine.echo({"parts": {"body": {"look": look}}})
+        self.assertEqual(flipped["parts"]["body"]["look"]["colors"], [0, 2, 1])
+
         base = engine.generate(sku="H60B0", ctx=CTX, seed=3)
         warmer = engine.generate(sku="H60B0", ctx=CTX, seed=4, mode="refine", base_spec=base, refine="make it warmer and dimmer")
         self.assertLess(warmer["brightness_pct"], base["brightness_pct"])

@@ -18,7 +18,7 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.librevee.ai import DATA_KEY as AI_KEY, AiManager, engine, prompts
 from custom_components.librevee.ai.engine import Context
 from custom_components.librevee.ai.providers import AiSettings
-from custom_components.librevee.ai.render import render
+from custom_components.librevee.ai.render import render, spec_to_stream_spec
 from custom_components.librevee.ai.spec import (
     HD_ONLY_MOTIONS,
     llm_schema,
@@ -688,6 +688,33 @@ class StreamIntegrationTest(PlatformTestCase):
         finally:
             await lamp.async_stop()
 
+    async def test_a_look_with_the_ring_off_does_not_stream_colour_to_the_ring(self) -> None:
+        raw = {
+            "palette": ["#ff0000", "#0000ff"],
+            "parts": {
+                "body": {"on": False, "look": {"type": "gradient", "colors": [0, 1]}, "motion": {"type": "twinkle"}},
+                "projector": {"on": True, "look": {"type": "solid", "colors": [1]}},
+                "base": {"on": True, "look": {"type": "white", "colors": [0]}},
+            },
+        }
+        stream = spec_to_stream_spec(validate_spec(raw, "H60B0", hd=True)[0], is_h60b0=True)
+        ring, ripple, _rww, _rcw, bottom_warm, bottom_cold = render_h60b0_stream_frame(stream, 0.7)
+        self.assertEqual(set(ring), {0})
+        self.assertGreater(ripple[2], 0)
+        self.assertGreater(bottom_warm + bottom_cold, 0)
+
+        lamp, _client, _ = await self._make_esphome_lamp()
+        try:
+            raw = {
+                "palette": ["#ff0000", "#0000ff"],
+                "parts": {"body": {"on": True, "look": {"type": "gradient", "colors": [0, 1]}}},
+                "stops": [{"pos": 0.0, "color": [0, 0, 255]}, {"pos": 1.0, "color": [255, 0, 0]}],
+            }
+            colors = render(validate_spec(raw, lamp.sku, hd=True)[0], lamp).preview["body"]["colors"]
+            self.assertEqual((colors[0], colors[-1]), ([0, 0, 255], [255, 0, 0]))
+        finally:
+            await lamp.async_stop()
+
     async def test_ai_hd_prompts_specs_engine_render_and_stock_unchanged(self) -> None:
         # Prompts & schemas differ cleanly between hd=True and hd=False
         stock_prompt = prompts.system_prompt("H6072", hd=False)
@@ -734,7 +761,8 @@ class StreamIntegrationTest(PlatformTestCase):
         fp_hd = engine.generate(sku="H6072", ctx=CTX, seed=7, mode="prompt", prompt="cosy fireplace", hd=True)
         self.assertEqual(fp_hd["parts"]["body"]["motion"]["type"], "embers")
         self.assertGreater(fp_hd["white_blend"]["warm_white"], 0)
-        self.assertGreaterEqual(len(fp_hd["stops"]), 3)
+        streamed = spec_to_stream_spec(validate_spec(fp_hd, "H6072", hd=True)[0])
+        self.assertGreaterEqual(len(streamed.stops), 3)
 
         fp_stock = engine.generate(sku="H6072", ctx=CTX, seed=7, mode="prompt", prompt="cosy fireplace", hd=False)
         self.assertNotIn("white_blend", fp_stock)

@@ -390,6 +390,21 @@ def _sample_stops(stops: tuple[StreamStop, ...], u: float, smooth: bool) -> tupl
     return float(c[0]), float(c[1]), float(c[2])
 
 
+@lru_cache(maxsize=32)
+def _ramp(stops: tuple[StreamStop, ...], n: int, smooth: bool) -> tuple[tuple[float, float, float], ...]:
+    """The stops laid along `n` pixels: unchanged between frames of one look, so sampled once."""
+    denom = float(max(1, n - 1))
+    return tuple(_sample_stops(stops, i / denom, smooth) for i in range(n))
+
+
+@lru_cache(maxsize=8)
+def _twinkles(n: int) -> tuple[tuple[float, float], ...]:
+    """Each pixel's fixed `(phase, speed factor)` for `twinkle`."""
+    return tuple(
+        (_hash_unit(i * 17 + 3) * _TWO_PI, 1.2 + _hash_unit(i * 31 + 11) * 2.4) for i in range(n)
+    )
+
+
 def _step_u(stops: tuple[StreamStop, ...], band_pos: int, bands: int, smooth: bool) -> float:
     """Where `step` samples band `band_pos`: on its own stop when there is one band per stop, so
     unevenly spaced stops still show exactly the requested colours; else evenly across the ramp."""
@@ -631,10 +646,10 @@ def _render_stream_raw(
     cw_val = base_cw
 
     buf = bytearray(n * 3)
+    ramp = _ramp(stops, n, smooth)  # every pixel's own colour; most motions only shade it
 
     if motion == "still":
-        for i in range(n):
-            r, g, b = _sample_stops(stops, i / denom, smooth)
+        for i, (r, g, b) in enumerate(ramp):
             off = i * 3
             buf[off] = _clamp_byte(r * bright)
             buf[off + 1] = _clamp_byte(g * bright)
@@ -655,18 +670,15 @@ def _render_stream_raw(
         white_scale = 0.35 + 0.65 * breath
         ww_val = base_ww * white_scale
         cw_val = base_cw * white_scale
-        for i in range(n):
-            r, g, b = _sample_stops(stops, i / denom, smooth)
+        for i, (r, g, b) in enumerate(ramp):
             off = i * 3
             buf[off] = _clamp_byte(r * scale)
             buf[off + 1] = _clamp_byte(g * scale)
             buf[off + 2] = _clamp_byte(b * scale)
 
     elif motion == "twinkle":
-        for i in range(n):
-            r, g, b = _sample_stops(stops, i / denom, smooth)
-            phase = _hash_unit(i * 17 + 3) * _TWO_PI
-            freq = (1.2 + _hash_unit(i * 31 + 11) * 2.4) * spd
+        for i, ((r, g, b), (phase, rate)) in enumerate(zip(ramp, _twinkles(n))):
+            freq = rate * spd
             s = math.sin(t * freq + phase + po_rad)
             spark = (s * s * s * s * s * s) if s > 0.0 else 0.0
             level = 0.30 + 0.70 * spark
@@ -732,9 +744,7 @@ def _render_stream_raw(
         # tail swings across the head instead of every pixel changing level in one frame.
         swing = max(-1.0, min(1.0, math.sin(math.pi * cycle) * 6.0))
         tail_len = max(6.0, n * 0.18)
-        for i in range(n):
-            u = i / denom
-            r, g, b = _sample_stops(stops, u, smooth)
+        for i, (r, g, b) in enumerate(ramp):
             d = head - i  # positive behind the head
             dist = abs(d)
             behind_w = 0.5 + 0.5 * max(-1.0, min(1.0, d * swing / 0.75))
@@ -784,25 +794,26 @@ def _render_stream_raw(
             sr, sg, sb = _sample_stops(stops, _hash_unit(k * 53 + 7), smooth)
             sparks.append((pos, fade, sr, sg, sb))
 
-        for i in range(n):
+        reds, greens, blues = [0.0] * n, [0.0] * n, [0.0] * n
+        for i, (r, g, b) in enumerate(ramp):
             u = i / denom
-            r, g, b = _sample_stops(stops, u, smooth)
             # Low bed brighter toward bottom (u -> 1)
             bed = 0.12 + 0.20 * (u * u)
-            rr = r * bed
-            gg = g * bed
-            bb = b * bed
-            for pos, fade, sr, sg, sb in sparks:
+            reds[i], greens[i], blues[i] = r * bed, g * bed, b * bed
+        # A spark only reaches a few pixels: visit those instead of testing every spark on every pixel.
+        for pos, fade, sr, sg, sb in sparks:
+            for i in range(max(0, int(pos - 2.5) - 1), min(n, int(pos + 2.5) + 2)):
                 d = i - pos
                 if -2.5 <= d <= 2.5:
                     glow = math.exp(-(d * d) / 0.85) * fade
-                    rr += (sr * 0.85 + 255.0 * 0.15) * glow
-                    gg += (sg * 0.85 + 200.0 * 0.15) * glow
-                    bb += sb * 0.85 * glow
+                    reds[i] += (sr * 0.85 + 255.0 * 0.15) * glow
+                    greens[i] += (sg * 0.85 + 200.0 * 0.15) * glow
+                    blues[i] += sb * 0.85 * glow
+        for i in range(n):
             off = i * 3
-            buf[off] = _clamp_byte(rr * bright)
-            buf[off + 1] = _clamp_byte(gg * bright)
-            buf[off + 2] = _clamp_byte(bb * bright)
+            buf[off] = _clamp_byte(reds[i] * bright)
+            buf[off + 1] = _clamp_byte(greens[i] * bright)
+            buf[off + 2] = _clamp_byte(blues[i] * bright)
 
     elif motion == "rain":
         # 14 independent 1-LED droplets gliding downward (0 -> n-1) with fading trails
@@ -818,26 +829,26 @@ def _render_stream_raw(
             dr, dg, db = _sample_stops(stops, _hash_unit(k * 71 + 2), smooth)
             drops.append((pos, trail_len, dr, dg, db, amp))
 
-        for i in range(n):
-            u = i / denom
-            r, g, b = _sample_stops(stops, u, smooth)
-            rr = r * 0.10
-            gg = g * 0.10
-            bb = b * 0.10
-            for pos, trail_len, dr, dg, db, amp in drops:
+        reds = [r * 0.10 for r, _, _ in ramp]
+        greens = [g * 0.10 for _, g, _ in ramp]
+        blues = [b * 0.10 for _, _, b in ramp]
+        for pos, trail_len, dr, dg, db, amp in drops:
+            reach = trail_len * 4.0
+            for i in range(max(0, int(pos - reach) - 1), min(n, int(pos + 1.0) + 2)):
                 behind = pos - i  # positive above the falling droplet head
-                if -1.0 < behind <= trail_len * 4.0:
+                if -1.0 < behind <= reach:
                     # Head: 1-LED coverage tent. Trail: fills in over the LED behind the head as the
                     # head's weight falls away, so nothing steps as the droplet passes.
                     head_w = 1.0 - abs(behind) if abs(behind) < 1.0 else 0.0
                     trail = 0.78 * math.exp(-max(behind, 0.0) / trail_len) * min(1.0, max(behind, 0.0))
-                    rr += ((dr * 0.75 + 255.0 * 0.25) * head_w + dr * trail) * amp
-                    gg += ((dg * 0.75 + 255.0 * 0.25) * head_w + dg * trail) * amp
-                    bb += ((db * 0.75 + 255.0 * 0.25) * head_w + db * trail) * amp
+                    reds[i] += ((dr * 0.75 + 255.0 * 0.25) * head_w + dr * trail) * amp
+                    greens[i] += ((dg * 0.75 + 255.0 * 0.25) * head_w + dg * trail) * amp
+                    blues[i] += ((db * 0.75 + 255.0 * 0.25) * head_w + db * trail) * amp
+        for i in range(n):
             off = i * 3
-            buf[off] = _clamp_byte(rr * bright)
-            buf[off + 1] = _clamp_byte(gg * bright)
-            buf[off + 2] = _clamp_byte(bb * bright)
+            buf[off] = _clamp_byte(reds[i] * bright)
+            buf[off + 1] = _clamp_byte(greens[i] * bright)
+            buf[off + 2] = _clamp_byte(blues[i] * bright)
 
     elif motion == "prism":
         t_shift = t * spd * 0.18 + po
@@ -862,8 +873,7 @@ def _render_stream_raw(
             idle = 0.20 + 0.25 * (0.5 + 0.5 * math.cos(t * spd * 1.3 + po_rad))
             ww_val = base_ww * idle
             cw_val = base_cw * idle
-            for i in range(n):
-                r, g, b = _sample_stops(stops, i / denom, smooth)
+            for i, (r, g, b) in enumerate(ramp):
                 off = i * 3
                 buf[off] = _clamp_byte(r * idle * bright)
                 buf[off + 1] = _clamp_byte(g * idle * bright)
@@ -876,10 +886,8 @@ def _render_stream_raw(
             if beat:
                 ww_val = min(float(WHITE_CH_CAP), base_ww * 1.25)
                 cw_val = min(float(WHITE_CH_CAP), base_cw * 1.25)
-            for i in range(n):
-                u = i / denom
-                y = 1.0 - u  # 0 at bottom, 1 at top
-                r, g, b = _sample_stops(stops, u, smooth)
+            for i, (r, g, b) in enumerate(ramp):
+                y = 1.0 - i / denom  # 0 at bottom, 1 at top
                 if y <= bar_h:
                     level = 0.65 + 0.35 * (y / max(0.05, bar_h))
                     rr = r * level + 255.0 * beat_boost * 0.5
@@ -1415,18 +1423,21 @@ def render_stream_preview_frames(
     }
 
 
+def still_colors(spec: StreamSpec, n: int) -> list[Rgb]:
+    """The colour of each of `n` segments (0 = top) of a stream look at rest, at full brightness."""
+    ramp = _ramp(spec.stops, n, spec.smooth)
+    return [(_clamp_byte(r), _clamp_byte(g), _clamp_byte(b)) for r, g, b in ramp]
+
+
 def stream_spec_fallback_frames(lamp: LibreveeLamp, spec: StreamSpec) -> list[bytes]:
     """Build valid 20-byte fallback frames (for storage/stock replay) representing `spec`."""
     norm = normalize_stream_spec(spec)
     n = max(1, lamp.segment_count)
-    denom = float(max(1, n - 1))
     out: list[bytes] = [fr.master_brightness(norm.brightness)]
 
     # Group segments with identical sampled colors into single mask frames
     grouped: dict[Rgb, list[int]] = {}
-    for i in range(n):
-        r, g, b = _sample_stops(norm.stops, i / denom, norm.smooth)
-        rgb = (_clamp_byte(r), _clamp_byte(g), _clamp_byte(b))
+    for i, rgb in enumerate(still_colors(norm, n)):
         grouped.setdefault(rgb, []).append(i)
 
     all_black = all(rgb == (0, 0, 0) for rgb in grouped)

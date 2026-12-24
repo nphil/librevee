@@ -49,7 +49,7 @@ def parse_wled(data: Any) -> list[dict[str, Any]]:
                 if rgb is None or not 0 <= int(pos) <= 255:
                     raise ValueError("bad stop")
                 stops.append({"pos": round(int(pos) / 255, 4), "hex": pal.to_hex(rgb)})
-        except (KeyError, TypeError, ValueError, IndexError):
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError):
             continue
         if len(stops) < 2:
             continue
@@ -93,7 +93,7 @@ def parse_colorhunt(data: Any, tag: str = "") -> list[dict[str, Any]]:
                 "tags": [tag] if tag else [],
                 "source": "colorhunt",
                 "attribution": "Color Hunt, public property, colorhunt.co",
-                "likes": int(likes) if likes.isdigit() else 0,
+                "likes": int(likes) if likes.isdecimal() else 0,  # isdigit() also takes "²"
                 "added": str(raw.get("date", ""))[:20],
             }
         )

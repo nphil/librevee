@@ -19,13 +19,13 @@ from ..stream_engine import (
     HD_MOTIONS,
     StreamSpec,
     normalize_stream_spec,
+    still_colors,
     stream_spec_fallback_frames,
 )
 from . import palette as pal
-from .spec import PART_ORDER, lit_pair, palette_rgb
+from .spec import ENERGY_SPEED, PART_ORDER, lit_pair, palette_rgb
 
 Slot = tuple[pal.Rgb, int | None]  # colour and, for a white, its temperature
-_ENERGY_SPEED = {"calm": 28, "medium": 50, "lively": 76}
 
 
 @dataclass
@@ -123,6 +123,13 @@ def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> Stre
     body = parts.get("body") if isinstance(parts.get("body"), dict) else {}
     look = body.get("look") if isinstance(body.get("look"), dict) else {"type": "gradient", "colors": list(range(len(palette))), "spread": "along"}
     motion_obj = body.get("motion") if isinstance(body.get("motion"), dict) else {}
+    # The H60B0 ring can be dark while its ripple and downlight play. The H6072 is one part: the look is the lamp.
+    ring_off = is_h60b0 and body.get("on") is False
+
+    if "smooth" in spec and spec["smooth"] is not None:
+        smooth = bool(spec["smooth"])
+    else:
+        smooth = look.get("type", "gradient") != "bands"
 
     raw_stops = spec.get("stops")
     stops_list: list[dict[str, Any]] = []
@@ -144,16 +151,14 @@ def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> Stre
             for acc in rgbs[1:]:
                 expanded.extend([acc, base_c])
             rgbs = expanded
-        denom = max(1, len(rgbs) - 1)
+        if kind == "bands" and not smooth:
+            # Crisp bands change half way between two stops, so stops in the band centres give equal bands.
+            positions = [(i + 0.5) / len(rgbs) for i in range(len(rgbs))]
+        else:
+            positions = [i / max(1, len(rgbs) - 1) for i in range(len(rgbs))]
         stops_list = [
-            {"pos": round(i / denom, 4), "color": [c[0], c[1], c[2]]}
-            for i, c in enumerate(rgbs)
+            {"pos": round(p, 4), "color": [c[0], c[1], c[2]]} for p, c in zip(positions, rgbs)
         ]
-
-    if "smooth" in spec and spec["smooth"] is not None:
-        smooth = bool(spec["smooth"])
-    else:
-        smooth = look.get("type", "gradient") != "bands"
 
     m_type = str(motion_obj.get("type") or "none").strip().lower()
     if m_type in ("none", "static"):
@@ -168,14 +173,14 @@ def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> Stre
         motion = "still"
 
     energy = str(spec.get("energy") or "medium")
-    default_speed = _ENERGY_SPEED.get(energy, 50)
+    default_speed = ENERGY_SPEED.get(energy, 50)
     speed = int(motion_obj["speed"]) if "speed" in motion_obj else default_speed
     speed = max(1, min(100, speed))
 
     wb = spec.get("white_blend") if isinstance(spec.get("white_blend"), dict) else {}
     warm_white = int(wb.get("warm_white") or 0)
     cold_white = int(wb.get("cold_white") or 0)
-    if warm_white == 0 and cold_white == 0 and look.get("type") == "white" and palette:
+    if warm_white == 0 and cold_white == 0 and look.get("type") == "white" and palette and not ring_off:
         entry = palette[look["colors"][0]] if look.get("colors") else palette[0]
         if "kelvin" in entry and is_h60b0:
             k = max(2700, min(6500, int(entry["kelvin"])))
@@ -187,6 +192,11 @@ def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> Stre
             if motion in ("still", "breathe", "sound"):
                 # The white channels carry these motions; RGB would only tint the white.
                 stops_list = [{"pos": 0.0, "color": [0, 0, 0]}, {"pos": 1.0, "color": [0, 0, 0]}]
+
+    if ring_off:
+        # A still frame of black: the other motions add white glints even to black.
+        motion = "still"
+        stops_list = [{"pos": 0.0, "color": [0, 0, 0]}, {"pos": 1.0, "color": [0, 0, 0]}]
 
     brightness = max(1, min(100, int(spec.get("brightness_pct", 100))))
     raw_stream: dict[str, Any] = {
@@ -229,6 +239,16 @@ def spec_to_stream_spec(spec: dict[str, Any], *, is_h60b0: bool = False) -> Stre
     return normalize_stream_spec(raw_stream)
 
 
+def show_stream_colors(preview: dict[str, Any], stream_spec: StreamSpec, n: int) -> None:
+    """Draw the body preview from the stream that is sent (its stops may differ from the palette).
+
+    A white-only look streams black pixels and lights the white channels, so it keeps its colours.
+    """
+    colours = still_colors(stream_spec, n)
+    if any(map(any, colours)):
+        preview["body"]["colors"] = [list(c) for c in colours]
+
+
 def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
     """Frames and preview of `spec` (already validated for this lamp's model)."""
     report: dict[str, list[str]] = {"clamped": [], "dropped": [], "approximated": []}
@@ -260,6 +280,7 @@ def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
         if lamp.supports_hd_stream:
             stream_spec = spec_to_stream_spec(spec)
             fallback = stream_spec_fallback_frames(lamp, stream_spec)
+            show_stream_colors(preview, stream_spec, n)
             preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
             preview["white_blend"] = {"warm": stream_spec.warm_white, "cold": stream_spec.cold_white}
             return Render(
@@ -286,7 +307,7 @@ def render(spec: dict[str, Any], lamp: LibreveeLamp) -> Render:
         ripple_rgb, ripple_kelvin = layout_slots({**projector["look"], "type": "solid"}, palette, 1)[0]
         ripple_rgb = approx_rgb(ripple_kelvin) if ripple_kelvin else ripple_rgb
         base_kelvin = _white_kelvin(spec, parts["base"]["look"], 2700, 6500)
-        preview["body"]["on"] = True
+        show_stream_colors(preview, stream_spec, n)
         preview["body"]["motion"] = {"type": stream_spec.motion, "speed": stream_spec.speed}
         preview["projector"] = {
             "on": projector.get("on", True),

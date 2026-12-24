@@ -176,7 +176,8 @@ class AiManager:
             inner.cancel()
             raise
         finally:
-            self._inflight.pop(request_id, None)
+            if self._inflight.get(request_id) is inner:  # not a newer request under the same id
+                del self._inflight[request_id]
             for device_id in distinct:
                 if self._by_lamp.get(device_id) is inner:
                     del self._by_lamp[device_id]

@@ -16,7 +16,9 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers import selector
+from homeassistant.helpers.device_registry import format_mac
 
+from .address import async_offer
 from .ai.providers import AiSettings, create_provider
 from .ai.providers.ha_conversation import BUILT_IN_AGENT, has_control
 from .const import (
@@ -38,10 +40,12 @@ from .const import (
     CONF_DEVICE_ID,
     CONF_ENABLE_MQTT_HUB,
     CONF_ENABLE_OTA_ENDPOINT,
+    CONF_ESPHOME_NAME,
     CONF_ESPHOME_NOISE_PSK,
     CONF_ESPHOME_PORT,
     CONF_HOST,
     CONF_LAMP_NAME,
+    CONF_MAC,
     CONF_MIGRATION,
     CONF_MQTT_HOST,
     CONF_MQTT_PORT,
@@ -215,6 +219,33 @@ class LibreveeConfigFlow(ConfigFlow, domain=DOMAIN):
         if menu == ["lamp"]:
             return await self.async_step_lamp()
         return self.async_show_menu(step_id="user", menu_options=menu)
+
+    # -- a lamp we already know showed up on the network: follow it, never offer anything -----
+
+    async def async_step_zeroconf(self, discovery_info: Any) -> ConfigFlowResult:
+        """An `_esphomelib._tcp` announcement (any ESPHome device on the network)."""
+        mac = discovery_info.properties.get("mac")
+        return self._async_follow_lamp(
+            discovery_info.host,
+            format_mac(mac) if mac else None,
+            discovery_info.hostname.removesuffix(".").removesuffix(".local"),
+        )
+
+    async def async_step_dhcp(self, discovery_info: Any) -> ConfigFlowResult:
+        """A DHCP lease for a MAC that one of our lamp devices carries."""
+        return self._async_follow_lamp(discovery_info.ip, format_mac(discovery_info.macaddress), None)
+
+    @callback
+    def _async_follow_lamp(self, address: str, mac: str | None, name: str | None) -> ConfigFlowResult:
+        for entry in self._async_current_entries(include_ignore=False):
+            known_mac = entry.data.get(CONF_MAC)
+            if CONF_DEVICE_ID not in entry.data or not known_mac or ":" in address:  # IPv4 only
+                continue
+            if mac == known_mac or (name and name == entry.data.get(CONF_ESPHOME_NAME)):
+                lamp = getattr(entry, "runtime_data", None)
+                async_offer(self.hass, entry.entry_id, lamp, address)
+                return self.async_abort(reason="already_configured")
+        return self.async_abort(reason="not_known_lamp")
 
     # -- AI looks (optional): a model the light card can ask for looks -----------------------
 

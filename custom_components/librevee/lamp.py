@@ -23,6 +23,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util.color import color_temperature_to_rgb
 
 from . import frames as fr
+from .address import AddressFollower, async_get_finder
 from .const import (
     CONF_ESPHOME_NOISE_PSK,
     CONF_ESPHOME_PORT,
@@ -327,6 +328,9 @@ class LibreveeLamp:
         options: dict[str, Any] | None = None,
         versions: dict[str, str] | None = None,
         on_host_changed: Any = None,
+        mac: str | None = None,
+        esphome_name: str | None = None,
+        on_identity: Callable[[str, str], None] | None = None,
         auto_fetch_scenes: bool = True,
         rediscover_interval: float = REDISCOVER_INTERVAL_S,
         lan_kwargs: dict[str, Any] | None = None,
@@ -376,6 +380,8 @@ class LibreveeLamp:
         self._stream_gen: int = 0
         self._last_power_on_at: float | None = None
         self.signal = f"{SIGNAL_LAMP_UPDATE}_{device_id}"
+        self._follower: AddressFollower | None = None
+        self._stopping = False
         self._lan: LanLamp | EsphomeLampTransport
         if self.transport_mode == TRANSPORT_ESPHOME:
             self._lan = EsphomeLampTransport(
@@ -387,6 +393,10 @@ class LibreveeLamp:
                 sku=sku,
                 udp_stream=self.udp_stream_enabled,
                 udp_client=client,
+                mac=mac,
+                esphome_name=esphome_name,
+                on_identity=on_identity,
+                on_patch=self._handle_patch,
                 on_status=self._handle_status,
                 on_connected=self._handle_connected,
                 on_seen=self._handle_seen,
@@ -396,6 +406,10 @@ class LibreveeLamp:
                 on_microphone=self._handle_microphone,
                 on_expired=self._handle_expired,
                 **(esphome_kwargs or {}),
+            )
+            transport = self._lan
+            self._follower = AddressFollower(
+                hass, transport.async_probe, lambda: self.host, lambda: transport.mac, self._adopt_host
             )
         else:
             if client is None:
@@ -429,6 +443,12 @@ class LibreveeLamp:
             self.state.active = None
         self._normalise_state()
         await self.catalogue.async_load()
+        if isinstance(self._lan, EsphomeLampTransport):
+            async_get_finder(self.hass).add(self)
+            if "zeroconf" in self.hass.config.components:
+                from homeassistant.components.zeroconf import async_get_instance
+
+                self._lan.zeroconf = await async_get_instance(self.hass)
         self._lan.start()
         await self._lan.async_wait_first_reply(first_reply_timeout)
         if not self.connected:
@@ -442,11 +462,17 @@ class LibreveeLamp:
         await self.stream_runner.async_stop(send_stop=True)
 
     async def async_stop(self) -> None:
+        if (sync_mgr := self.hass.data.get("librevee_sync")) is not None:
+            await sync_mgr.async_release_lamp(self)  # while the link can still carry the mic-off
         await self.async_shutdown()  # put the lamp back and stop stream before the link goes away
+        self._stopping = True  # closing the link must not start a search for the lamp
         for task in list(self._bg):
             task.cancel()
         if self._rediscover_task is not None:
             self._rediscover_task.cancel()
+        if self._follower is not None:
+            async_get_finder(self.hass).remove(self)
+            await self._follower.async_stop()
         await self._lan.async_stop()
         await self._store.async_save(self._storage_dict())
 
@@ -580,72 +606,82 @@ class LibreveeLamp:
 
     # -- LAN callbacks -----------------------------------------------------------------
 
+    def _apply_patch(self, data: dict[str, Any]) -> None:
+        """Patched-controller metadata and settings from a status."""
+        patched = bool(data.get("patched", False))
+        self.controller_patched = patched
+        if patched:
+            try:
+                self.controller_patch_caps = int(data.get("patch_caps") or 0)
+            except (TypeError, ValueError):
+                self.controller_patch_caps = 0
+            try:
+                num_px = int(data.get("num_pixels") or 0)
+            except (TypeError, ValueError):
+                num_px = 0
+            self.controller_num_pixels = num_px if num_px > 0 else None
+            if "patch_id" in data and data.get("patch_id") is not None:
+                try:
+                    self.controller_patch_id = int(data["patch_id"])
+                except (TypeError, ValueError):
+                    self.controller_patch_id = None
+            else:
+                self.controller_patch_id = None
+            raw_motor = data.get("motor")
+            if isinstance(raw_motor, dict):
+                try:
+                    mode_id = int(raw_motor.get("mode", 0))
+                    self.motor_mode = MOTOR_ID_TO_NAME.get(mode_id, "stock")
+                    self.motor_freq_hz = max(
+                        0, min(H60B0_MOTOR_FREQ_MAX, int(raw_motor.get("freq_hz", 0)))
+                    )
+                    osc = int(raw_motor.get("osc_period_s", MOTOR_OSC_DEFAULT_S))
+                    self.motor_osc_period_s = (
+                        max(H60B0_MOTOR_OSC_MIN_S, min(H60B0_MOTOR_OSC_MAX_S, osc))
+                        if osc > 0
+                        else MOTOR_OSC_DEFAULT_S
+                    )
+                    self.motor_dir = max(0, min(2, int(raw_motor.get("dir", 0))))
+                except (TypeError, ValueError):
+                    pass
+            if "power_budget" in data and data.get("power_budget") is not None:
+                try:
+                    pb = int(data["power_budget"])
+                except (TypeError, ValueError):
+                    pb = 0
+                if H60B0_POWER_BUDGET_MIN <= pb <= H60B0_POWER_BUDGET_MAX:
+                    self.power_budget_pct = pb
+            elif isinstance(self._lan, EsphomeLampTransport) and "onOff" in data:
+                # ESPHome omits `power_budget` when firmware resets `power_budget_ = 0` (boot/reconnect).
+                self.power_budget_pct = 100
+        else:
+            self.controller_patch_id = None
+            self.controller_patch_caps = 0
+            self.controller_num_pixels = None
+            self.motor_mode = "stock"
+            self.motor_freq_hz = 0
+            self.motor_osc_period_s = MOTOR_OSC_DEFAULT_S
+            self.motor_dir = 0
+            self.power_budget_pct = 100
+            self.microphone_enabled = None
+            self.microphone_level = None
+            self.microphone_peak = None
+            self.microphone_beat = None
+            self.last_rf_key = None
+            self.last_rf_code = None
+            self.last_button_event = None
+
+    @callback
+    def _handle_patch(self, patch: dict[str, Any]) -> None:
+        """The firmware's patch sensor changed, possibly after the status that lacked those keys."""
+        self._apply_patch({**self.reported, **patch})
+        self.commit()
+
     @callback
     def _handle_status(self, data: dict[str, Any]) -> None:
         self.reported = data
-        if "patched" in data or isinstance(self._lan, EsphomeLampTransport):
-            patched = bool(data.get("patched", False))
-            self.controller_patched = patched
-            if patched:
-                try:
-                    self.controller_patch_caps = int(data.get("patch_caps") or 0)
-                except (TypeError, ValueError):
-                    self.controller_patch_caps = 0
-                try:
-                    num_px = int(data.get("num_pixels") or 0)
-                except (TypeError, ValueError):
-                    num_px = 0
-                self.controller_num_pixels = num_px if num_px > 0 else None
-                if "patch_id" in data and data.get("patch_id") is not None:
-                    try:
-                        self.controller_patch_id = int(data["patch_id"])
-                    except (TypeError, ValueError):
-                        self.controller_patch_id = None
-                else:
-                    self.controller_patch_id = None
-                raw_motor = data.get("motor")
-                if isinstance(raw_motor, dict):
-                    try:
-                        mode_id = int(raw_motor.get("mode", 0))
-                        self.motor_mode = MOTOR_ID_TO_NAME.get(mode_id, "stock")
-                        self.motor_freq_hz = max(
-                            0, min(H60B0_MOTOR_FREQ_MAX, int(raw_motor.get("freq_hz", 0)))
-                        )
-                        osc = int(raw_motor.get("osc_period_s", MOTOR_OSC_DEFAULT_S))
-                        self.motor_osc_period_s = (
-                            max(H60B0_MOTOR_OSC_MIN_S, min(H60B0_MOTOR_OSC_MAX_S, osc))
-                            if osc > 0
-                            else MOTOR_OSC_DEFAULT_S
-                        )
-                        self.motor_dir = max(0, min(2, int(raw_motor.get("dir", 0))))
-                    except (TypeError, ValueError):
-                        pass
-                if "power_budget" in data and data.get("power_budget") is not None:
-                    try:
-                        pb = int(data["power_budget"])
-                    except (TypeError, ValueError):
-                        pb = 0
-                    if H60B0_POWER_BUDGET_MIN <= pb <= H60B0_POWER_BUDGET_MAX:
-                        self.power_budget_pct = pb
-                elif isinstance(self._lan, EsphomeLampTransport) and "onOff" in data:
-                    # ESPHome omits `power_budget` when firmware resets `power_budget_ = 0` (boot/reconnect).
-                    self.power_budget_pct = 100
-            else:
-                self.controller_patch_id = None
-                self.controller_patch_caps = 0
-                self.controller_num_pixels = None
-                self.motor_mode = "stock"
-                self.motor_freq_hz = 0
-                self.motor_osc_period_s = MOTOR_OSC_DEFAULT_S
-                self.motor_dir = 0
-                self.power_budget_pct = 100
-                self.microphone_enabled = None
-                self.microphone_level = None
-                self.microphone_peak = None
-                self.microphone_beat = None
-                self.last_rf_key = None
-                self.last_rf_code = None
-                self.last_button_event = None
+        if "patched" in data:  # ESPHome: whenever the transport knows
+            self._apply_patch(data)
         raw_zones = data.get("zones") if self.model.zones and isinstance(data.get("zones"), dict) else None
         if raw_zones is not None:
             self.live_zones_reported = True
@@ -742,10 +778,12 @@ class LibreveeLamp:
             if sync_mgr is not None:
                 sync_mgr.on_lamp_disconnected(self.device_id)
         elif sync_mgr is not None:
-            sync_mgr.on_lamp_connected(self.device_id)
+            sync_mgr.on_lamp_connected(self)
         async_dispatcher_send(self.hass, self.signal)
         if not connected:
             self._ensure_rediscovery()
+        elif self._follower is not None:
+            async_get_finder(self.hass).found(self)
 
     @callback
     def _handle_expired(self, count: int) -> None:
@@ -758,6 +796,12 @@ class LibreveeLamp:
         self.commit()
 
     def _ensure_rediscovery(self) -> None:
+        if self._stopping:
+            return
+        if self._follower is not None:
+            if self._lan.mac is not None:  # without it no address could be verified
+                async_get_finder(self.hass).lost(self)
+            return
         if self._client is None:
             return
         if self._rediscover_task is None or self._rediscover_task.done():
@@ -774,6 +818,21 @@ class LibreveeLamp:
             async_dispatcher_send(self.hass, self.signal)
         if device.ip != self.host and not self.connected:
             self._adopt_host(device.ip)  # the id matched: the lamp has a new address
+
+    @property
+    def api_lost(self) -> bool:
+        """ESPHome mode: no API link to the lamp (as opposed to a quiet controller behind it)."""
+        return isinstance(self._lan, EsphomeLampTransport) and not self._lan.api_connected
+
+    @callback
+    def offer_address(self, ip: str, *, retry: bool = True) -> None:
+        """A discovery channel says the lamp may be at `ip`; it is adopted once it proves its identity."""
+        if self._follower is None:
+            return
+        if ip == self.host:
+            self._lan.notify_seen()
+        else:
+            self._follower.offer(ip, retry=retry)
 
     def _adopt_host(self, ip: str) -> None:
         _LOGGER.info("%s moved from %s to %s", self.name, self.host, ip)

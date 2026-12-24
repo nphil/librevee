@@ -73,6 +73,7 @@
     },
     "abort": {
       "already_configured": "Librevee is already configured.",
+      "not_known_lamp": "That device is not a lamp Librevee follows.",
       "cannot_listen": "Cannot listen on UDP port 4002, which the Govee LAN API needs. Another program or integration is using it exclusively."
     }
   },
