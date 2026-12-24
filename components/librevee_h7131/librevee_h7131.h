@@ -128,9 +128,12 @@ static constexpr float DEFAULT_TARGET_C = 21.0f;
 // Auto never heats while the heater's own sensor reads this far above the target,
 // whatever an external room sensor says (wrong or misplaced sensor).
 static constexpr float AUTO_ONBOARD_OVERSHOOT_C = 8.0f;
-// An external room sensor that has not reported once during this much continuous
-// Auto heating is frozen and is ignored until it reports again.
+// An external room sensor that has not reported once while it kept asking for heat for this
+// long is frozen and is ignored until it reports again.
 static constexpr uint32_t EXT_SENSOR_FROZEN_MS = 30 * 60 * 1000;
+// Low, Medium and High have no thermostat of their own. Once Home Assistant has been gone for
+// this long, they hand over to Auto; see service_unwatched_heat_().
+static constexpr uint32_t UNWATCHED_HEAT_MS = 10 * 60 * 1000;
 
 // Wi-Fi LED states for CMD_WIFI_LED (0xF3)
 static constexpr uint8_t WIFI_LED_OFF = 0x00;
@@ -167,7 +170,7 @@ class LibreveeH7131Climate : public climate::Climate, public Component {
   float get_restored_target_c() const { return this->target_temperature; }
   void sync_from_hub();
 #ifdef USE_SENSOR
-  void check_external_sensor(uint32_t now, uint32_t auto_heating_ms);
+  void check_external_sensor(uint32_t now, uint32_t asking_ms);
 #endif
 
  protected:
@@ -394,6 +397,7 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   void service_off_(uint32_t now);
   void on_power_report_(bool running, bool echo, uint32_t now);
   void service_mode_(uint32_t now);
+  void service_unwatched_heat_(uint32_t now);
   void cancel_mode_retries_();
   void send_off_now_(uint32_t now);
   void send_idle_now_(uint32_t now);
@@ -479,7 +483,9 @@ class LibreveeH7131 : public Component, public uart::UARTDevice {
   uint32_t last_status_rx_ms_{0};
   uint32_t last_blind_idle_ms_{0};
   uint32_t onboard_temp_rx_ms_{0};
-  uint32_t auto_heat_since_ms_{0};
+  uint32_t heat_asked_since_ms_{0};
+  uint32_t watched_ms_{0};        // when Home Assistant was last connected
+  uint8_t watched_level_{0xFF};   // fixed heat level running then (0: none, 0xFF: not known yet)
   uint8_t last_wifi_led_state_{0xFF};
 
   // Decoded MCU state

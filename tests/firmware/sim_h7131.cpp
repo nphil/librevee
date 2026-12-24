@@ -979,6 +979,115 @@ static void test_frozen_room_sensor() {
   s.finish();
 }
 
+static void test_frozen_room_sensor_in_a_small_room() {
+  g_test = "a frozen room sensor is dropped even when the onboard limit keeps interrupting the heat";
+  Sim s(true);
+  s.ext.publish_state(18.0f);
+  auto_sim(&s, 22.0f);
+  s.step(35000);
+  CHECK(s.mcu.gear == 3);
+  for (int i = 0; i < 8; i++) {  // 40 minutes: hot within minutes, cooler while the heat is cut
+    s.mcu.temp_c = 29.5f;
+    s.step(2 * 60 * 1000);
+    CHECK(s.mcu.gear == 0);
+    s.mcu.temp_c = 27.0f;
+    s.step(3 * 60 * 1000);
+  }
+  CHECK(s.mcu.gear == 0);  // 27 °C on the onboard sensor, which regulates now
+  s.ext.publish_state(18.2f);  // the room sensor is alive after all
+  s.step(45000);
+  CHECK(s.mcu.gear == 3);
+  s.finish();
+}
+
+static void test_steady_room_sensor_is_not_frozen() {
+  g_test = "a room sensor that is silent because the room is warm enough stays in use";
+  Sim s(true);
+  s.ext.publish_state(21.2f);
+  auto_sim(&s, 18.0f);  // the heater itself stands in a cold corner
+  s.step(2 * 60 * 60 * 1000);
+  CHECK(s.mcu.gear == 0);
+  CHECK(s.heat_gears() == 0);
+  s.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Fixed heat levels without Home Assistant
+// ---------------------------------------------------------------------------
+
+static void test_unwatched_heat_goes_on_in_auto() {
+  g_test = "a fixed heat level hands over to Auto once Home Assistant has been gone for 10 minutes";
+  Sim s;
+  s.climate.restored = climate::ClimateDeviceRestoreState{21.0f};
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_HIGH;
+  s.mcu.temp_c = 24.0f;
+  s.boot();
+  s.step(30 * 60 * 1000);
+  CHECK(s.mcu.mode == MCU_MODE_HIGH);  // Home Assistant is there: nobody interferes
+  api::global_api_server->connected = false;
+  s.step(9 * 60 * 1000);
+  api::global_api_server->connected = true;  // that was a restart
+  s.step(5000);
+  api::global_api_server->connected = false;
+  s.step(9 * 60 * 1000);
+  CHECK(s.mcu.mode == MCU_MODE_HIGH);
+  s.mcu.lose_cmd = CMD_MODE;
+  s.mcu.lose_count = MODE_RETRIES + 3;  // more lost frames than one request repeats
+  s.step(3 * 60 * 1000);
+  CHECK(s.mcu.lose_count == 0);
+  CHECK(s.mcu.running && s.mcu.mode == MCU_MODE_AUTO);
+  CHECK(s.mcu.gear == 0);  // 24 °C on its own sensor, target 21
+  s.mcu.temp_c = 17.0f;
+  s.step(60 * 1000);
+  CHECK(s.mcu.gear == 3);  // and it still keeps the room warm
+  api::global_api_server->connected = true;
+  s.step(20 * 60 * 1000);
+  CHECK(s.mcu.mode == MCU_MODE_AUTO);  // nothing puts the fixed level back by itself
+  s.finish();
+}
+
+static void test_unwatched_heat_after_a_reboot() {
+  g_test = "a heater found heating at a fixed level after a reboot without Home Assistant goes on in Auto";
+  Sim s;
+  api::global_api_server->connected = false;
+  s.climate.restored = climate::ClimateDeviceRestoreState{21.0f};
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_MEDIUM;
+  s.mcu.temp_c = 24.0f;
+  s.boot();
+  s.step(9 * 60 * 1000);
+  CHECK(s.mcu.mode == MCU_MODE_MEDIUM);
+  s.step(2 * 60 * 1000);
+  CHECK(s.mcu.mode == MCU_MODE_AUTO);
+  CHECK(s.heat_gears() == 0);
+  s.finish();
+}
+
+static void test_panel_choice_without_home_assistant_stays() {
+  g_test = "a level chosen at the panel while Home Assistant is away stays, and so do fan-only and off";
+  Sim s;
+  s.boot();
+  s.step(5000);
+  api::global_api_server->connected = false;
+  s.step(20 * 60 * 1000);
+  CHECK(s.count(CMD_MODE) == 0);  // off stays off
+  s.mcu.running = true;
+  s.mcu.mode = MCU_MODE_LOW;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  s.step(60 * 60 * 1000);
+  CHECK(s.mcu.mode == MCU_MODE_LOW);
+  s.mcu.mode = MCU_MODE_FAN;
+  s.push(s.mcu.status(CMD_STATUS_PUSH));
+  api::global_api_server->connected = true;
+  s.step(5000);
+  api::global_api_server->connected = false;
+  s.step(20 * 60 * 1000);
+  CHECK(s.mcu.mode == MCU_MODE_FAN);
+  CHECK(s.count(CMD_MODE) == 0);
+  s.finish();
+}
+
 static void test_onboard_sensor_required_with_room_sensor() {
   g_test = "Auto needs a fresh onboard reading even when a room sensor regulates";
   Sim s(true);
@@ -1942,6 +2051,11 @@ int main(int argc, char **argv) {
   test_auto_stale_temperature();
   test_auto_external_sensor();
   test_frozen_room_sensor();
+  test_frozen_room_sensor_in_a_small_room();
+  test_steady_room_sensor_is_not_frozen();
+  test_unwatched_heat_goes_on_in_auto();
+  test_unwatched_heat_after_a_reboot();
+  test_panel_choice_without_home_assistant_stays();
   test_onboard_sensor_required_with_room_sensor();
   test_lost_mode_frame_is_repeated();
   test_mode_not_replayed_over_panel();

@@ -222,6 +222,7 @@ void LibreveeH7131::loop() {
   if (now - this->last_auto_eval_ms_ >= 2000) {
     this->last_auto_eval_ms_ = now;
     this->update_auto_controller_(now);
+    this->service_unwatched_heat_(now);
   }
 
   this->service_off_(now);
@@ -602,6 +603,36 @@ void LibreveeH7131::service_mode_(uint32_t now) {
   this->mode_tx_queued_ = true;
   this->mode_retry_queued_ = true;
   this->enqueue_frame_(CMD_MODE, &this->mode_want_, 1, true);
+}
+
+// Low, Medium and High heat until something ends them, and what does (a thermostat automation, a
+// person with the app) sits in Home Assistant. When that has been gone for UNWATCHED_HEAT_MS, the
+// heater goes on in Auto, which holds the target on its own sensor. Asked for until the MCU reports
+// it. A level chosen at the panel during the outage is somebody's own choice and stays.
+void LibreveeH7131::service_unwatched_heat_(uint32_t now) {
+#ifdef USE_API
+  if (!this->has_status_) {
+    return;
+  }
+  const uint8_t level = this->appliance_running_ && this->mcu_mode_ <= MCU_MODE_HIGH ? this->mcu_mode_ : 0;
+  const bool connected = api::global_api_server != nullptr && api::global_api_server->is_connected(true);
+  if (connected || this->watched_level_ == 0xFF) {
+    this->watched_level_ = level;
+    this->watched_ms_ = now;
+    return;
+  }
+  if (level != this->watched_level_) {
+    this->watched_level_ = 0;
+    return;
+  }
+  if (level == 0 || now - this->watched_ms_ < UNWATCHED_HEAT_MS || this->mode_tries_ > 0 || this->mode_tx_queued_ ||
+      !this->is_heating_allowed() || this->off_pending_) {
+    return;
+  }
+  ESP_LOGW(TAG, "Home Assistant is gone while heating at a fixed level: going on in Auto (target %.1f°C)",
+           this->target_temp_c_);
+  this->set_mode(MCU_MODE_AUTO);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,15 +1168,17 @@ uint8_t LibreveeH7131::auto_stage_for_(float delta) const {
 }
 
 void LibreveeH7131::update_auto_controller_(uint32_t now) {
-  // Time Auto has been heating without a break, used to spot a frozen room sensor.
-  const bool auto_heating = this->has_status_ && this->appliance_running_ &&
-                            this->mcu_mode_ == MCU_MODE_AUTO && this->auto_output_ != 0;
-  if (!auto_heating) {
-    this->auto_heat_since_ms_ = now;
+  // How long the room has been asking for heat without a break, used to spot a frozen room sensor.
+  // A pause forced by the onboard limit is no break: in a small room that is how a frozen one looks.
+  const bool asks_for_heat =
+      this->has_status_ && this->appliance_running_ && this->mcu_mode_ == MCU_MODE_AUTO &&
+      (this->auto_output_ != 0 || this->target_temp_c_ - this->auto_room_temp_c_() >= this->auto_hysteresis_c_);
+  if (!asks_for_heat) {
+    this->heat_asked_since_ms_ = now;
   }
 #if defined(USE_CLIMATE) && defined(USE_SENSOR)
   if (this->climate_ != nullptr) {
-    this->climate_->check_external_sensor(now, now - this->auto_heat_since_ms_);
+    this->climate_->check_external_sensor(now, now - this->heat_asked_since_ms_);
   }
 #endif
 
@@ -1656,9 +1689,9 @@ void LibreveeH7131Climate::dump_config() {
 #ifdef USE_SENSOR
 // The external room sensor is dropped, until it reports a new value, when:
 //  - Home Assistant is not connected (its sensors keep their last value forever), or
-//  - it has not reported once during 30 minutes of continuous Auto heating (frozen).
+//  - it has not reported once while asking for heat for 30 minutes (frozen).
 // The onboard sensor regulates meanwhile.
-void LibreveeH7131Climate::check_external_sensor(uint32_t now, uint32_t auto_heating_ms) {
+void LibreveeH7131Climate::check_external_sensor(uint32_t now, uint32_t asking_ms) {
   if (this->ext_temp_sensor_ == nullptr || this->ext_frozen_) {
     return;
   }
@@ -1669,8 +1702,8 @@ void LibreveeH7131Climate::check_external_sensor(uint32_t now, uint32_t auto_hea
     return;
   }
 #endif
-  if (auto_heating_ms > EXT_SENSOR_FROZEN_MS && (now - this->ext_temp_rx_ms_) > EXT_SENSOR_FROZEN_MS) {
-    ESP_LOGW(TAG, "External room sensor has not reported during 30 min of heating; using the onboard sensor");
+  if (asking_ms > EXT_SENSOR_FROZEN_MS && (now - this->ext_temp_rx_ms_) > EXT_SENSOR_FROZEN_MS) {
+    ESP_LOGW(TAG, "External room sensor asked for heat for 30 min without a new reading; using the onboard sensor");
     this->ext_frozen_ = true;
   }
 }

@@ -227,23 +227,28 @@ binary_sensor:
     librevee_lamp_id: lamp_hub
     controller_link_ok:
       name: "Controller Link OK"
+    # Beat, level and peak are for Librevee's own link. As Home Assistant entities they would write up
+    # to 10 database rows a second each while the microphone is on, so they are disabled there.
     microphone_beat:
       name: "Microphone Beat"
+      disabled_by_default: true
 
 sensor:
   - platform: librevee_lamp
     librevee_lamp_id: lamp_hub
     microphone_level:
       name: "Microphone Level"
+      disabled_by_default: true
     microphone_peak:
       name: "Microphone Peak"
+      disabled_by_default: true
   - platform: wifi_signal
     name: "Wi-Fi Signal"
     update_interval: 60s
     entity_category: diagnostic
   - platform: uptime
     name: "Uptime"
-    update_interval: 60s
+    update_interval: 15min
     entity_category: diagnostic
 
 text_sensor:
