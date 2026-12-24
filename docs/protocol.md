@@ -168,7 +168,7 @@ All 20 entries from the `.rodata` table at file offset `0xB36CC` (`0x9B80F6CC`, 
 | `0xF0` | Heartbeat (`DEV_CMD_HEART`) | `1` | `1` | TX every 1 s (`0x00` first boot handshake, then rolling `1..255`). The MCU echoes the payload it received. |
 | `0xF1` | Status Poll (`DEV_CMD_CHK_SEND`) | `0` | `14` | TX every 5 s. The MCU answers with an **`F2`** frame carrying the 14-byte status payload (it never answers with `F1`). |
 | `0xF2` | Status Push (`DEV_CMD_CHK_REC`) | — | `14` | 14-byte MCU state, sent in answer to `F1` and unsolicited on changes. **Never send `F2` to the MCU:** a zero-length `F2` is not an acknowledgement, it switches the heater off. The MCU does not repeat a push that is not answered. |
-| `0xF3` | Wi-Fi LED (`DEV_CMD_CHK_WIFI`) | `1` | `0` | `0x00`=off, `0x01`=fast blink (AP/pairing), `0x02`=slow blink (connecting), `0x03`=solid ON (connected). |
+| `0xF3` | Wi-Fi LED (`DEV_CMD_CHK_WIFI`) | `1` | `0` | `0x00`=off, `0x01`=blinking, `0x02`=on. Nothing else: the stock firmware refuses higher values (`Govee_Uart_Protocol_WifiLED_Handle`, `0x9B0296D8`), and the MCU leaves the LED dark on `0x03`, which `librevee_h7131` sent until `heater-fw-2026.12.24b`. Not answered, so it is repeated every 30 s and after a power change. |
 | `0xF4` | Bind Indicator (`DEV_CMD_BAND`) | `1` | `0` | Pairing/bind indicator (`0`/`1`; `device_uart_protocol_bind_handle`). |
 | `0xF5` | Factory Test (`DEV_CMD_TEST_FACTORY`) | `1` | `0` | Factory test command (`0..4` or `0x10..0x13`; `device_uart_protocol_factory_test_handle`). |
 | `0xF6` | Factory Reset (`DEV_CMD_REST_FACTORY`) | `0` | `0` | MCU -> Wi-Fi notification triggering a Wi-Fi module factory reset. |
@@ -180,7 +180,7 @@ All 20 entries from the `.rodata` table at file offset `0xB36CC` (`0x9B80F6CC`, 
 | `0x04` | Shutdown Timer (`DEV_CMD_SHUTDOWN_DELAY`) | `2` | `2` | BE16 minutes `0..1440` (`0x0000`=off). |
 | `0x05` | Child Lock (`DEV_CMD_CHILD_LOCK`) | `1` | `1` | `0x00`=off, `0x01`=on. |
 | `0x06` | *(Unused table slot)* | `1` | `1` | Present in the `.rodata` table (index 14), but **never sent** by any caller in `1.00.29` and absent from `device_cmd_rsp_handle` (logs `unknown dev cmd`). MCU-side behaviour is unknown; do not probe on a live heater. |
-| `0x07` | Display Sleep (`DEV_CMD_DISPLAY`) | `1` | `1` | `0x00`=awake, `0x01`=sleep. |
+| `0x07` | Display Sleep (`DEV_CMD_DISPLAY`) | `1` | `1` | `0x00`=awake, `0x01`=sleep: the panel goes dark at once, except its red power LED, which no known command reaches. Any other value (tried `02 03 04 08 80 FF`, 2026-12-24) is answered with `07 00` and means awake. |
 | `0x09` | Auto Output Gear (`DEV_CMD_ECO_SET`) | `1` | `1` | `0`=idle/fan, `1`=Low, `2`=Medium, `3`=High (used in Mode `5` Auto). |
 | `0x15` | Target Temp (`DEV_CMD_ECO_TAR`) | `2` | `0` | BE16 centi-°F (`°F × 100`, `4100..8600` = 41–86°F / 5–30°C). Ignore `0` on MCU boot. The MCU sends no echo and the value does not appear in the status payload. |
 | `0x16` | NTC Temp Poll (`DEV_CMD_ECO_NTC`) | `0` | `2` | TX every 5 s. RX BE16 centi-°F; valid range `1400..11300` (ignore `0xFFFF`). `°C = (raw / 100 - 32) / 1.8`. |
@@ -194,7 +194,7 @@ All 20 entries from the `.rodata` table at file offset `0xB36CC` (`0x9B80F6CC`, 
 | `F2[1]` | Operating Mode | `1`=Low, `2`=Medium, `3`=High, `4`=Fan Only, `5`=Auto |
 | `F2[2]` | Auto Output Gear | `0`=Idle, `1`=Low, `2`=Medium, `3`=High |
 | `F2[3]` | Function Flags | `0x80` Child Lock \| `0x40` Oscillation \| `0x20` Display Sleep \| `0x10` Display Temporarily Awake |
-| `F2[4]` | Physical Light Button | Non-zero on top-panel light button press (rising edge triggers `light_button` event) |
+| `F2[4]` | Physical Light Button | `1` in exactly one frame per press of the light button, `0` in every other frame. Every frame with a non-zero value is a new press; do not wait for a `0` in between |
 | `F2[5..6]` | Shutdown Timer Remaining | BE16 `& 0x7FFF` (`0..1440` minutes) |
 | `F2[7..8]` | Reserved | Always `00 00` on MCU `1.00.02` |
 | `F2[9..10]` | Onboard Temperature | BE16 centi-°F, the same reading `0x16` returns (observed; `librevee_h7131` uses the `0x16` poll) |
@@ -224,15 +224,24 @@ Traced on an H7131 with `logger: level: VERBOSE` (the component logs every frame
 - Power: `01 01` / `01 00` are echoed within about 0.3 s, and the next status shows the new state. While the heater is off, a status poll is enough to confirm it; no `01 00` is needed.
 - The Auto heat gear (`09`) is accepted and echoed while the heater is off, and **stays latched in the MCU across power off** (`F2[2]` keeps its value). The MCU wakes up in the mode it was last used in. `librevee_h7131` therefore sends `09 00` before every `01 01`, and gives no Auto heat while another mode is requested but not confirmed.
 - A mode frame that arrives while the MCU is still handling a power-on (about 0.2 s) can be ignored: the echo then reports the old mode. `librevee_h7131` holds the first mode frame back until 300 ms after the ON frame (`MODE_AFTER_ON_MS`), so it lands the first time; the 0.8 s retry stays as a backstop. The simulated MCU is deaf for 250 ms after an ON.
-- After a firmware update of the Wi-Fi module (heater running in Auto when it started), the heater was **off** once the new firmware had booted. Seen once; which side switches it off was not traced. Expect the heater to be off after an update.
+- After a firmware update of the Wi-Fi module (heater running in Auto when it started), the heater was **off** once the new firmware had booted. It happened in all three updates of a running heater on 2026-12-24 as well; which side switches it off was not traced. Expect the heater to be off after an update.
 
-### What the Stock Wi-Fi Firmware Sends (`1.00.29`, disassembly, 2026-12-14 & 2026-12-16)
+Panel keys and lights (traced 2026-12-24, with a person at the panel):
+
+- A key press is one unsolicited `F2` with `F2[13]` bit 7 set (and `F2[4]` = 1 for the light button). The MCU sends at most one such frame per ~220 ms; faster presses are merged.
+- **A held key cannot be detected.** Holding the light button for 5 s and longer produced the same single frame as a tap, status polls once a second read "not pressed" while the finger was still on it, and nothing is sent on release.
+- The timer button steps the shutdown timer through 1 to 7 hours and off; each step arrives as `F2[5..6]` within a second.
+- In display sleep the first press of any key only wakes the panel: `F2[3]` shows `0x30`, `F2[13]` bit 7 is set, the key's own function does not run, and the panel goes dark again after 15 s.
+
+### What the Stock Wi-Fi Firmware Sends (`1.00.29`, disassembly, 2026-12-14, 2026-12-16 & 2026-12-24)
 
 - It **never acknowledges an `F2`** and never sends a zero-length `F2`. Its only `F2` is 14 bytes long: its cached copy of the heater state, sent only in answer to an `F1` that the MCU itself sends. A zero-length `F2` is therefore most likely read by the MCU as "state = all zeros", which is power off. `librevee_h7131` ignores an `F1` from the MCU and never answers it.
 - `F1` (empty) is sent after link-up and after a cloud power command, not on a timer. `librevee_h7131` polls every `status_interval`; the MCU answers every poll.
 - `F0`: `00` once a second until the MCU answers, then a counter from `1` every 15 s. `librevee_h7131` sends the counter every second.
 - `16` (empty) every 5 s, as `librevee_h7131` does.
 - No call site sends `15` (target temperature), although the command table lists it. `librevee_h7131` no longer transmits `15` either (clamping, local state, immediate climate publish, and the RX boot-zero guard remain intact).
+- `F3` follows the network (`Govee_NetDisplay_WifiStatus_Handle`, `0x9B0203F8`): `01` while connecting or pairing, `02` when connected, `00` when the heater is off or its display sleeps.
+- A light button press toggles the night light and nothing else (`Govee_DeviceClassServcie_NightLight_Handle(2)`, `0x9B02E1DC`), after clearing its copy of `F2[4]` so that the next press counts at once.
 - No retransmits and no acknowledgements in either direction; frames are at least about 95 ms apart.
 - **No independent fan-speed control (verified 2026-12-16):** Every call to `HAL_DeviceUart_Send` (`0x9B0398CC`) goes through `Govee_Uart_Protocol_Package` (`0x9B029B68`) and the 20-entry command table above. `Govee_DeviceClass_DeviceShift_Set` (`0x9B02DDD4`) accepts only shifts `1..4`, and `GOVEE_DEV_MODE_FAN` inside `Govee_DeviceClass_DeviceMode_Set` (`0x9B02DF98`) hardcodes shift `4` with no speed parameter. Cross-checked against the Govee Android app (`dex_006`/`dex_026`): the H7131 UI defines only five mode controls (`gear_1`, `gear_2`, `gear_3`, `fan`, `auto`). Modifying the Wi-Fi firmware cannot add separate fan-speed control because the RTL8720CF has no direct fan wiring.
 - **No Control MCU OTA path (verified 2026-12-16):** All OTA routines (`IOT_OTA_*`, `HAL_Ota_*`) write solely to the RTL8720CF's own `OTA1`/`OTA2` flash slots; `serial_init` (`0x9B01E5D8`) is called only for internal BT HCI (`0x80`/`0x81`) and UART0 (`PA14`/`PA13` at `9600` baud); the UART protocol has no flash read, write, or bootloader commands (only `0xF7` version query); and the RTL8720CF's BLE stack registers only GAP (`0x1800`), GATT (`0x1801`), and Govee control service `1910` (`server_add_service` `0x9B058478` has only two callers). Flashing the Control MCU is therefore not possible wirelessly.

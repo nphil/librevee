@@ -411,7 +411,7 @@ item("timer sheet: chips, +/- by 15 min, Off", async () => {
   const readout = await txt(".lv-timer-read");
   return [has(a, "number.set_value", { value: 120 }) && has(b, "number.set_value", { value: 135 }) && has(c, "number.set_value", { value: 0 }), `${fmt(a)} | ${fmt(b)} | ${fmt(c)} readout="${readout}"`];
 });
-item("settings sheet (esphome): room sensor picker saves through the integration; display sleep switch", async () => {
+item("settings sheet (esphome): room sensor picker saves through the integration; night mode switch", async () => {
   await open(`${GL}&sheet=gear`);
   await sleep(300);
   const enabled = !(await prop(".lv-sheet .lv-select", "disabled"));
@@ -428,7 +428,7 @@ item("settings sheet (patched stock): room sensor disabled with the reason; auto
   const dis = await prop(".lv-sheet .lv-select", "disabled");
   const note = await ev(`[...QA.R().querySelectorAll('.lv-sheet .lv-note')].map((n) => n.textContent).join(' ')`);
   const names = await ev(`[...QA.R().querySelectorAll('.lv-sheet .lv-srow-name')].map((n) => n.textContent).join('|')`);
-  return [dis && /ESPHome firmware/.test(note) && /Auto-stop at target/.test(names) && !/Display sleep/.test(names), `disabled=${dis} note="${note.slice(0, 80)}" rows=${names}`];
+  return [dis && /ESPHome firmware/.test(note) && /Auto-stop at target/.test(names) && !/Night mode/.test(names), `disabled=${dis} note="${note.slice(0, 80)}" rows=${names}`];
 });
 item("settings sheet lists safety checks, 24 h cutoff, firmware, link; fault row shows the trigger", async () => {
   await open(`${GL.replace("state=heating", "state=fault")}&fault=tip&sheet=gear`); await sleep(200);
@@ -821,6 +821,11 @@ item("run mode Off also stops a heater that was started another way while the he
   await open("theme=glass&heater=esphome&link=1&state=heating&runmode=Off"); await mark(); await click('[data-run="off"]'); const on = await calls();
   await open("theme=glass&heater=esphome&link=1&state=off&runmode=Off"); await mark(); await click('[data-run="off"]'); const off = await calls();
   return [has(on, "climate.set_hvac_mode", { hvac_mode: "off" }) && !off.length, `running: ${fmt(on)} ; already off: ${fmt(off)}`];
+});
+item("run mode On starts a heater that came back from a power cut while the helper still says On", async () => {
+  await open("theme=glass&heater=esphome&link=1&state=off&runmode=On"); await mark(); await click('[data-run="on"]'); const off = await calls();
+  await open("theme=glass&heater=esphome&link=1&state=heating&runmode=On"); await mark(); await click('[data-run="on"]'); const on = await calls();
+  return [has(off, "climate.set_hvac_mode", { hvac_mode: "heat" }) && off.length === 1 && !on.length, `off: ${fmt(off)} ; already running: ${fmt(on)}`];
 });
 item("settings sheet: the room sensor is read again every time it opens", async () => {
   await open(GL); await mark();

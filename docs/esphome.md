@@ -113,7 +113,7 @@ The firmware's own rules still apply (see [Safety behavior](#safety-behavior)): 
 
 Once ESPHome is running on the H7131, you **never** need `prepare_esphome_ota.py` or temporary DNS again:
 
-- `esphome/librevee-h7131.yaml` loads `librevee_h7131` via `external_components` from `https://github.com/nphil/librevee` (`ref: main`, `refresh: 1d`). For a heater in daily use, pin `ref:` to a heater release tag (for example `heater-fw-2026.12.24b`) instead: the heater then only runs firmware that was released on purpose, and changing the tag forces a fresh download (with `ref: main` a rebuild within a day can silently reuse the cached older component).
+- `esphome/librevee-h7131.yaml` loads `librevee_h7131` via `external_components` from `https://github.com/nphil/librevee` (`ref: main`, `refresh: 1d`). For a heater in daily use, pin `ref:` to a heater release tag (for example `heater-fw-2026.12.24c`) instead: the heater then only runs firmware that was released on purpose, and changing the tag forces a fresh download (with `ref: main` a rebuild within a day can silently reuse the cached older component).
 - `api: reboot_timeout: 0s`: ESPHome's default restarts the device every 15 minutes while no Home Assistant client is connected. On the heater each such restart pauses Auto heat for about a minute (the Auto gear is cut at shutdown and at boot); manual modes are not changed. With `0s` the heater keeps running on its own sensor during a Home Assistant or router outage (a fixed heat level goes on in Auto after 10 min, see [Safety behavior](#safety-behavior)). The `Uptime` diagnostic sensor shows any unexpected restart.
 - Serial receive hardening: the heater YAML sets `rx_buffer_size: 1024` under `uart:` **and** the build flag `-DLT_SERIAL_BUFFER_SIZE=1024` (both are needed: the first sizes ESPHome's ring, the second the LibreTiny serial ring that the hardware interrupt fills), and the component reads the ring under an `InterruptLock`. Keep all of them in your own Device Builder copy, otherwise a main-loop stall of ~270 ms can drop heater frames, including a fault report.
 - `wifi: power_save_mode: none` is explicit in the YAML; keep it in your copy.
@@ -166,7 +166,8 @@ The control MCU keeps its own hardware protections (thermal cutoff, tip-over swi
 | Auto: external room sensor with Home Assistant disconnected, or silent while asking for heat for 30 min (pauses forced by the `+ 8 °C` limit count) | The room sensor is ignored until it reports a new value; the onboard sensor regulates meanwhile. |
 | Low, Medium or High while Home Assistant has been disconnected for 10 min | The heater goes on in Auto: it holds its own target on its own sensor instead of heating without a thermostat until the 24 h cut-off. It stays in Auto afterwards. A level chosen at the panel during the outage, fan-only and off are left alone. |
 | Requested mode not shown by a status frame that arrived after the mode frame | The mode frame is re-sent up to 3 times within a few seconds; a repeat is dropped as soon as a key is pressed at the panel or the status goes stale. Fan-only can always be selected on a running heater, also during a fault. |
-| Reboot or firmware update (OTA, restart, safe mode) | Before a firmware transfer starts (`ota.on_begin` in the YAML) and again before the reboot, a power OFF that is not confirmed yet is delivered; otherwise an Auto heat gear is set to `0` and re-established afterwards. After an unexpected reset, a leftover Auto gear is cut until the controller is back in charge. On the real heater the update ended with the heater switched off (seen once, cause not traced): check it after an update. |
+| Reboot or firmware update (OTA, restart, safe mode) | Before a firmware transfer starts (`ota.on_begin` in the YAML) and again before the reboot, a power OFF that is not confirmed yet is delivered; otherwise an Auto heat gear is set to `0` and re-established afterwards. After an unexpected reset, a leftover Auto gear is cut until the controller is back in charge. On the real heater every update that started while it was running ended with it switched off (cause not traced): switch it on again after an update. |
+| Mains power cut | The control MCU starts again switched off, with the level on High, swing off and its 24 h counter reset; nothing turns the heater on by itself. The target, the night light and the linked room sensor are restored. Home Assistant sees `unavailable` in between, so an automation that waits for `on` to `off` misses it (see the [thermostat advice](../README.md#optional-use-the-card-as-the-face-of-your-own-room-thermostat)). Seen on hardware on 2026-12-24: back in Home Assistant about 8 s after power returned. |
 | Power-on, in any mode | `09 00` goes out before `01 01`, because the MCU keeps its last Auto heat gear while off and wakes up in the mode it was last used in. No Auto heat gear is given while another mode is requested but not confirmed. |
 | Mode requested together with a power-on | The mode frame is held until 300 ms after the `01 01` frame, because the MCU ignores a mode frame that arrives while it is still starting. An OFF or a fault during the wait still goes out at once and the held mode frame is then dropped like any heat frame. |
 
@@ -196,13 +197,30 @@ Measured in the host simulation (`sim_h7131 latency`, median [worst case] over 3
 | Target temperature | n/a (`0x15` no longer sent) | never until something else changed → 0 |
 | Off | 10 [150] → 10 [150] (unchanged) | 120 [320] → 120 [320] (unchanged) |
 
+### The Heater's Own Buttons and Lights
+
+| At the heater | What happens |
+| --- | --- |
+| Light button, one press | Night light on or off; off and on again keeps its colour or effect (`resume_effect: true`) |
+| Light button, two quick presses | The next look of `light_button_looks`: a colour, an effect, or both. The brightness stays |
+| Light button, three quick presses | Night mode: the panel, the Wi-Fi light and the night light go dark |
+| Any button during night mode | Ends night mode; the night light comes back as it was. The button does nothing else |
+| Wi-Fi light | On: connected. Blinking: no Wi-Fi, or Home Assistant was connected and has been gone for a minute. Dark: night mode |
+| Other buttons | Handled by the control MCU; mode, swing, timer and child lock show up in Home Assistant within a second |
+
+- Presses less than 0.7 s apart belong together. Each press acts at once, so a double press on a lit night light dips briefly before the next look appears.
+- Night mode is the `Display Sleep` switch, so Home Assistant and the card can start and end it too. A night light switched on during night mode stays on.
+- The red power LED stays lit in night mode. The control MCU drives it by itself and no known command reaches it.
+- Press-and-hold is not possible: the MCU sends the same single message for a tap and for a key held for seconds ([`protocol.md`](protocol.md#observed-on-the-real-heater-mcu-10002-2026-12-14)).
+- Without `light_button_looks` the light button only sends its event; older configurations that toggle the light in `on_event` keep working.
+
 ### All Entities Exposed by `librevee-h7131.yaml`
 
 | Domain | Entity Name | Source / Behavior |
 | --- | --- | --- |
 | `climate` | *(primary device)* | Full thermostat + fan + swing control |
 | `switch` | `Child Lock` | Bidirectional `CMD 0x05` / `F2[3] bit 7` |
-| `switch` | `Display Sleep` | Bidirectional `CMD 0x07` / `F2[3] bit 5` |
+| `switch` | `Display Sleep` | Night mode, see [The heater's own buttons and lights](#the-heaters-own-buttons-and-lights). Bidirectional `CMD 0x07` / `F2[3] bit 5` |
 | `switch` | `Oscillation` | Bidirectional `CMD 0x03` / `F2[3] bit 6` |
 | `number` | `Shutdown Timer` | Bidirectional `0..1440 min` (`CMD 0x04` / `F2[5..6]`) |
 | `sensor` | `Temperature` | Onboard NTC (`CMD 0x16`), °C converted from centi-°F (`1400..11300`, `0xFFFF` filtered) |
@@ -224,5 +242,5 @@ Measured in the host simulation (`sim_h7131 latency`, median [worst case] over 3
 | `text_sensor` | `Flash Backup Status` *(optional diagnostic)* | Status/SHA-256 of the read-only HTTP 2 MiB flash backup (enabled when `flash_backup:` is uncommented) |
 | `button` | `Start Flash Backup` *(optional diagnostic)* | Opens the token-gated read-only HTTP flash backup window (`GET /flash.bin?token=...`, default port `8099`, 10 min) |
 | `event` | `Panel Interaction` | Fires `"pressed"` on `F2[13] bit 7` (`0x80`) |
-| `event` | `Light Button` | Fires `"pressed"` on `F2[4] != 0`; locally toggles `Night Light` |
+| `event` | `Light Button` | `pressed`, `double_pressed`, `triple_pressed`; what they do on the heater itself is set by `light_button_looks` |
 | `light` | `Night Light` | Single-zone 25 kHz RGB PWM (`PA2`/`PA11`/`PA3`) with 60 fps `Custom` (1–8 colour stops, 5 motions: `blend`/`breathe`/`pulse`/`flicker`/`step`, speed `1..100` via encrypted `set_night_light_custom` action) and `Heater Glow` (heat-level / fan / idle / fault status glow), 50 fps `Ember Glow`, `Rainbow`, `Ocean`, `Sunset`, plus `Pulse`, `Random`, `Candle`. Supports direct low-latency `DDP` streaming (`UDP :4048`, 1 RGB pixel, `0xFA`/`0xFB` JSON discovery, LwIP fast-select wake, 2.5 s idle lease, automatic hand-back on user light changes and synchronous restore on OTA/shutdown — never touches the heater MCU UART). |

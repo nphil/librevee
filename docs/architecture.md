@@ -62,9 +62,9 @@ H7131 (RTL8720CF, ESPHome + LibreTiny)
 
 1. **Direct MCU control:** `components/librevee_h7131` speaks the native `55 10`/`AA 10` serial protocol directly to the heater's safety/power MCU, unlocking hardware capabilities hidden by Govee's cloud layer:
    - Bidirectional shutdown timer (`0..1440` min) and 24-hour auto-shutdown cutoff remaining.
-   - Display sleep switch, temporary-awake detection, and derived `Display` active sensor.
+   - Night mode (the `Display Sleep` switch): panel, Wi-Fi light and night light dark until any button is pressed; temporary-awake detection and derived `Display` active sensor.
    - Granular safety fault flags (`overheat`, `tip_over`, `sensor_fault`, `auto_shutdown_24h`, `safety_guard_flag`) plus derived `control_inhibited` interlock (`0x1D`).
-   - Physical top-panel `light_button` and `panel_interaction` events (wired locally in YAML so pressing the top light button toggles the RGB night light with zero network latency).
+   - The light button's single, double and triple press, handled on the heater itself (night light, next look, night mode), and `light_button` / `panel_interaction` events for Home Assistant.
    - Staged Auto heat output (`0x09`) driven by the room temperature sensor chosen in the card settings, which the integration forwards through the `set_room_temperature` ESPHome action (`custom_components/librevee/room_sensor.py`), with automatic fallback to the onboard NTC thermistor.
    - Fail-safe command handling (confirmed power OFF, status-freshness and temperature-validity checks); see [`esphome.md`](esphome.md#safety-behavior).
 2. **Wireless transition via AmebaZ2 dual-slot OTA:** Because the RTL8720CF keeps two equal 896 KiB slots (`OTA1` at `0x00C000`, `OTA2` at `0x0EC000`), `tools/prepare_esphome_ota.py` stamps `ImageHeader.serial = 10040` (`> 10030`), re-signs the AmebaZ2 HMAC-SHA256 chain, and appends Govee's trailing `sum32`. The existing firmware downloads ESPHome into the inactive slot, verifies all checksums, and reboots directly into ESPHome.

@@ -10,7 +10,7 @@
  * "On today", toggle tiles (swing, night light, child lock, timer) and one settings sheet.
  */
 
-const CARD_VERSION = "1.2.1";
+const CARD_VERSION = "1.2.2";
 
 // [domain, suffix]: the entity is `<domain>.<heater>_<suffix>`. Suffix "$" means the entity that
 // carries the heater's own name (`climate.space_heater`, `switch.govee_h7131`). Names come from
@@ -3418,17 +3418,14 @@ class LibreveeHeaterCard extends HTMLElement {
     const m = this._lastModel;
     const link = m?.link;
     if (!this._hass || !link?.ok) return;
-    if (link.runMode === mode) {
-      // Already Off, but the heater was started another way (its own buttons, for one): Off still means off.
-      if (mode === "Off" && m.powerWanted) this._togglePower();
-      return;
+    if (link.runMode !== mode) {
+      const option = link.optFor(mode);
+      if (!option || (mode === "On" && (m.inhibited || !m.online))) return;
+      this._setPending("run", mode, 5000);
+      this._render(true);
+      this._call("input_select", "select_option", { entity_id: link.sel.entity_id, option });
     }
-    const option = link.optFor(mode);
-    if (!option) return;
-    if (mode === "On" && (m.inhibited || !m.online)) return;
-    this._setPending("run", mode, 5000);
-    this._render(true);
-    this._call("input_select", "select_option", { entity_id: link.sel.entity_id, option });
+    // Also when the mode already said so: the heater may have been started at its own panel, or be back from a power cut.
     if ((mode === "On" && !m.powerWanted) || (mode === "Off" && m.powerWanted)) this._togglePower();
   }
 
@@ -4192,7 +4189,7 @@ class LibreveeHeaterCard extends HTMLElement {
     // Heater settings
     const settings = [];
     if (m.displaySleep) {
-      const r = this._switchRow("Display sleep", "Dims the heater's panel when idle", () => {
+      const r = this._switchRow("Night mode", "Lights on the heater off, except the red power light. Any button on it ends this.", () => {
         const cur = this._lastModel?.displaySleep;
         if (!cur) return;
         const next = !this._swOn(cur, "sw:display");
