@@ -231,6 +231,7 @@ Panel keys and lights (traced 2026-12-24, with a person at the panel):
 - A key press is one unsolicited `F2` with `F2[13]` bit 7 set (and `F2[4]` = 1 for the light button). The MCU sends at most one such frame per ~220 ms; faster presses are merged.
 - **A held key cannot be detected.** Holding the light button for 5 s and longer produced the same single frame as a tap, status polls once a second read "not pressed" while the finger was still on it, and nothing is sent on release.
 - The timer button steps the shutdown timer through 1 to 7 hours and off; each step arrives as `F2[5..6]` within a second.
+- While the heater is off, the mode (M) button does nothing and is not reported either: no `F2[13]` bit 7 arrives. Press power first; the heater then wakes in its last mode, and M steps through Low, Medium, High, Fan and Auto.
 - In display sleep the first press of any key only wakes the panel: `F2[3]` shows `0x30`, `F2[13]` bit 7 is set, the key's own function does not run, and the panel goes dark again after 15 s.
 
 ### What the Stock Wi-Fi Firmware Sends (`1.00.29`, disassembly, 2026-12-14, 2026-12-16 & 2026-12-24)
