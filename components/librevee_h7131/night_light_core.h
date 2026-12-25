@@ -79,10 +79,11 @@ struct NightLightDuty {
   float r, g, b;
 };
 
-// Duty of the three LED channels, with the stock firmware's (1.00.29) numbers: the brightness is
+// Duty of the three LED channels, with the stock firmware's (1.00.29) limits: the brightness is
 // linear, the colours together never get more than one full channel, green and blue are weakened to
-// make white white, and no pulse is shorter than 6 of its 2000 steps. The stock firmware takes the
-// colours as linear too; here they are sRGB, which keeps orange orange, and effects fade evenly.
+// make white white, and no pulse is shorter than 6 of its 2000 steps. Two things differ: 1 % gives
+// 5 % light, the least that can be seen in a lit room (1 to 100 % fill the range above it), and
+// colours are sRGB instead of linear, which keeps orange orange and lets effects fade evenly.
 inline NightLightDuty night_light_duty(float brightness, float color_brightness, float r, float g, float b) {
   static constexpr float COLOR_GAMMA = 2.2f;
   static constexpr float GREEN = 0.6f;
@@ -92,7 +93,9 @@ inline NightLightDuty night_light_duty(float brightness, float color_brightness,
     return std::pow(detail::nl_clamp01(color_brightness * c), COLOR_GAMMA);
   };
   const float lr = linear(r), lg = linear(g), lb = linear(b);
-  const float scale = detail::nl_clamp01(brightness) / std::max(1.0f, lr + lg + lb);
+  const float set = detail::nl_clamp01(brightness);
+  const float level = set < 0.01f ? 4.96f * set : 0.04f + 0.96f * set;  // fades still reach zero
+  const float scale = level / std::max(1.0f, lr + lg + lb);
   const auto drive = [](float duty) { return duty < STEP ? 0.0f : std::max(duty, 6.0f * STEP); };
   return {drive(lr * scale), drive(lg * scale * GREEN), drive(lb * scale * BLUE)};
 }

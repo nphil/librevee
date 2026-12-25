@@ -2212,14 +2212,16 @@ static void test_night_mode_from_home_assistant() {
 static void test_night_light_drive() {
   g_test = "the night light is visible at every brightness and never gets more power than the stock firmware gives it";
   const auto amber = [](float brightness) { return night_light_duty(brightness, 1.0f, 1.0f, 147 / 255.0f, 41 / 255.0f); };
-  CHECK(amber(0.22f).r > 0.10f);  // it was 1.4 % and looked off
+  CHECK(amber(0.22f).r > 0.10f);   // it was 1.4 % and looked off
+  CHECK(amber(0.01f).r > 0.035f);  // the least that was seen on the real heater
+  CHECK(amber(0.005f).r < amber(0.01f).r && amber(0.0f).r == 0.0f);  // a fade ends in the dark
   float last = 0.0f;
   for (int pct = 1; pct <= 100; pct++) {
     const NightLightDuty d = amber(pct / 100.0f);
     CHECK(d.r >= 0.003f && d.g >= 0.003f && d.r >= last);
     last = d.r;
   }
-  CHECK(std::fabs(amber(0.8f).r / amber(0.2f).r - 4.0f) < 0.01f);  // linear
+  CHECK(std::fabs((amber(0.8f).r - amber(0.5f).r) - (amber(0.5f).r - amber(0.2f).r)) < 0.001f);  // linear
   CHECK(amber(0.5f).r > amber(0.5f).g && amber(0.5f).g > amber(0.5f).b);
 
   const NightLightDuty red = night_light_duty(1.0f, 1.0f, 1.0f, 0.0f, 0.0f);
