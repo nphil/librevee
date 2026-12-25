@@ -10,7 +10,7 @@
  * "On today", toggle tiles (swing, night light, child lock, timer) and one settings sheet.
  */
 
-const CARD_VERSION = "1.2.2";
+const CARD_VERSION = "1.2.3";
 
 // [domain, suffix]: the entity is `<domain>.<heater>_<suffix>`. Suffix "$" means the entity that
 // carries the heater's own name (`climate.space_heater`, `switch.govee_h7131`). Names come from
@@ -3426,7 +3426,14 @@ class LibreveeHeaterCard extends HTMLElement {
       this._call("input_select", "select_option", { entity_id: link.sel.entity_id, option });
     }
     // Also when the mode already said so: the heater may have been started at its own panel, or be back from a power cut.
-    if ((mode === "On" && !m.powerWanted) || (mode === "Off" && m.powerWanted)) this._togglePower();
+    if (mode === "Off" && m.powerWanted) {
+      this._togglePower();
+    } else if (mode === "On" && (!m.powerWanted || m.activeMode === "auto")) {
+      // On is a fixed level, starting gently: the heater's own Auto belongs to the card's Auto.
+      if (this._sendMode("low")) this._setPending("power", true, 5000);
+      else if (!m.powerWanted) this._togglePower();
+      this._render(true);
+    }
   }
 
   _stepTarget(dir) {
@@ -3470,23 +3477,31 @@ class LibreveeHeaterCard extends HTMLElement {
     // A thermostat decides when the heater runs; a level is only chosen while it is running
     // (setting one powers the heater on, which would override Auto, Off or a cool-down).
     if (m.link && !m.powerWanted) return;
+    this._sendMode(modeKey);
+  }
 
-    const { climate } = m;
+  // Returns whether the heater knows this mode. Low, medium and high also power it on.
+  _sendMode(modeKey) {
+    const climate = this._lastModel.climate;
+    if (!climate) return false;
     const eid = climate.entity_id;
     const hvacModes = (climate.attributes?.hvac_modes || []).map((x) => String(x).toLowerCase());
     const fanModes = climate.attributes?.fan_modes || [];
     const presetModes = climate.attributes?.preset_modes || [];
-    const setHvac = (mode) => this._call("climate", "set_hvac_mode", { entity_id: eid, hvac_mode: mode });
-    const setPreset = (p) => this._call("climate", "set_preset_mode", { entity_id: eid, preset_mode: p });
-    const setFan = (f) => this._call("climate", "set_fan_mode", { entity_id: eid, fan_mode: f });
+    const send = (service, key) => (value) => {
+      this._call("climate", service, { entity_id: eid, [key]: value });
+      return true;
+    };
+    const setHvac = send("set_hvac_mode", "hvac_mode");
+    const setPreset = send("set_preset_mode", "preset_mode");
+    const setFan = send("set_fan_mode", "fan_mode");
 
     if (modeKey === "fan") {
       if (hvacModes.includes("fan_only")) return setHvac("fan_only");
       const pFan = matchOption(presetModes, ["fan_only", "fan"]);
       if (pFan) return setPreset(pFan);
       const fFan = matchOption(fanModes, ["fan_only", "fan"]);
-      if (fFan) setFan(fFan);
-      return;
+      return Boolean(fFan) && setFan(fFan);
     }
 
     if (modeKey === "auto") {
@@ -3495,21 +3510,19 @@ class LibreveeHeaterCard extends HTMLElement {
       const pAuto = matchOption(presetModes, ["auto"]);
       if (pAuto) return setPreset(pAuto);
       const fAuto = matchOption(fanModes, ["auto"]);
-      if (fAuto) setFan(fAuto);
-      return;
+      return Boolean(fAuto) && setFan(fAuto);
     }
 
-    // Heating gear: low | medium | high. Setting a gear also powers the heater on.
     const gearPatterns = {
       low: ["low", "gear_1", "level_1"],
       medium: ["medium", "med", "mid", "gear_2", "level_2"],
       high: ["high", "gear_3", "level_3"],
     }[modeKey];
-    if (!gearPatterns) return;
+    if (!gearPatterns) return false;
     const fGear = matchOption(fanModes, gearPatterns);
     if (fGear) return setFan(fGear);
     const pGear = matchOption(presetModes, gearPatterns);
-    if (pGear) return setPreset(pGear);
+    return Boolean(pGear) && setPreset(pGear);
   }
 
   _toggleSwing() {

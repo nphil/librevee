@@ -138,10 +138,12 @@ item("run mode Off while the heater is already off: select only, no off command"
   const cs = await calls();
   return [has(cs, "input_select.select_option", { option: "Off" }) && !cs.some((c) => /climate\.(set_hvac_mode|turn_off)|switch\.turn_off/.test(c.text)), fmt(cs)];
 });
-item("run mode On while the heater is off: select On + heater on", async () => {
-  await open("theme=glass&heater=esphome&link=1&state=off&runmode=Auto"); await mark(); await click('[data-run="on"]');
-  const cs = await calls();
-  return [has(cs, "input_select.select_option", { option: "On" }) && has(cs, "climate.set_hvac_mode", { hvac_mode: "heat" }), fmt(cs)];
+item("run mode On heats on Low, from off and when the heater was on its own Auto", async () => {
+  await open("theme=glass&heater=esphome&link=1&state=off&runmode=Auto"); await mark(); await click('[data-run="on"]'); const off = await calls();
+  await open("theme=glass&heater=esphome&link=1&state=idle&runmode=Auto"); await mark(); await click('[data-run="on"]'); const auto = await calls();
+  await open("theme=glass&heater=stock&link=1&state=off&runmode=Auto"); await mark(); await click('[data-run="on"]'); const stock = await calls();
+  const on = (cs) => has(cs, "input_select.select_option", { option: "On" }) && cs.length === 2;
+  return [on(off) && has(off, "climate.set_fan_mode", { fan_mode: "low" }) && on(auto) && has(auto, "climate.set_fan_mode", { fan_mode: "low" }) && on(stock) && stock.some((c) => c.text === "climate.set_preset_mode"), `off: ${fmt(off)} ; auto: ${fmt(auto)} ; stock: ${fmt(stock)}`];
 });
 item("run mode Auto: select only, no heater command", async () => {
   await open("theme=glass&heater=esphome&link=1&state=heating&runmode=On"); await mark(); await click('[data-run="auto"]');
@@ -825,7 +827,7 @@ item("run mode Off also stops a heater that was started another way while the he
 item("run mode On starts a heater that came back from a power cut while the helper still says On", async () => {
   await open("theme=glass&heater=esphome&link=1&state=off&runmode=On"); await mark(); await click('[data-run="on"]'); const off = await calls();
   await open("theme=glass&heater=esphome&link=1&state=heating&runmode=On"); await mark(); await click('[data-run="on"]'); const on = await calls();
-  return [has(off, "climate.set_hvac_mode", { hvac_mode: "heat" }) && off.length === 1 && !on.length, `off: ${fmt(off)} ; already running: ${fmt(on)}`];
+  return [has(off, "climate.set_fan_mode", { fan_mode: "low" }) && off.length === 1 && !on.length, `off: ${fmt(off)} ; already running: ${fmt(on)}`];
 });
 item("settings sheet: the room sensor is read again every time it opens", async () => {
   await open(GL); await mark();
